@@ -9,7 +9,7 @@ detect_leaks=${MCSEED_ASAN_DETECT_LEAKS:-1}
 case "$detect_leaks" in
     0|1) ;;
     *)
-        echo "MCSEED_ASAN_DETECT_LEAKS 只能是 0 或 1" >&2
+        echo "MCSEED_ASAN_DETECT_LEAKS must be 0 or 1" >&2
         exit 2
         ;;
 esac

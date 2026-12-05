@@ -1,5 +1,7 @@
 # Third-party notices
 
+English | [简体中文](THIRD_PARTY_NOTICES.zh-CN.md) | [Back to README](README.md)
+
 ## Cubiomes
 
 - Project: `xpple/cubiomes`, an actively maintained fork of `Cubitect/cubiomes`
@@ -15,6 +17,6 @@ The upstream snapshot also carries an MIT-licensed loot helper by ScriptLine und
 
 ## Minecraft village metadata
 
-`native/generated/village_26_2.inc` 是由 `tools/extract_jigsaw.py` 从合法取得的 Minecraft Java Edition 26.2 客户端 JAR 派生的紧凑世界生成元数据。它只记录原版村庄模板池的资源标识、权重、投影、模板边界尺寸及 Jigsaw 连接点属性，不包含方块调色板、方块、实体、战利品、完整结构模板、类文件、反编译源码或映射。生成文件记录了输入 JAR 的 SHA-256，便于复现和审计。
+`native/generated/village_26_2.inc` is compact world-generation metadata derived by `tools/extract_jigsaw.py` from a legally obtained Minecraft Java Edition 26.2 client JAR. It records only vanilla village template pool resource identifiers, weights, projections, template bounding dimensions, and Jigsaw connector properties; it does not contain block palettes, blocks, entities, loot tables, full structure templates, class files, decompiled source code, or mappings. The generated file records the SHA-256 of the input JAR for reproducibility and auditing.
 
-Minecraft 是 Mojang Studios 的商标。本项目并非 Mojang 或 Microsoft 的官方项目。Minecraft JAR、游戏源码和 `sources/` 均不作为构建、测试或运行输入，也不会随 crate 打包。
+Minecraft is a trademark of Mojang Studios. This project is not an official Mojang or Microsoft project. Neither Minecraft JARs, game source code, nor `sources/` are used as build, test, or runtime inputs, nor are they packaged with the crate.

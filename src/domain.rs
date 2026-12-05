@@ -48,9 +48,11 @@ impl std::str::FromStr for Dimension {
             "overworld" | "主世界" => Ok(Self::Overworld),
             "nether" | "下界" => Ok(Self::Nether),
             "end" | "末地" => Ok(Self::End),
-            _ => Err(format!(
-                "未知维度 {value:?}，可用值：overworld、nether、end"
-            )),
+            _ => Err(if crate::i18n::is_zh() {
+                format!("未知维度 {value:?}，可用值：overworld、nether、end")
+            } else {
+                format!("unknown dimension {value:?}; expected overworld, nether, or end")
+            }),
         }
     }
 }

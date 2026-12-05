@@ -1,35 +1,52 @@
 # MCSeed Finder
 
-当前面向 Minecraft Java Edition **26.2** 的纯命令行种子筛选器。它可以按出生生物群系、周边生物群系、三维度结构，以及结构内部的具体部件组合筛选种子；例如村庄铁匠铺和各类房屋、沉船变体、埋藏宝藏箱、最近要塞传送门的已有末影之眼或末地船。搜索默认使用多核 CPU，也可以在 Linux x86_64 上选择 CUDA 或 ROCm/HIP 加速。
+English | [简体中文](README.zh-CN.md)
 
-世界生成核心随项目一起放在 `vendor/cubiomes/`，构建时编译为本地静态代码。程序的构建、运行和测试都不会读取 `sources/`、Minecraft JAR、游戏安装目录或其他被 Git 忽略的输入。
+A pure command-line seed finder currently targeting Minecraft Java Edition **26.2**. It filters seeds by spawn biome, nearby biomes, structures across all three dimensions, and specific pieces inside structures—such as village blacksmiths and house variants, shipwreck types, buried treasure chests, preset Eyes of Ender in the nearest stronghold portal, or End ships. Searches use multithreaded CPU by default and optionally accelerate on Linux x86_64 with CUDA or ROCm/HIP.
 
-## 构建
+The world generation core lives alongside the project under `vendor/cubiomes/` and is compiled statically at build time. Building, running, and testing never read `sources/`, Minecraft JARs, game installation directories, or any other Git-ignored inputs.
 
-需要 Rust 工具链和支持 C11 的 C 编译器：
+## Building
+
+Requires a Rust toolchain and a C11-compatible C compiler:
 
 ```bash
 cargo build --release
 ./target/release/mcseed-finder --help
 ```
 
-第一次构建需要从 crates.io 获取 Rust 通用依赖。Minecraft 世界生成实现已经纳入仓库，不会在构建或运行时下载游戏文件。
+The first build fetches generic Rust dependencies from crates.io. The Minecraft world generation implementation is already included in the repository and does not download game files at build or runtime.
 
-默认构建不依赖任何 GPU SDK。Linux x86_64 可以按显卡平台构建一个 GPU 变体；两个 feature 互斥：
+The default build has no GPU SDK dependencies. On Linux x86_64, you can build a GPU variant for your platform; the two features are mutually exclusive:
 
 ```bash
-# NVIDIA：需要 CUDA Toolkit（nvcc）
+# NVIDIA: requires CUDA Toolkit (nvcc)
 cargo build --release --features cuda
 
-# AMD：需要 ROCm HIP SDK（hipcc）
+# AMD: requires ROCm HIP SDK (hipcc)
 cargo build --release --features rocm
 ```
 
-构建脚本会从 `PATH` 查找 `nvcc`/`hipcc`，也接受 `NVCC` 或 `HIPCC` 指定编译器。GPU 变体仍保留完整 CPU 搜索路径；默认 `--accelerator auto` 会在有可下推条件且设备可用时启用已编译的后端，否则说明原因并回退 CPU。完整的构建要求、工作方式和调优建议见 [GPU 加速说明](docs/GPU.md)。
+The build script looks up `nvcc`/`hipcc` from `PATH`, and also honors `NVCC` or `HIPCC`. GPU builds keep the full CPU search path; the default `--accelerator auto` enables the compiled backend when safe offloaded predicates exist and a device is available, or explains why and falls back to CPU. See the [GPU Acceleration Guide](docs/GPU.md) for full build requirements, pipeline details, and tuning advice.
 
-## 常用命令
+## Language Switching
 
-列出程序实际接受的名称：
+CLI help text, progress logs, condition descriptions, and error messages default to English and can be switched to Simplified Chinese at any time:
+
+```bash
+# Via global CLI flag (works before or after subcommands, including --help)
+mcseed-finder --lang zh --help
+mcseed-finder check 0 --spawn-biome forest --lang zh
+
+# Via environment variable (`--lang` takes precedence over `MCSEED_LANG`)
+MCSEED_LANG=zh mcseed-finder find --random --count 5 --structure-near village:512
+```
+
+Accepted values are `en` (default) and `zh`.
+
+## Common Commands
+
+List names accepted by the program:
 
 ```bash
 mcseed-finder list biomes
@@ -39,19 +56,19 @@ mcseed-finder list pieces --structure village
 mcseed-finder list pieces --structure shipwreck --json
 ```
 
-检查单个种子：
+Check a single seed:
 
 ```bash
 mcseed-finder check 0 --spawn-biome plains,forest
 ```
 
-检查出生点 1024 格内的村庄是否包含铁匠铺。现代村庄中的 `blacksmith` 分组包含盔甲匠、武器匠和工具匠房屋：
+Check whether a village within 1024 blocks of spawn contains a blacksmith. In modern villages, the `blacksmith` group includes armorer, weaponsmith, and toolsmith houses:
 
 ```bash
 mcseed-finder check 0 --piece-near village:blacksmith:1024
 ```
 
-也可以寻找任一房屋、指定模板、完整沉船或埋藏宝藏箱：
+Search for any house, a specific template, a full shipwreck, or a buried treasure chest:
 
 ```bash
 mcseed-finder find --piece-near village:house:1024 --count 5
@@ -60,14 +77,14 @@ mcseed-finder find --piece-near shipwreck:full:4096
 mcseed-finder find --piece-near buried_treasure:buried_treasure/chest:4096
 ```
 
-查询从出生点投掷末影之眼会定位到的最近要塞。`0..12` 只查询并报告，指定精确值或更窄范围即可筛选：
+Query the nearest stronghold located by throwing an Eye of Ender from spawn. `0..12` queries and reports without filtering; specify an exact count or narrower range to filter:
 
 ```bash
 mcseed-finder check 0 --stronghold-eyes 0..12
 mcseed-finder find --random --count 5 --stronghold-eyes 3..12
 ```
 
-搜索出生在平原或森林、出生点 1024 格内有村庄，并且进入下界后 512 格内有堡垒或堡垒遗迹的种子：
+Find seeds spawning in `plains` or `forest`, with a village within 1024 blocks of spawn and a Nether fortress or bastion remnant within 512 blocks of the Nether spawn projection:
 
 ```bash
 mcseed-finder find \
@@ -80,7 +97,7 @@ mcseed-finder find \
   --progress
 ```
 
-随机搜索完整 64 位种子空间，并持续到找到 10 个结果：
+Search the full 64-bit seed space in random order until 10 matches are found:
 
 ```bash
 mcseed-finder find \
@@ -91,7 +108,7 @@ mcseed-finder find \
   --progress
 ```
 
-程序默认使用系统报告的全部可用逻辑 CPU。也可以显式指定线程数，并用随机化键复现一次搜索：
+By default, the program uses all available logical CPUs reported by the OS. You can also specify the thread count explicitly and reproduce a search with its randomization key:
 
 ```bash
 mcseed-finder find \
@@ -100,7 +117,7 @@ mcseed-finder find \
   --progress
 ```
 
-GPU 变体使用 `auto`、`cuda` 或 `rocm`，`hip` 是 `rocm` 的别名；多卡机器可指定设备索引：
+GPU builds accept `auto`, `cuda`, or `rocm` (`hip` is an alias for `rocm`); multi-GPU machines can select a device index:
 
 ```bash
 mcseed-finder find \
@@ -113,45 +130,45 @@ mcseed-finder find \
   --progress
 ```
 
-GPU 会先用共享出生点的结构条件做无需生成出生点的共址必要条件筛选，再批量执行精确出生点估算：每个种子由一个 256 线程工作组处理，气候噪声 octave 和两级候选坐标都在设备上并行计算。出生点锚定条件随后用严格扩大半径粗筛；现代同心环要塞也会在 GPU 上计算 128 个近似位置及安全误差包络。CPU 只为粗筛幸存者继续地表落脚细化，同时 GPU 处理下一批种子，最后再按原半径精筛。CPU 多线程仍负责生物群系定位、地形、Jigsaw 子部件等完整校验，因此不会把近似位置或放置候选直接当成结果。
+The GPU first runs a spawn-free colocation prefilter on shared-spawn structure predicates, then executes exact spawn estimation in batches: each seed is processed by a 256-thread workgroup with climate noise octaves and two-stage candidate coordinates computed in parallel on the device. Spawn-anchored predicates are then coarse-filtered with strictly expanded radii; modern concentric-ring strongholds also compute 128 approximate positions and safe error envelopes on the GPU. The CPU runs surface spawn refinement only for coarse survivors while the GPU processes the next batch, followed by exact-radius GPU prefiltering. Multithreaded CPU workers still perform full verification for biome lookup, terrain, and Jigsaw pieces, so approximate positions or placement candidates are never reported directly as matches.
 
-搜索周边生物群系：
+Search nearby biomes:
 
 ```bash
-# 主世界出生点 2000 格内，在 Y=64 处存在蘑菇岛
+# Overworld: mushroom_fields within 2000 blocks of spawn at Y=64
 mcseed-finder find --biome-near overworld:mushroom_fields:2000:64
 
-# 下界出生投影点 512 格内，在 Y=32..96 存在诡异森林或绯红森林
+# Nether: warped_forest or crimson_forest within 512 blocks of Nether spawn projection at Y=32..96
 mcseed-finder find --biome-near nether:warped_forest,crimson_forest:512:32..96
 
-# 26.2 新增硫磺洞穴
+# Sulfur caves added in 26.2
 mcseed-finder check 0 --biome-near overworld:sulfur_caves:1024:-64..64
 
-# 首次击杀末影龙后，穿过第一座折跃门到达的外岛出口 500 格内有末地城
+# End: end_city within 500 blocks of the first post-dragon End gateway outer-island exit
 mcseed-finder find --structure-near end_city:500
 ```
 
-命令行快捷条件的规则：
+CLI filter rules:
 
-- `--spawn-biome BIOME[,BIOME]`：逗号内为“任一”。
-- `--biome-near DIMENSION:BIOME[,BIOME]:RADIUS[:Y|Y_MIN..Y_MAX]`。
-- `--structure-near STRUCTURE[,STRUCTURE]:RADIUS`：结构自身决定维度；主世界默认以出生点为中心，下界默认以 `floor(spawn / 8)` 为中心，末地默认以首次击杀末影龙后第一座折跃门对应的外岛出口为中心。
-- `--piece-near STRUCTURE:PIECE[,PIECE]:RADIUS`：逗号内为“任一子部件”；`--substructure-near` 是等价别名。半径判断父结构起点，命中同时报告具体部件坐标与父结构起点。
-- `--stronghold-eyes EYES|MIN..MAX`：按末影之眼原版定位规则选择距出生点最近的要塞，并筛选传送门框架初始已有眼数；`--end-portal-eyes` 是等价别名。
-- 同一种快捷参数可以重复，重复的条件之间为“并且”。
-- 顺序模式使用半开区间 `[start, end)`；每批结果会按遍历位置合并，因此不同线程数会返回相同的最小匹配种子。
-- `find --random` 使用完整有符号 64 位种子空间的伪随机全排列，不会重复抽取种子。省略 `--random-seed` 时会生成随机化键并立即写到 stderr；使用相同键和条件可以复现相同结果顺序。
-- 命令行显式传入 `--random` 时会覆盖配置文件中的 `start`/`end`，便于复用只为顺序搜索编写的条件文件；JSON 自身若设置 `"random": true`，则不能再包含 `start`/`end`。
-- `--count N` 指定目标结果数。随机模式省略 `--max-attempts` 时会持续搜索到找满，或在理论上遍历完全部 2^64 个种子；可以随时按 Ctrl+C 停止。
-- `--threads N` 控制并行度，默认使用 `available_parallelism` 返回的可用逻辑 CPU 数。工作线程和各自的世界生成上下文会在整次搜索中复用；GPU 模式下它主要影响粗筛幸存者的出生点细化和最终复核，动态分片会让空闲核心继续领取长尾任务。
-- `--batch-size` 控制 GPU 批处理、进度刷新和停止检查粒度，默认 4096。出生点管线会缓存外层候选的噪声状态，因此超大批次会明显增加显存占用且不保证更快；建议用固定种子短测 10000、20000、40000 等档位。10 GB RX 6750 GRE 上，本项目的重出生点组合实测约 40000 最快，`120000` 略慢且停止延迟更大。
-- `--accelerator auto|cpu|cuda|rocm` 控制搜索后端。`auto` 是默认值；显式选择 CUDA/ROCm 时，后端未编译、设备不可用或条件无法安全下推都会直接报错。
-- `--gpu-device INDEX` 选择 GPU，默认是 0；它不能和 `--accelerator cpu` 一起使用。活动版本通过 `native/version.h` 声明 GPU 出生点能力，不支持的未来配置会安全回退 CPU，而不是在 Rust 中写死版本字符串。
-- `--format jsonl` 适合交给其他程序继续处理。匹配失败时 `check` 和没有结果的 `find` 返回退出码 1，参数或运行错误返回 2。
+- `--spawn-biome BIOME[,BIOME]`: comma-separated entries mean "any of".
+- `--biome-near DIMENSION:BIOME[,BIOME]:RADIUS[:Y|Y_MIN..Y_MAX]`.
+- `--structure-near STRUCTURE[,STRUCTURE]:RADIUS`: the structure determines its dimension; Overworld defaults to spawn, Nether defaults to `floor(spawn / 8)`, and End defaults to the outer-island exit of the first gateway created after the first Ender Dragon kill.
+- `--piece-near STRUCTURE:PIECE[,PIECE]:RADIUS`: comma-separated entries mean "any piece"; `--substructure-near` is an alias. Radius is measured against the parent structure origin, and hits report both the piece coordinates and parent origin.
+- `--stronghold-eyes EYES|MIN..MAX`: selects the nearest stronghold to the anchor following vanilla Eye of Ender rules and filters on preset eyes in the portal frame; `--end-portal-eyes` is an alias.
+- Repeatable CLI flags combine with logical AND.
+- Sequential mode uses the half-open interval `[start, end)`; each batch merges results in traversal order so different thread counts return the same lowest matching seeds.
+- `find --random` uses a pseudorandom full permutation over the signed 64-bit seed space without repeats. When `--random-seed` is omitted, a key is generated and printed immediately to stderr; reusing the same key and conditions reproduces the exact result order.
+- Passing `--random` on the command line overrides `start`/`end` in a JSON config file, making it easy to reuse filter configs written for sequential search. A JSON config that sets `"random": true` itself must not also contain `start`/`end`.
+- `--count N` sets the target number of matches. In random mode, omitting `--max-attempts` continues until `--count` matches are found (or theoretically all $2^{64}$ seeds are exhausted); press Ctrl+C at any time to stop.
+- `--threads N` controls parallelism and defaults to `available_parallelism`. Worker threads and their worldgen contexts are reused throughout the search; in GPU mode, `--threads` mainly affects surface spawn refinement and final verification of coarse survivors, with dynamic sharding allowing idle cores to pick up long-tail chunks.
+- `--batch-size` controls GPU batching, progress refresh, and stop-check granularity (default `4096`). The spawn pipeline caches noise states for outer candidates, so very large batches substantially increase VRAM usage without guaranteeing higher throughput; benchmark short fixed-seed runs at `10000`, `20000`, `40000`, etc. On a 10 GB RX 6750 GRE, heavy spawn-aware combinations peaked around `40000`, while `120000` was slightly slower with higher stop latency.
+- `--accelerator auto|cpu|cuda|rocm` selects the search backend. `auto` is the default; explicitly selecting `cuda` or `rocm` fails loudly if the backend was not compiled, no device is available, or no predicates can be safely offloaded.
+- `--gpu-device INDEX` selects the GPU device (default `0`); it cannot be combined with `--accelerator cpu`. The active version declares GPU spawn capability via `native/version.h`, so unsupported future profiles safely fall back to CPU without hardcoding version strings in Rust.
+- `--format jsonl` produces newline-delimited JSON for downstream tools. `check` on mismatch and `find` with zero matches exit with code `1`; argument or runtime errors exit with code `2`.
 
-## JSON 配置
+## JSON Configuration
 
-复杂条件使用 JSON。命令行条件会追加到配置中的 `conditions`：
+Use JSON for complex condition trees. CLI filter flags are appended to `conditions` from the config file:
 
 ```bash
 mcseed-finder find --config examples/village_and_nether.json
@@ -161,7 +178,7 @@ mcseed-finder find --config examples/village_blacksmith.json
 mcseed-finder find --config examples/stronghold_eyes.json
 ```
 
-基本格式：
+Basic format:
 
 ```json
 {
@@ -211,9 +228,9 @@ mcseed-finder find --config examples/stronghold_eyes.json
 }
 ```
 
-`search.accelerator` 接受 `auto`、`cpu`、`cuda`、`rocm`（以及 `hip` 别名），`search.gpu_device` 是可选的非负设备索引。命令行值优先于 JSON。
+`search.accelerator` accepts `auto`, `cpu`, `cuda`, `rocm` (plus alias `hip`), and `search.gpu_device` is an optional non-negative device index. CLI flags override JSON values.
 
-JSON 中也可以启用随机模式。随机模式不能同时设置 `start`/`end`：
+Random mode can also be configured in JSON (cannot be combined with `start`/`end` inside JSON):
 
 ```json
 {
@@ -228,61 +245,61 @@ JSON 中也可以启用随机模式。随机模式不能同时设置 `start`/`en
 }
 ```
 
-支持的条件：
+Supported conditions:
 
-- `spawn_biome`：字段 `any_of`。
-- `biome_near`：字段 `dimension`、`any_of`、`radius`，可选 `anchor`、`y` 或 `y_min`/`y_max`、`min_count`、`max_count`。
-- `structure_near`：字段 `any_of`、`radius`，可选 `dimension`、`anchor`、`min_count`、`max_count`。
-- `structure_piece_near`（别名 `substructure_near`）：字段 `structure`、`any_of`、`radius`，可选 `anchor`、`min_count`、`max_count`。计数对象是匹配的部件实例，不是父结构数量。
-- `stronghold_eyes`：可选 `anchor`、`eyes`、`min_eyes`、`max_eyes`。`eyes` 表示精确值且不能和范围字段并用；范围缺省为 `0..=12`，默认锚点是出生点。
-- `all` / `any`：字段 `conditions`，可任意递归组合。
-- `not`：字段 `condition`。
+- `spawn_biome`: field `any_of`.
+- `biome_near`: fields `dimension`, `any_of`, `radius`, optional `anchor`, `y` or `y_min`/`y_max`, `min_count`, `max_count`.
+- `structure_near`: fields `any_of`, `radius`, optional `dimension`, `anchor`, `min_count`, `max_count`.
+- `structure_piece_near` (alias `substructure_near`): fields `structure`, `any_of`, `radius`, optional `anchor`, `min_count`, `max_count`. Counts matching piece instances rather than parent structures.
+- `stronghold_eyes`: optional `anchor`, `eyes`, `min_eyes`, `max_eyes`. `eyes` specifies an exact count and cannot be combined with range fields; defaults to `0..=12` anchored at `spawn`.
+- `all` / `any`: field `conditions`, arbitrarily nestable.
+- `not`: field `condition`.
 
-`anchor` 可以是 `origin`、`spawn`、`nether_spawn`、`end_gateway`，也可以是自定义坐标，例如 `{"x": 1200, "z": -300}`。`end_gateway` 表示首次击杀末影龙后生成的第一座主岛折跃门所链接的外岛出口；兼容别名是 `end_gateway_exit`。末地条件省略 `anchor` 时默认使用它，显式写 `origin` 可恢复以 `(0, 0)` 为中心的查询。用 `min_count: 0, max_count: 0` 可以表达“范围内不能有该目标”。配置采用严格字段校验，拼错的字段会直接报错。
+`anchor` can be `origin`, `spawn`, `nether_spawn`, `end_gateway`, or custom coordinates such as `{"x": 1200, "z": -300}`. `end_gateway` refers to the outer-island exit linked to the first main-island End gateway created after the first Ender Dragon kill (alias `end_gateway_exit`). End conditions default to it when `anchor` is omitted; specify `origin` to anchor at `(0, 0)`. Use `min_count: 0, max_count: 0` to express "must not appear within radius". Config parsing uses strict field validation (`deny_unknown_fields`), so typos fail immediately.
 
-## 支持范围和精度
+## Scope & Accuracy
 
-`list structures` 列出 26.2 的全部内置结构族：村庄、沙漠神殿、雪屋、丛林神庙、沼泽小屋、掠夺者前哨站、远古城市、海底神殿、林地府邸、埋藏的宝藏、废弃矿井、废弃传送门、沉船、海底废墟、下界要塞、堡垒遗迹、下界化石、末地城、要塞、古迹废墟和试炼密室；废弃传送门按主世界和下界分别提供名称。
+`list structures` lists all 22 built-in structure families of 26.2: `village`, `desert_pyramid`, `igloo`, `jungle_pyramid`, `swamp_hut`, `outpost`, `ancient_city`, `monument`, `mansion`, `buried_treasure`, `mineshaft`, `ruined_portal`, `ruined_portal_nether`, `shipwreck`, `ocean_ruin`, `fortress`, `bastion_remnant`, `nether_fossil`, `end_city`, `stronghold`, `trail_ruins`, and `trial_chambers` (with separate Overworld and Nether names for ruined portals).
 
-- 生物群系范围按 Minecraft 的 4×4×4 噪声生物群系单元扫描；圆形半径按水平方块距离判断。跨 Y 范围会检查所有相交的生物群系单元。
-- 出生位置使用 26.2 气候适应度搜索和近似地表检查；出生生物群系会在求得的近似地表 Y 上以方块分辨率读取，避免把地下洞穴群系当成地表出生群系。由于不生成完整方块区块，极少数种子的最终落脚方块仍可能与游戏有少量偏差。
-- 大部分结构会执行随机放置、生物群系和已实现的地形可用性检查。沙漠神殿、丛林神庙、林地府邸的地表高度是近似检查；废弃传送门和下界化石还可能因完整区块内部地形而生成失败。`list structures` 会逐项显示精度等级。
-- 村庄部件使用从对应版本原版数据提取的模板池权重、模板尺寸和 Jigsaw 连接点，并复现旧式随机源、连接优先级、旋转、碰撞、回退池及最大深度。水平布局与随机序列按 26.2 实现；`WORLD_SURFACE_WG` 使用随项目编译的地形噪声近似，因此极端地形中的 Y 坐标或后续分支可能出现偏差。`list pieces` 会逐项显示这一精度。
-- `stronghold_eyes` 会遍历原版同序的 128 个同心环要塞位置，以候选区块中心到锚点的距离选择最近者，再复现传送门房区块装饰随机序列。JSON 命中中的 `eye_count` 是 0..12，`eye_mask` 是低 12 位框架分布；两者表示世界首次生成时的状态，不包含玩家在已有存档中的修改。
-- `end_gateway` 会复现世界种子决定的 20 座主岛折跃门顺序，选择首次屠龙后生成的第一座，并按末地岛屿与地表噪声寻找其链接的外岛折跃门坐标；若向外搜索完整 16 步仍没有可用区块，也会复现原版生成临时末地岛的回退路径。比较使用外岛折跃门的水平坐标；后续复活末影龙生成的另外 19 座门不参与这个锚点。
-- 这里筛选的是默认世界类型；不支持大型生物群系、数据包改写的世界生成或自定义维度。
+- Biome scans iterate Minecraft's 4×4×4 noise biome cells; circular radii use horizontal block distance. Multi-Y ranges inspect every intersecting biome cell.
+- Spawn lookup uses the 26.2 climate fitness search and approximate surface check; the spawn biome is sampled at block resolution at the computed approximate surface Y so underground cave biomes are not mistaken for surface spawn. Because full block chunks are not generated, rare seeds may differ slightly in final surface block position.
+- Most structures run random placement, biome checks, and implemented terrain availability checks. Desert pyramids, jungle temples, and woodland mansions use approximate surface height checks; ruined portals and Nether fossils may still fail in-game due to full chunk terrain. `list structures` shows the accuracy tier per entry.
+- Village pieces use template pool weights, bounding boxes, and Jigsaw connectors extracted from vanilla data for the target version, reproducing legacy RNG, connection priority, rotation, collision, fallback pools, and max depth. Horizontal layout and RNG sequences match 26.2; `WORLD_SURFACE_WG` uses the compiled terrain-noise approximation, so Y coordinates or downstream branches may differ in extreme terrain. `list pieces` reports this accuracy per entry.
+- `stronghold_eyes` iterates the 128 concentric-ring strongholds in vanilla order, selects the nearest by chunk-center distance to the anchor, and reproduces portal-room chunk decoration RNG. In JSON output, `eye_count` is `0..12` and `eye_mask` is the 12-bit frame mask representing initial world generation before player interaction.
+- `end_gateway` reproduces the seed-determined order of all 20 main-island End gateways, picks the first one created after the initial dragon kill, and walks End island/surface noise to find its linked outer-island gateway coordinates—including the vanilla temporary-island fallback if all 16 ray steps find no usable chunk. Distance comparisons use the outer-island gateway's horizontal coordinates; the remaining 19 gateways from dragon respawns do not participate in this anchor.
+- Searches target the default world type; Large Biomes, datapack-altered worldgen, and custom dimensions are not supported.
 
-当前可查询的子部件范围：
+Currently queryable structure pieces:
 
-- 村庄：`blacksmith`、`house`、`profession_house`、`residential`、全部村民职业（同时接受 `librarian`/`library`、`cleric`/`temple` 等职业名和建筑名）、农田、畜栏、马厩、大小房屋、集会点、街道、装饰、僵尸村庄等分组，以及 491 个完整模板/特征名称。
-- 沉船：完整、前半、后半、桅杆、完好、破损分组及全部 20 个模板变体；埋藏宝藏可查 `buried_treasure/chest`。
-- 下界要塞、要塞和末地城：底层提供的全部部件类型，并提供 `blaze_spawner`、`nether_wart_room`、`portal_room`、`library`、`ship` 等常用分组。
-- 雪屋、沙漠神殿、丛林神庙、沼泽小屋，以及主世界/下界废弃传送门的已知模板均可查询。
-- 掠夺者前哨站目前只提供瞭望塔；堡垒遗迹目前只提供底层稳定实现的四个必有部件，二者在列表中标为 `partial`。矿井、林地府邸、海底神殿、海底废墟、远古城市、古迹废墟、试炼密室和下界化石目前仅支持父结构搜索。
+- Villages: `blacksmith`, `house`, `profession_house`, `residential`, all villager professions (accepting both profession and building names such as `librarian`/`library`, `cleric`/`temple`), farms, animal pens, stables, small/medium/large houses, meeting points, streets, decorations, zombie village groups, plus 491 exact template/feature names.
+- Shipwrecks: `full`, `front`, `back`, `with_mast`, `intact`, `damaged` groups and all 20 template variants; buried treasure supports `buried_treasure/chest`.
+- Nether fortresses, strongholds, and End cities: all piece types provided natively, plus common groups such as `blaze_spawner`, `nether_wart_room`, `portal_room`, `library`, and `ship`.
+- Igloos, desert pyramids, jungle temples, swamp huts, and known Overworld/Nether ruined portal templates are queryable.
+- Pillager outposts currently expose only the watchtower, and bastion remnants expose the 4 natively implemented core pieces; both are marked `partial` in `list pieces`. Mineshafts, woodland mansions, ocean monuments, ocean ruins, ancient cities, trail ruins, trial chambers, and Nether fossils currently support parent-structure search only.
 
-名称不需要猜：用 `list pieces --structure STRUCTURE` 获取程序实际接受的分组和精确名称。
+You don't need to guess names: run `mcseed-finder list pieces --structure STRUCTURE` to see every supported group and exact piece name.
 
-GPU 预筛选覆盖注册表中采用随机分区放置的 20 个结构族，并额外覆盖现代版本的同心环要塞；废弃矿井继续由 CPU 处理。需要出生点的查询采用分级管线：先用严格原点包络筛结构，再以 64 线程核求外层出生点候选，以 649/84 格版本上界和同锚跨维几何关系淘汰种子，最后只为幸存者执行完整内层估算。它不会把出生点不安全地假定为 `(0, 0)`。要塞 GPU 阶段只计算原版近似环，并以生物群系搜索半径和设备数学舍入余量扩张包络，幸存者仍由 Cubiomes 精确定位。末地折跃门锚点会在 GPU 上复现种子决定的第一座门方向，并以版本配置给出的严格误差包络扩大结构半径；CPU 最终仍使用真实外岛地形出口。程序会自动提取必须成立的正向 `structure_near` 条件、正向 `structure_piece_near` 所必需的父结构候选，以及共享同一出生点锚点的随机分区结构对所必须满足的共址关系。`any`、`not`、纯上限/排除条件不会被不安全地下推；不能加速的条件始终留在 CPU 精确路径中。
+GPU prefiltering covers the 20 random-region placement structure families in the registry plus modern concentric-ring strongholds; mineshafts stay on the CPU. Queries requiring spawn use a staged pipeline: first a strict origin-envelope prefilter, then a 64-thread outer spawn kernel eliminating seeds via the 649/84-block version bounds and same-anchor cross-dimension geometry, and finally full inner spawn estimation only for survivors—never unsafely assuming spawn is `(0, 0)`. The stronghold GPU stage evaluates only vanilla approximate rings expanded by the biome-locate margin and device math slack, leaving exact locating to Cubiomes on the CPU. `end_gateway` anchors reproduce the seed-selected first gateway direction on the GPU and expand the radius by the version profile's strict error envelope, while the CPU still computes the true outer-island terrain exit. The planner automatically extracts required positive `structure_near` predicates, required parent structures for positive `structure_piece_near`, and colocation pairs sharing a spawn anchor. `any`, `not`, and upper-bound-only exclusions are never unsafely offloaded; non-offloadable predicates always remain on the exact CPU path.
 
-如果要在游戏中长期使用找到的种子，建议先用 `check` 保存见证坐标，再在原版 26.2 中做一次最终确认。
+For long-term playthrough seeds, save witness coordinates with `check` and do one final confirmation in vanilla 26.2.
 
-## 测试
+## Testing
 
 ```bash
 cargo test --offline
 cargo clippy --all-targets --offline -- -D warnings
 sh scripts/test-native-sanitizer.sh
 
-# 安装对应 SDK 后额外验证 GPU 变体
+# Additional GPU variant verification when the corresponding SDK is installed
 cargo test --offline --features cuda
 cargo test --offline --features rocm
 ```
 
-`scripts/test-native-sanitizer.sh` 需要 Clang，并用 AddressSanitizer 与 UndefinedBehaviorSanitizer 独立检查 C 世界生成桥接和共享的 GPU 放置参考实现；默认同时启用 LeakSanitizer。若运行环境处于 ptrace 下而无法启动 LSan，可设置 `MCSEED_ASAN_DETECT_LEAKS=0`，地址与未定义行为检查仍会执行。测试覆盖配置严格校验、名称注册表、村庄铁匠铺/房屋的确定性布局、沉船与宝藏部件、首个末地折跃门外岛出口、最近要塞的眼框掩码、强要塞剪枝与全量参考逐坐标一致性、26.2 生物群系树索引边界与新增生物群系、CPU/GPU 分级出生点逐种子一致性、外层锚点共址筛选保守性、流水线掩码顺序、动态分片无遗漏/无重复、全部结构族、结构对共址预筛选、负坐标下界投影、并行搜索顺序、随机全排列、跨线程和批大小结果一致性、GPU 保守性与设备内核一致性、CLI JSON 输出和已知种子回归值。
+`scripts/test-native-sanitizer.sh` requires Clang and checks both the C worldgen bridge and shared GPU placement reference under AddressSanitizer and UndefinedBehaviorSanitizer (with LeakSanitizer enabled by default; set `MCSEED_ASAN_DETECT_LEAKS=0` if running under `ptrace` where LSan cannot attach). Tests cover strict config validation, name registries, deterministic village blacksmith/house layouts, shipwreck and buried treasure pieces, first End gateway outer-island exits, nearest stronghold portal eye masks, stronghold pruning parity against full scans, 26.2 biome tree index bounds and new biomes, CPU/GPU staged spawn parity, conservative outer-anchor colocation filtering, pipeline mask ordering, gap-free/duplicate-free dynamic sharding, all structure families, pair colocation prefiltering, negative-coordinate Nether projection, parallel search ordering, full-space random permutation, cross-thread/cross-batch consistency, GPU conservativeness and device kernel parity, CLI JSON output, and known seed regression values.
 
-## 扩展 Minecraft 版本
+## Extending Minecraft Versions
 
-当前版本配置集中在 `native/version.h`；Rust 输出版本、GPU 出生点算法和强要塞同心环参数都从这里读取。村庄数据按版本放在 `native/generated/`，Jigsaw 查询接口本身接收版本标签。新增版本时，应先验证 Cubiomes 对应版本，再显式选择兼容的 GPU 能力配置，并从合法取得的客户端 JAR 生成紧凑元数据：
+The active version profile is centralized in `native/version.h`; Rust's reported version, GPU spawn algorithm, and concentric-ring stronghold parameters all read from it. Village data lives per version under `native/generated/`, and the Jigsaw query interface takes a version tag. To add a version, validate the corresponding Cubiomes version, explicitly select a compatible GPU capability profile, and generate compact metadata from a legally obtained client JAR:
 
 ```bash
 python3 tools/extract_jigsaw.py \
@@ -291,8 +308,8 @@ python3 tools/extract_jigsaw.py \
   --output native/generated/village_26_2.inc
 ```
 
-生成文件只包含池权重、尺寸和连接点；将它纳入 `native/jigsaw.c` 的版本注册表后提交。提取脚本和 JAR 都不会在构建、测试或运行时执行/读取。
+The generated file contains only pool weights, dimensions, and connectors; register it in `native/jigsaw.c` and commit it. Neither the extraction script nor any JAR is executed or read during build, test, or runtime.
 
-## 第三方代码
+## Third-Party Code
 
-项目世界生成核心基于 MIT 许可的 Cubiomes 活跃分支。固定来源、提交和许可说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) 与 `vendor/cubiomes/LICENSE`。
+The world generation core is based on an active MIT-licensed fork of Cubiomes. Pinned upstream origin, commit, and license notices are documented in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `vendor/cubiomes/LICENSE`.

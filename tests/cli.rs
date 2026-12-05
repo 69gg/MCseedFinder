@@ -135,18 +135,18 @@ fn reports_and_filters_the_eye_located_stronghold_portal() {
 
     let invalid = run(&["check", "0", "--stronghold-eyes", "13"]);
     assert_eq!(invalid.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("不能超过 12"));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("cannot exceed 12"));
 
     let reversed = run(&["check", "0", "--stronghold-eyes", "5..2"]);
     assert_eq!(reversed.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&reversed.stderr).contains("不能小于"));
+    assert!(String::from_utf8_lossy(&reversed.stderr).contains("cannot be less than"));
 }
 
 #[test]
 fn rejects_a_piece_selector_not_owned_by_the_parent_structure() {
     let output = run(&["check", "0", "--piece-near", "shipwreck:blacksmith:1024"]);
     assert_eq!(output.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&output.stderr).contains("不支持子结构选择器"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not support piece selector"));
 }
 
 #[test]
@@ -550,15 +550,15 @@ fn explicit_random_mode_overrides_a_configs_sequential_range() {
 fn random_only_options_reject_sequential_or_mixed_modes() {
     let mixed = run(&["find", "--random", "--start", "0"]);
     assert_eq!(mixed.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&mixed.stderr).contains("不能设置 start/end"));
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("cannot set start/end"));
 
     let missing_mode = run(&["find", "--random-seed", "42"]);
     assert_eq!(missing_mode.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&missing_mode.stderr).contains("只能用于随机模式"));
+    assert!(String::from_utf8_lossy(&missing_mode.stderr).contains("can only be used in random mode"));
 
     let zero_attempts = run(&["find", "--random", "--max-attempts", "0"]);
     assert_eq!(zero_attempts.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&zero_attempts.stderr).contains("必须大于 0"));
+    assert!(String::from_utf8_lossy(&zero_attempts.stderr).contains("must be greater than 0"));
 }
 
 #[test]
@@ -589,7 +589,7 @@ fn cpu_accelerator_rejects_a_gpu_device_and_reports_selection() {
         "jsonl",
     ]);
     assert!(cpu.status.success());
-    assert!(String::from_utf8_lossy(&cpu.stderr).contains("搜索后端：cpu"));
+    assert!(String::from_utf8_lossy(&cpu.stderr).contains("Search backend: cpu"));
 
     let portable_auto = run(&[
         "find",
@@ -672,9 +672,9 @@ fn compiled_gpu_search_matches_cpu_on_a_small_fixed_range_when_available() {
     let gpu = run(&gpu_arguments);
     if gpu.status.code() == Some(2) {
         let stderr = String::from_utf8_lossy(&gpu.stderr);
-        if stderr.contains("没有检测到")
-            || stderr.contains("运行时不可用")
-            || stderr.contains("检测 GPU 设备失败")
+        if stderr.contains("devices detected")
+            || stderr.contains("runtime unavailable")
+            || stderr.contains("detect GPU devices failed")
         {
             return;
         }
@@ -694,13 +694,13 @@ fn compiled_gpu_search_matches_cpu_on_a_small_fixed_range_when_available() {
     );
     assert_eq!(json_lines(&gpu_single_thread), json_lines(&gpu));
     let gpu_stderr = String::from_utf8_lossy(&gpu.stderr);
-    assert!(gpu_stderr.contains(&format!("搜索后端：{backend}:")));
-    assert!(gpu_stderr.contains("GPU 出生点前结构预筛："));
-    assert!(gpu_stderr.contains("GPU 外层出生点粗筛："));
-    assert!(gpu_stderr.contains("GPU 出生点粗筛："));
-    assert!(gpu_stderr.contains("GPU 预筛选："));
-    assert!(gpu_stderr.contains("外层出生点估算"));
-    assert!(gpu_stderr.contains("内层出生点细化"));
+    assert!(gpu_stderr.contains(&format!("Search backend: {backend}:")));
+    assert!(gpu_stderr.contains("GPU pre-spawn structure filter:"));
+    assert!(gpu_stderr.contains("GPU outer spawn coarse filter:"));
+    assert!(gpu_stderr.contains("GPU spawn coarse filter:"));
+    assert!(gpu_stderr.contains("GPU prefilter:"));
+    assert!(gpu_stderr.contains("outer spawn est"));
+    assert!(gpu_stderr.contains("inner spawn refine"));
 }
 
 #[test]
@@ -713,6 +713,7 @@ fn build_and_runtime_inputs_do_not_reference_ignored_game_sources() {
         include_str!("../src/cli.rs"),
         include_str!("../src/config.rs"),
         include_str!("../src/engine.rs"),
+        include_str!("../src/i18n.rs"),
         include_str!("../src/native.rs"),
         include_str!("../src/output.rs"),
         include_str!("../native/bridge.c"),
@@ -740,5 +741,66 @@ fn exit_codes_distinguish_no_match_from_invalid_input() {
 
     let invalid = run(&["check", "0", "--structure-near", "not_a_structure:64"]);
     assert_eq!(invalid.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&invalid.stderr).contains("未知结构"));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("unknown structure"));
+}
+
+#[test]
+fn cli_language_defaults_to_english_and_switches_between_en_and_zh() {
+    let default_short_help = Command::new(env!("CARGO_BIN_EXE_mcseed-finder"))
+        .arg("-h")
+        .env_remove("MCSEED_LANG")
+        .output()
+        .expect("CLI should start");
+    assert!(default_short_help.status.success());
+    assert!(String::from_utf8_lossy(&default_short_help.stdout).contains("Minecraft Java seed finder"));
+
+    let default_help = Command::new(env!("CARGO_BIN_EXE_mcseed-finder"))
+        .arg("--help")
+        .env_remove("MCSEED_LANG")
+        .output()
+        .expect("CLI should start");
+    assert!(default_help.status.success());
+    assert!(String::from_utf8_lossy(&default_help.stdout).contains("Search Minecraft Java seeds"));
+
+    let zh_help = Command::new(env!("CARGO_BIN_EXE_mcseed-finder"))
+        .args(["--lang", "zh", "-h"])
+        .env_remove("MCSEED_LANG")
+        .output()
+        .expect("CLI should start");
+    assert!(zh_help.status.success());
+    assert!(String::from_utf8_lossy(&zh_help.stdout).contains("Minecraft Java 种子筛选器"));
+
+    let env_zh_check = Command::new(env!("CARGO_BIN_EXE_mcseed-finder"))
+        .args(["check", "0", "--spawn-biome", "forest"])
+        .env("MCSEED_LANG", "zh")
+        .output()
+        .expect("CLI should start");
+    assert!(env_zh_check.status.success());
+    let env_zh_stdout = String::from_utf8_lossy(&env_zh_check.stdout);
+    assert!(env_zh_stdout.contains("[匹配]"));
+    assert!(env_zh_stdout.contains("出生生物群系 forest"));
+
+    let cli_en_override = Command::new(env!("CARGO_BIN_EXE_mcseed-finder"))
+        .args(["check", "0", "--spawn-biome", "forest", "--lang", "en"])
+        .env("MCSEED_LANG", "zh")
+        .output()
+        .expect("CLI should start");
+    assert!(cli_en_override.status.success());
+    let cli_en_stdout = String::from_utf8_lossy(&cli_en_override.stdout);
+    assert!(cli_en_stdout.contains("[MATCH]"));
+    assert!(cli_en_stdout.contains("spawn biome forest"));
+
+    let zh_error = Command::new(env!("CARGO_BIN_EXE_mcseed-finder"))
+        .args([
+            "check",
+            "0",
+            "--structure-near",
+            "not_a_structure:64",
+            "--lang",
+            "zh",
+        ])
+        .output()
+        .expect("CLI should start");
+    assert_eq!(zh_error.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&zh_error.stderr).contains("错误：未知结构"));
 }

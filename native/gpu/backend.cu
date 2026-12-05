@@ -151,7 +151,7 @@ extern "C" int32_t mcseed_gpu_device_count(
             mcseed_gpu_get_device_count(&devices),
             error,
             error_capacity,
-            "读取 GPU 设备数量"
+            "query GPU device count"
         ))
         return -2;
     *count = devices;
@@ -177,7 +177,7 @@ extern "C" int32_t mcseed_gpu_device_name(
             mcseed_gpu_get_device_properties(&properties, device),
             error,
             error_capacity,
-            "读取 GPU 设备属性"
+            "query GPU device properties"
         ))
         return -2;
     snprintf(name, name_capacity, "%s", properties.name);
@@ -264,7 +264,7 @@ static int mcseed_gpu_prepare_spawn_estimator(
         spawn_config->perlin_count > MCSEED_GPU_SPAWN_MAX_PERLINS ||
         spawn_config->fitness_scale == 0) {
         if (error && error_capacity)
-            snprintf(error, error_capacity, "GPU 出生点配置无效或不受支持");
+            snprintf(error, error_capacity, "GPU spawn configuration is invalid or unsupported");
         return 0;
     }
     outer_count = mcseed_gpu_build_spawn_offsets(
@@ -281,14 +281,14 @@ static int mcseed_gpu_prepare_spawn_estimator(
     );
     if (outer_count == 0 || inner_count == 0) {
         if (error && error_capacity)
-            snprintf(error, error_capacity, "GPU 出生点搜索偏移配置无效");
+            snprintf(error, error_capacity, "GPU spawn search offset configuration is invalid");
         return 0;
     }
     if (!mcseed_gpu_check(
             mcseed_gpu_malloc((void **)&context->spawn_config, sizeof(*spawn_config)),
             error,
             error_capacity,
-            "分配 GPU 出生点配置"
+            "allocate GPU spawn configuration"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_malloc(
@@ -297,7 +297,7 @@ static int mcseed_gpu_prepare_spawn_estimator(
             ),
             error,
             error_capacity,
-            "分配 GPU 出生点外层偏移"
+            "allocate GPU outer spawn offsets"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_malloc(
@@ -306,7 +306,7 @@ static int mcseed_gpu_prepare_spawn_estimator(
             ),
             error,
             error_capacity,
-            "分配 GPU 出生点内层偏移"
+            "allocate GPU inner spawn offsets"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_memcpy_async(
@@ -318,7 +318,7 @@ static int mcseed_gpu_prepare_spawn_estimator(
             ),
             error,
             error_capacity,
-            "上传 GPU 出生点配置"
+            "upload GPU spawn configuration"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_memcpy_async(
@@ -330,7 +330,7 @@ static int mcseed_gpu_prepare_spawn_estimator(
             ),
             error,
             error_capacity,
-            "上传 GPU 出生点外层偏移"
+            "upload GPU outer spawn offsets"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_memcpy_async(
@@ -342,7 +342,7 @@ static int mcseed_gpu_prepare_spawn_estimator(
             ),
             error,
             error_capacity,
-            "上传 GPU 出生点内层偏移"
+            "upload GPU inner spawn offsets"
         ))
         return 0;
     context->outer_spawn_offset_count = outer_count;
@@ -370,13 +370,13 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
         (!pair_predicates && pair_predicate_count != 0) ||
         (predicate_count == 0 && pair_predicate_count == 0)) {
         if (error && error_capacity)
-            snprintf(error, error_capacity, "GPU 预筛选计划不能为空");
+            snprintf(error, error_capacity, "GPU prefilter plan cannot be empty");
         return NULL;
     }
     context = (McSeedGpuContext *)calloc(1, sizeof(*context));
     if (!context) {
         if (error && error_capacity)
-            snprintf(error, error_capacity, "无法分配 GPU 上下文");
+            snprintf(error, error_capacity, "failed to allocate GPU context");
         return NULL;
     }
     context->device = device;
@@ -385,19 +385,19 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
     context->pair_predicate_count = pair_predicate_count;
 
     if (!mcseed_gpu_check(
-            mcseed_gpu_set_device(device), error, error_capacity, "选择 GPU 设备"
+            mcseed_gpu_set_device(device), error, error_capacity, "select GPU device"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_stream_create(&context->stream),
             error,
             error_capacity,
-            "创建 GPU stream"
+            "create GPU stream"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_malloc((void **)&context->configs, config_count * sizeof(*configs)),
             error,
             error_capacity,
-            "分配 GPU 结构配置"
+            "allocate GPU structure configs"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_memcpy_async(
@@ -409,7 +409,7 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
             ),
             error,
             error_capacity,
-            "上传 GPU 结构配置"
+            "upload GPU structure configs"
         )) {
         mcseed_gpu_context_cleanup(context);
         return NULL;
@@ -422,7 +422,7 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
             ),
             error,
             error_capacity,
-            "分配 GPU 条件配置"
+            "allocate GPU predicates"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_memcpy_async(
@@ -434,7 +434,7 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
             ),
             error,
             error_capacity,
-            "上传 GPU 条件配置"
+            "upload GPU predicates"
         ))) {
         mcseed_gpu_context_cleanup(context);
         return NULL;
@@ -447,7 +447,7 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
             ),
             error,
             error_capacity,
-            "分配 GPU 共址条件配置"
+            "allocate GPU pair predicates"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_memcpy_async(
@@ -459,7 +459,7 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
             ),
             error,
             error_capacity,
-            "上传 GPU 共址条件配置"
+            "upload GPU pair predicates"
         ))) {
         mcseed_gpu_context_cleanup(context);
         return NULL;
@@ -474,7 +474,7 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
             mcseed_gpu_stream_synchronize(context->stream),
             error,
             error_capacity,
-            "同步 GPU 条件配置"
+            "synchronize GPU condition setup"
         )) {
         mcseed_gpu_context_cleanup(context);
         return NULL;
@@ -504,7 +504,7 @@ static int mcseed_gpu_reserve_candidates(
     while (capacity < candidate_count) {
         if (capacity > SIZE_MAX / 2) {
             if (error && error_capacity)
-                snprintf(error, error_capacity, "GPU 候选批大小溢出");
+                snprintf(error, error_capacity, "GPU candidate batch size overflow");
             return 0;
         }
         capacity *= 2;
@@ -513,14 +513,14 @@ static int mcseed_gpu_reserve_candidates(
             mcseed_gpu_malloc((void **)&new_candidates, capacity * sizeof(*new_candidates)),
             error,
             error_capacity,
-            "分配 GPU 候选缓冲区"
+            "allocate GPU candidate buffer"
         ))
         return 0;
     if (!mcseed_gpu_check(
             mcseed_gpu_malloc((void **)&new_matches, capacity * sizeof(*new_matches)),
             error,
             error_capacity,
-            "分配 GPU 结果缓冲区"
+            "allocate GPU result buffer"
         )) {
         (void)mcseed_gpu_free(new_candidates);
         return 0;
@@ -532,7 +532,7 @@ static int mcseed_gpu_reserve_candidates(
             ),
             error,
             error_capacity,
-            "分配 GPU 出生点状态索引缓冲区"
+            "allocate GPU spawn state index buffer"
         )) {
         (void)mcseed_gpu_free(new_candidates);
         (void)mcseed_gpu_free(new_matches);
@@ -596,11 +596,11 @@ extern "C" int32_t mcseed_gpu_filter(
         return 0;
     if (candidate_count > (size_t)UINT32_MAX * threads) {
         if (error && error_capacity)
-            snprintf(error, error_capacity, "单批 GPU 候选数过大");
+            snprintf(error, error_capacity, "GPU batch candidate count is too large");
         return -2;
     }
     if (!mcseed_gpu_check(
-            mcseed_gpu_set_device(context->device), error, error_capacity, "选择 GPU 设备"
+            mcseed_gpu_set_device(context->device), error, error_capacity, "select GPU device"
         ) ||
         !mcseed_gpu_reserve_candidates(context, candidate_count, error, error_capacity) ||
         !mcseed_gpu_check(
@@ -613,7 +613,7 @@ extern "C" int32_t mcseed_gpu_filter(
             ),
             error,
             error_capacity,
-            "上传 GPU 候选种子"
+            "upload GPU candidate seeds"
         ))
         return -3;
 
@@ -647,7 +647,7 @@ extern "C" int32_t mcseed_gpu_filter(
     );
 #endif
     if (!mcseed_gpu_check(
-            mcseed_gpu_get_last_error(), error, error_capacity, "启动 GPU 预筛选内核"
+            mcseed_gpu_get_last_error(), error, error_capacity, "launch GPU prefilter kernel"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_memcpy_async(
@@ -659,13 +659,13 @@ extern "C" int32_t mcseed_gpu_filter(
             ),
             error,
             error_capacity,
-            "下载 GPU 预筛选结果"
+            "download GPU prefilter results"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_stream_synchronize(context->stream),
             error,
             error_capacity,
-            "同步 GPU 预筛选"
+            "synchronize GPU prefilter"
         ))
         return -4;
     return 0;
@@ -693,18 +693,18 @@ static int32_t mcseed_gpu_run_spawn_stage(
         return -1;
     if (!context->spawn_config) {
         if (error && error_capacity)
-            snprintf(error, error_capacity, "当前 GPU 上下文未启用出生点估算");
+            snprintf(error, error_capacity, "GPU spawn estimation is not enabled for this context");
         return -2;
     }
     if (candidate_count == 0)
         return 0;
     if (candidate_count > UINT32_MAX) {
         if (error && error_capacity)
-            snprintf(error, error_capacity, "单批 GPU 出生点候选数过大");
+            snprintf(error, error_capacity, "GPU spawn batch candidate count is too large");
         return -3;
     }
     if (!mcseed_gpu_check(
-            mcseed_gpu_set_device(context->device), error, error_capacity, "选择 GPU 设备"
+            mcseed_gpu_set_device(context->device), error, error_capacity, "select GPU device"
         ) ||
         !mcseed_gpu_reserve_candidates(context, candidate_count, error, error_capacity) ||
         !mcseed_gpu_check(
@@ -717,7 +717,7 @@ static int32_t mcseed_gpu_run_spawn_stage(
             ),
             error,
             error_capacity,
-            "上传 GPU 出生点候选种子"
+            "upload GPU spawn candidate seeds"
         ))
         return -4;
 
@@ -732,7 +732,7 @@ static int32_t mcseed_gpu_run_spawn_stage(
                 ),
                 error,
                 error_capacity,
-                "上传 GPU 出生点状态索引"
+                "upload GPU spawn state indices"
             ))
             return -4;
         device_state_indices = context->spawn_state_indices;
@@ -812,7 +812,7 @@ static int32_t mcseed_gpu_run_spawn_stage(
     }
 #endif
     if (!mcseed_gpu_check(
-            mcseed_gpu_get_last_error(), error, error_capacity, "启动 GPU 出生点估算内核"
+            mcseed_gpu_get_last_error(), error, error_capacity, "launch GPU spawn estimation kernel"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_memcpy_async(
@@ -824,13 +824,13 @@ static int32_t mcseed_gpu_run_spawn_stage(
             ),
             error,
             error_capacity,
-            "下载 GPU 出生点估算结果"
+            "download GPU spawn estimation results"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_stream_synchronize(context->stream),
             error,
             error_capacity,
-            "同步 GPU 出生点估算"
+            "synchronize GPU spawn estimation"
         ))
         return -5;
     if (stage == MCSEED_GPU_SPAWN_STAGE_OUTER && spawn_states)

@@ -3,6 +3,7 @@ mod cli;
 mod config;
 mod domain;
 mod engine;
+mod i18n;
 mod native;
 mod output;
 
@@ -10,7 +11,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::{Result, bail};
-use clap::Parser;
+use clap::FromArgMatches;
 use serde_json::json;
 
 use crate::accelerator::{AcceleratorKind, SearchAccelerator};
@@ -20,20 +21,28 @@ use crate::engine::{
     DEFAULT_BATCH_SIZE, DEFAULT_END, DEFAULT_RESULTS, DEFAULT_START, FULL_SEED_SPACE, SearchMode,
     SearchSettings, default_thread_count, evaluate_seed, generate_random_search_seed, search,
 };
+use crate::i18n::tr;
 
 fn main() -> ExitCode {
-    match run() {
+    let initial_language = i18n::detect_initial_language();
+    i18n::set_language(initial_language);
+
+    match run(initial_language) {
         Ok(true) => ExitCode::SUCCESS,
         Ok(false) => ExitCode::from(1),
         Err(error) => {
-            eprintln!("错误：{error:#}");
+            eprintln!("{}{error:#}", tr("Error: ", "错误："));
             ExitCode::from(2)
         }
     }
 }
 
-fn run() -> Result<bool> {
-    let cli = Cli::parse();
+fn run(initial_language: i18n::Language) -> Result<bool> {
+    let matches = cli::localized_command(initial_language).get_matches();
+    let cli = Cli::from_arg_matches(&matches)?;
+    let language = i18n::resolve_runtime_language(cli.lang)?;
+    i18n::set_language(language);
+
     match cli.command {
         Command::Find(arguments) => {
             let (file, filter) = load_filter(&arguments.filters)?;
@@ -80,10 +89,22 @@ fn search_settings(arguments: &crate::cli::FindArgs, file: &FileConfig) -> Resul
 
     let mode = if random {
         if arguments.start.is_some() || arguments.end.is_some() {
-            bail!("随机模式不能设置 start/end；请使用 --max-attempts 限制检查数量");
+            bail!(
+                "{}",
+                tr(
+                    "random mode cannot set start/end; use --max-attempts to limit the number of checks",
+                    "随机模式不能设置 start/end；请使用 --max-attempts 限制检查数量",
+                )
+            );
         }
         if !arguments.random && (file.search.start.is_some() || file.search.end.is_some()) {
-            bail!("JSON 随机模式不能同时设置 start/end");
+            bail!(
+                "{}",
+                tr(
+                    "JSON random mode cannot also set start/end",
+                    "JSON 随机模式不能同时设置 start/end",
+                )
+            );
         }
         SearchMode::Random {
             random_seed: configured_random_seed.unwrap_or_else(generate_random_search_seed),
@@ -91,7 +112,13 @@ fn search_settings(arguments: &crate::cli::FindArgs, file: &FileConfig) -> Resul
         }
     } else {
         if configured_random_seed.is_some() || configured_max_attempts.is_some() {
-            bail!("random_seed/max_attempts 只能用于随机模式；请同时设置 --random");
+            bail!(
+                "{}",
+                tr(
+                    "random_seed/max_attempts can only be used in random mode; pass --random as well",
+                    "random_seed/max_attempts 只能用于随机模式；请同时设置 --random",
+                )
+            );
         }
         SearchMode::Sequential {
             start: configured_start.unwrap_or(DEFAULT_START),
@@ -200,7 +227,13 @@ fn list_structures(as_json: bool) -> Result<()> {
 
 fn reject_piece_list_filter(structure: Option<&str>) -> Result<()> {
     if structure.is_some() {
-        bail!("--structure 只能与 `list pieces` 一起使用");
+        bail!(
+            "{}",
+            tr(
+                "--structure can only be used with `list pieces`",
+                "--structure 只能与 `list pieces` 一起使用",
+            )
+        );
     }
     Ok(())
 }

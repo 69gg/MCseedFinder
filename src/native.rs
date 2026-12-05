@@ -4,6 +4,7 @@ use std::ptr::NonNull;
 use anyhow::{Context, Result, anyhow, bail};
 
 use crate::domain::{Dimension, Position, SpawnInfo};
+use crate::i18n::{is_zh, tr};
 
 const HIT_CAPACITY: usize = 8;
 
@@ -305,11 +306,20 @@ pub enum PieceAccuracy {
 }
 
 impl PieceAccuracy {
-    pub const fn description(self) -> &'static str {
+    pub fn description(self) -> &'static str {
         match self {
-            Self::Exact => "部件类型与水平布局精确",
-            Self::ApproximateTerrain => "模板池与随机序列精确，地表高度近似",
-            Self::Partial => "底层只实现该结构的稳定部件子集",
+            Self::Exact => tr(
+                "exact piece types and horizontal layout",
+                "部件类型与水平布局精确",
+            ),
+            Self::ApproximateTerrain => tr(
+                "exact template pools and RNG sequence, approximate surface terrain",
+                "模板池与随机序列精确，地表高度近似",
+            ),
+            Self::Partial => tr(
+                "only a stable subset of pieces is implemented natively",
+                "底层只实现该结构的稳定部件子集",
+            ),
         }
     }
 }
@@ -322,11 +332,20 @@ pub enum StructureAccuracy {
 }
 
 impl StructureAccuracy {
-    pub const fn description(self) -> &'static str {
+    pub fn description(self) -> &'static str {
         match self {
-            Self::PlacementAndBiome => "放置、生物群系及可用地形校验",
-            Self::ApproximateTerrain => "放置与生物群系精确，地表高度近似",
-            Self::CandidateOnly => "放置与生物群系精确，内部地形可能使生成失败",
+            Self::PlacementAndBiome => tr(
+                "placement, biome, and terrain checks",
+                "放置、生物群系及可用地形校验",
+            ),
+            Self::ApproximateTerrain => tr(
+                "exact placement and biome, approximate surface terrain",
+                "放置与生物群系精确，地表高度近似",
+            ),
+            Self::CandidateOnly => tr(
+                "exact placement and biome; internal terrain may reject generation",
+                "放置与生物群系精确，内部地形可能使生成失败",
+            ),
         }
     }
 }
@@ -367,8 +386,13 @@ pub(crate) struct NativeSpawn {
 
 impl NativeSpawn {
     pub fn into_info(self) -> Result<SpawnInfo> {
-        let biome = biome_name(self.biome_id)
-            .ok_or_else(|| anyhow!("出生点返回了未知生物群系 ID {}", self.biome_id))?;
+        let biome = biome_name(self.biome_id).ok_or_else(|| {
+            if is_zh() {
+                anyhow!("出生点返回了未知生物群系 ID {}", self.biome_id)
+            } else {
+                anyhow!("spawn returned unknown biome ID {}", self.biome_id)
+            }
+        })?;
         Ok(SpawnInfo {
             position: self.position,
             biome,
@@ -384,7 +408,12 @@ pub struct NativeContext {
 impl NativeContext {
     pub fn new() -> Result<Self> {
         let raw = unsafe { mcseed_context_create() };
-        let raw = NonNull::new(raw).ok_or_else(|| anyhow!("无法分配世界生成器"))?;
+        let raw = NonNull::new(raw).ok_or_else(|| {
+            anyhow!(
+                "{}",
+                tr("failed to allocate world generator", "无法分配世界生成器")
+            )
+        })?;
         Ok(Self { raw })
     }
 
@@ -396,7 +425,7 @@ impl NativeContext {
         let mut raw_hit = RawHit::default();
         let mut biome_id = -1;
         let status = unsafe { mcseed_spawn(self.raw.as_ptr(), &mut raw_hit, &mut biome_id) };
-        ensure_status(status, "计算出生点")?;
+        ensure_status(status, tr("compute spawn", "计算出生点"))?;
         Ok(NativeSpawn {
             position: Position {
                 x: raw_hit.x,
@@ -419,7 +448,10 @@ impl NativeContext {
                 &mut biome_id,
             )
         };
-        ensure_status(status, "从估算点细化出生点")?;
+        ensure_status(
+            status,
+            tr("refine spawn from estimate", "从估算点细化出生点"),
+        )?;
         Ok(NativeSpawn {
             position: Position {
                 x: raw_hit.x,
@@ -437,7 +469,13 @@ impl NativeContext {
     pub(crate) fn first_end_gateway_exit(&mut self) -> Result<Position> {
         let mut raw_hit = RawHit::default();
         let status = unsafe { mcseed_first_end_gateway_exit(self.raw.as_ptr(), &mut raw_hit) };
-        ensure_status(status, "计算首个末地折跃门的外岛出口")?;
+        ensure_status(
+            status,
+            tr(
+                "compute first End gateway outer-island exit",
+                "计算首个末地折跃门的外岛出口",
+            ),
+        )?;
         Ok(Position {
             x: raw_hit.x,
             y: None,
@@ -448,7 +486,7 @@ impl NativeContext {
     pub(crate) fn estimated_spawn(&mut self) -> Result<Position> {
         let mut raw_hit = RawHit::default();
         let status = unsafe { mcseed_estimated_spawn(self.raw.as_ptr(), &mut raw_hit) };
-        ensure_status(status, "估算出生点")?;
+        ensure_status(status, tr("estimate spawn", "估算出生点"))?;
         Ok(Position {
             x: raw_hit.x,
             y: None,
@@ -460,7 +498,10 @@ impl NativeContext {
     fn estimated_spawn_reference(&mut self) -> Result<Position> {
         let mut raw_hit = RawHit::default();
         let status = unsafe { mcseed_estimated_spawn_reference(self.raw.as_ptr(), &mut raw_hit) };
-        ensure_status(status, "使用参考算法估算出生点")?;
+        ensure_status(
+            status,
+            tr("estimate spawn with reference algorithm", "使用参考算法估算出生点"),
+        )?;
         Ok(Position {
             x: raw_hit.x,
             y: None,
@@ -507,7 +548,7 @@ impl NativeContext {
                 &mut limit_reached,
             )
         };
-        ensure_status(status, "扫描生物群系")?;
+        ensure_status(status, tr("scan biomes", "扫描生物群系"))?;
         Ok(scan_result(raw_hits, found, limit_reached))
     }
 
@@ -543,7 +584,7 @@ impl NativeContext {
                 &mut limit_reached,
             )
         };
-        ensure_status(status, "扫描结构")?;
+        ensure_status(status, tr("scan structures", "扫描结构"))?;
         Ok(scan_result(raw_hits, found, limit_reached))
     }
 
@@ -559,11 +600,19 @@ impl NativeContext {
         collect_hits: bool,
     ) -> Result<PieceScanResult> {
         if selectors.is_empty() {
-            bail!("子结构选择器不能为空");
+            bail!(
+                "{}",
+                tr("piece selector list cannot be empty", "子结构选择器不能为空")
+            );
         }
         let selectors = selectors
             .iter()
-            .map(|selector| CString::new(selector.as_str()).context("子结构选择器包含 NUL 字符"))
+            .map(|selector| {
+                CString::new(selector.as_str()).context(tr(
+                    "piece selector contains NUL byte",
+                    "子结构选择器包含 NUL 字符",
+                ))
+            })
             .collect::<Result<Vec<_>>>()?;
         let selector_pointers: Vec<*const c_char> =
             selectors.iter().map(|selector| selector.as_ptr()).collect();
@@ -595,7 +644,7 @@ impl NativeContext {
                 &mut limit_reached,
             )
         };
-        ensure_status(status, "扫描结构子部件")?;
+        ensure_status(status, tr("scan structure pieces", "扫描结构子部件"))?;
         let stored = usize::try_from(found)
             .unwrap_or(usize::MAX)
             .min(raw_hits.len());
@@ -620,7 +669,10 @@ impl NativeContext {
         let status = unsafe {
             mcseed_nearest_stronghold_portal(self.raw.as_ptr(), anchor_x, anchor_z, &mut raw_hit)
         };
-        ensure_status(status, "定位最近要塞传送门房")?;
+        ensure_status(
+            status,
+            tr("locate nearest stronghold portal room", "定位最近要塞传送门房"),
+        )?;
         native_piece_hit(raw_hit)
     }
 }
@@ -628,8 +680,17 @@ impl NativeContext {
 fn native_piece_hit(hit: RawPieceHit) -> Result<NativePieceHit> {
     let eye_mask = match hit.eye_mask {
         -1 => None,
-        0..=0x0fff => Some(u16::try_from(hit.eye_mask).context("末地传送门眼框掩码无效")?),
-        value => bail!("末地传送门眼框掩码超出 12 位范围：{value}"),
+        0..=0x0fff => Some(u16::try_from(hit.eye_mask).context(tr(
+            "invalid end portal eye mask",
+            "末地传送门眼框掩码无效",
+        ))?),
+        value => {
+            if is_zh() {
+                bail!("末地传送门眼框掩码超出 12 位范围：{value}");
+            } else {
+                bail!("end portal eye mask out of 12-bit range: {value}");
+            }
+        }
     };
     Ok(NativePieceHit {
         name: required_c_string(hit.name)?,
@@ -656,7 +717,7 @@ impl Drop for NativeContext {
 pub fn biomes() -> Result<Vec<BiomeInfo>> {
     let count = unsafe { mcseed_biome_count() };
     if count < 0 {
-        bail!("读取生物群系列表失败");
+        bail!("{}", tr("failed to read biome registry", "读取生物群系列表失败"));
     }
     (0..count)
         .map(|index| {
@@ -665,8 +726,13 @@ pub fn biomes() -> Result<Vec<BiomeInfo>> {
             Ok(BiomeInfo {
                 id,
                 name: required_c_string(unsafe { mcseed_biome_name_at(index) })?,
-                dimension: Dimension::from_raw(dimension)
-                    .ok_or_else(|| anyhow!("生物群系 {id} 的维度无效：{dimension}"))?,
+                dimension: Dimension::from_raw(dimension).ok_or_else(|| {
+                    if is_zh() {
+                        anyhow!("生物群系 {id} 的维度无效：{dimension}")
+                    } else {
+                        anyhow!("invalid dimension for biome {id}: {dimension}")
+                    }
+                })?,
             })
         })
         .collect()
@@ -675,7 +741,7 @@ pub fn biomes() -> Result<Vec<BiomeInfo>> {
 pub fn structures() -> Result<Vec<StructureInfo>> {
     let count = unsafe { mcseed_structure_count() };
     if count < 0 {
-        bail!("读取结构列表失败");
+        bail!("{}", tr("failed to read structure registry", "读取结构列表失败"));
     }
     (0..count)
         .map(|index| {
@@ -685,13 +751,24 @@ pub fn structures() -> Result<Vec<StructureInfo>> {
                 0 => StructureAccuracy::PlacementAndBiome,
                 1 => StructureAccuracy::ApproximateTerrain,
                 2 => StructureAccuracy::CandidateOnly,
-                value => bail!("结构 {id} 的精度等级无效：{value}"),
+                value => {
+                    if is_zh() {
+                        bail!("结构 {id} 的精度等级无效：{value}");
+                    } else {
+                        bail!("invalid accuracy level for structure {id}: {value}");
+                    }
+                }
             };
             Ok(StructureInfo {
                 id,
                 name: required_c_string(unsafe { mcseed_structure_name_at(index) })?,
-                dimension: Dimension::from_raw(dimension)
-                    .ok_or_else(|| anyhow!("结构 {id} 的维度无效：{dimension}"))?,
+                dimension: Dimension::from_raw(dimension).ok_or_else(|| {
+                    if is_zh() {
+                        anyhow!("结构 {id} 的维度无效：{dimension}")
+                    } else {
+                        anyhow!("invalid dimension for structure {id}: {dimension}")
+                    }
+                })?,
                 accuracy,
             })
         })
@@ -701,7 +778,7 @@ pub fn structures() -> Result<Vec<StructureInfo>> {
 pub fn pieces() -> Result<Vec<PieceInfo>> {
     let count = unsafe { mcseed_piece_count() };
     if count < 0 {
-        bail!("读取子结构列表失败");
+        bail!("{}", tr("failed to read piece registry", "读取子结构列表失败"));
     }
     (0..count)
         .map(|index| {
@@ -710,12 +787,24 @@ pub fn pieces() -> Result<Vec<PieceInfo>> {
                 0 => PieceAccuracy::Exact,
                 1 => PieceAccuracy::ApproximateTerrain,
                 2 => PieceAccuracy::Partial,
-                value => bail!("子结构注册项 {index} 的精度等级无效：{value}"),
+                value => {
+                    if is_zh() {
+                        bail!("子结构注册项 {index} 的精度等级无效：{value}");
+                    } else {
+                        bail!("invalid accuracy level for piece entry {index}: {value}");
+                    }
+                }
             };
             let is_group = match unsafe { mcseed_piece_is_group_at(index) } {
                 0 => false,
                 1 => true,
-                value => bail!("子结构注册项 {index} 的分组标志无效：{value}"),
+                value => {
+                    if is_zh() {
+                        bail!("子结构注册项 {index} 的分组标志无效：{value}");
+                    } else {
+                        bail!("invalid group flag for piece entry {index}: {value}");
+                    }
+                }
             };
             Ok(PieceInfo {
                 structure_id,
@@ -729,29 +818,54 @@ pub fn pieces() -> Result<Vec<PieceInfo>> {
 
 pub fn biome_by_name(name: &str) -> Result<BiomeInfo> {
     let normalized = normalize_resource_name(name);
-    let c_name = CString::new(normalized.as_str()).context("生物群系名称包含 NUL 字符")?;
+    let c_name = CString::new(normalized.as_str()).context(tr(
+        "biome name contains NUL byte",
+        "生物群系名称包含 NUL 字符",
+    ))?;
     let id = unsafe { mcseed_biome_id_from_name(c_name.as_ptr()) };
     if id < 0 {
-        bail!("未知生物群系 {name:?}；运行 `mcseed-finder list biomes` 查看名称");
+        if is_zh() {
+            bail!("未知生物群系 {name:?}；运行 `mcseed-finder list biomes` 查看名称");
+        } else {
+            bail!("unknown biome {name:?}; run `mcseed-finder list biomes` to list valid names");
+        }
     }
-    let info = biomes()?
-        .into_iter()
-        .find(|candidate| candidate.id == id)
-        .ok_or_else(|| anyhow!("生物群系注册表中缺少 ID {id}"))?;
+    let info = biomes()?.into_iter().find(|candidate| candidate.id == id).ok_or_else(|| {
+        if is_zh() {
+            anyhow!("生物群系注册表中缺少 ID {id}")
+        } else {
+            anyhow!("biome registry missing ID {id}")
+        }
+    })?;
     Ok(info)
 }
 
 pub fn structure_by_name(name: &str) -> Result<StructureInfo> {
     let normalized = normalize_resource_name(name);
-    let c_name = CString::new(normalized.as_str()).context("结构名称包含 NUL 字符")?;
+    let c_name = CString::new(normalized.as_str()).context(tr(
+        "structure name contains NUL byte",
+        "结构名称包含 NUL 字符",
+    ))?;
     let id = unsafe { mcseed_structure_id_from_name(c_name.as_ptr()) };
     if id < 0 {
-        bail!("未知结构 {name:?}；运行 `mcseed-finder list structures` 查看名称");
+        if is_zh() {
+            bail!("未知结构 {name:?}；运行 `mcseed-finder list structures` 查看名称");
+        } else {
+            bail!(
+                "unknown structure {name:?}; run `mcseed-finder list structures` to list valid names"
+            );
+        }
     }
     structures()?
         .into_iter()
         .find(|candidate| candidate.id == id)
-        .ok_or_else(|| anyhow!("结构注册表中缺少 ID {id}"))
+        .ok_or_else(|| {
+            if is_zh() {
+                anyhow!("结构注册表中缺少 ID {id}")
+            } else {
+                anyhow!("structure registry missing ID {id}")
+            }
+        })
 }
 
 pub(crate) fn gpu_structure_config(structure_id: i32) -> Result<Option<GpuStructureConfig>> {
@@ -759,16 +873,32 @@ pub(crate) fn gpu_structure_config(structure_id: i32) -> Result<Option<GpuStruct
     match unsafe { mcseed_structure_gpu_config(structure_id, &mut config) } {
         1 => {
             if config.kind <= 0 || config.region_size <= 0 || config.chunk_range <= 0 {
-                bail!("结构 {structure_id} 返回了无效的 GPU 放置配置");
+                if is_zh() {
+                    bail!("结构 {structure_id} 返回了无效的 GPU 放置配置");
+                } else {
+                    bail!("structure {structure_id} returned invalid GPU placement config");
+                }
             }
             if config.kind == GPU_PLACEMENT_STRONGHOLD && (config.salt <= 0 || config.reserved < 0)
             {
-                bail!("结构 {structure_id} 返回了无效的 GPU 强要塞配置");
+                if is_zh() {
+                    bail!("结构 {structure_id} 返回了无效的 GPU 强要塞配置");
+                } else {
+                    bail!("structure {structure_id} returned invalid GPU stronghold config");
+                }
             }
             Ok(Some(config))
         }
         0 => Ok(None),
-        status => bail!("读取结构 {structure_id} 的 GPU 放置配置失败（错误码 {status}）"),
+        status => {
+            if is_zh() {
+                bail!("读取结构 {structure_id} 的 GPU 放置配置失败（错误码 {status}）");
+            } else {
+                bail!(
+                    "failed to read GPU placement config for structure {structure_id} (status {status})"
+                );
+            }
+        }
     }
 }
 
@@ -777,7 +907,13 @@ pub(crate) fn spawn_refinement_radius() -> Result<Option<u32>> {
     match unsafe { mcseed_spawn_refinement_radius(&mut radius) } {
         1 => Ok(Some(radius)),
         0 => Ok(None),
-        status => bail!("读取出生点细化半径失败（错误码 {status}）"),
+        status => {
+            if is_zh() {
+                bail!("读取出生点细化半径失败（错误码 {status}）");
+            } else {
+                bail!("failed to read spawn refinement radius (status {status})");
+            }
+        }
     }
 }
 
@@ -786,7 +922,13 @@ pub(crate) fn spawn_origin_radius() -> Result<Option<u32>> {
     match unsafe { mcseed_spawn_origin_radius(&mut radius) } {
         1 => Ok(Some(radius)),
         0 => Ok(None),
-        status => bail!("读取出生点原点半径失败（错误码 {status}）"),
+        status => {
+            if is_zh() {
+                bail!("读取出生点原点半径失败（错误码 {status}）");
+            } else {
+                bail!("failed to read spawn origin radius (status {status})");
+            }
+        }
     }
 }
 
@@ -795,7 +937,13 @@ pub(crate) fn end_gateway_gpu_margin() -> Result<Option<u32>> {
     match unsafe { mcseed_end_gateway_gpu_margin(&mut radius) } {
         1 => Ok(Some(radius)),
         0 => Ok(None),
-        status => bail!("读取末地折跃门 GPU 包络半径失败（错误码 {status}）"),
+        status => {
+            if is_zh() {
+                bail!("读取末地折跃门 GPU 包络半径失败（错误码 {status}）");
+            } else {
+                bail!("failed to read End gateway GPU margin (status {status})");
+            }
+        }
     }
 }
 
@@ -814,25 +962,59 @@ pub(crate) fn gpu_spawn_config() -> Result<Option<GpuSpawnConfig>> {
                 || config.output_rounding_radius == 0
                 || config.fitness_scale == 0
             {
-                bail!("当前版本返回了无效的 GPU 出生点配置");
+                bail!(
+                    "{}",
+                    tr(
+                        "active version returned invalid GPU spawn config",
+                        "当前版本返回了无效的 GPU 出生点配置",
+                    )
+                );
             }
             for noise in &config.noises {
                 let a_end = noise
                     .octave_a_offset
                     .checked_add(noise.octave_a_count)
-                    .ok_or_else(|| anyhow!("GPU 出生点 octave A 范围溢出"))?;
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "{}",
+                            tr(
+                                "GPU spawn octave A range overflow",
+                                "GPU 出生点 octave A 范围溢出",
+                            )
+                        )
+                    })?;
                 let b_end = noise
                     .octave_b_offset
                     .checked_add(noise.octave_b_count)
-                    .ok_or_else(|| anyhow!("GPU 出生点 octave B 范围溢出"))?;
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "{}",
+                            tr(
+                                "GPU spawn octave B range overflow",
+                                "GPU 出生点 octave B 范围溢出",
+                            )
+                        )
+                    })?;
                 if a_end > config.perlin_count || b_end > config.perlin_count {
-                    bail!("GPU 出生点噪声引用了范围外的 Perlin octave");
+                    bail!(
+                        "{}",
+                        tr(
+                            "GPU spawn noise references an out-of-range Perlin octave",
+                            "GPU 出生点噪声引用了范围外的 Perlin octave",
+                        )
+                    );
                 }
             }
             Ok(Some(config))
         }
         0 => Ok(None),
-        status => bail!("读取 GPU 出生点配置失败（错误码 {status}）"),
+        status => {
+            if is_zh() {
+                bail!("读取 GPU 出生点配置失败（错误码 {status}）");
+            } else {
+                bail!("failed to read GPU spawn config (status {status})");
+            }
+        }
     }
 }
 
@@ -880,7 +1062,10 @@ pub(crate) fn gpu_reference_pair_filter(
 
 pub fn piece_selector(structure_id: i32, name: &str) -> Result<String> {
     let normalized = normalize_resource_name(name);
-    let c_name = CString::new(normalized.as_str()).context("子结构名称包含 NUL 字符")?;
+    let c_name = CString::new(normalized.as_str()).context(tr(
+        "piece selector contains NUL byte",
+        "子结构名称包含 NUL 字符",
+    ))?;
     let valid = unsafe { mcseed_piece_selector_valid(structure_id, c_name.as_ptr()) };
     if valid == 0 {
         let structure = structures()?
@@ -888,9 +1073,15 @@ pub fn piece_selector(structure_id: i32, name: &str) -> Result<String> {
             .find(|candidate| candidate.id == structure_id)
             .map(|candidate| candidate.name)
             .unwrap_or_else(|| structure_id.to_string());
-        bail!(
-            "结构 {structure} 不支持子结构选择器 {name:?}；运行 `mcseed-finder list pieces` 查看名称"
-        );
+        if is_zh() {
+            bail!(
+                "结构 {structure} 不支持子结构选择器 {name:?}；运行 `mcseed-finder list pieces` 查看名称"
+            );
+        } else {
+            bail!(
+                "structure {structure} does not support piece selector {name:?}; run `mcseed-finder list pieces` to list valid names"
+            );
+        }
     }
     Ok(normalized)
 }
@@ -937,13 +1128,23 @@ fn scan_result(raw_hits: Vec<RawHit>, found: u64, limit_reached: i32) -> ScanRes
 fn ensure_status(status: i32, operation: &str) -> Result<()> {
     if status == 0 {
         Ok(())
-    } else {
+    } else if is_zh() {
         bail!("{operation}失败（原生世界生成器错误码 {status}）")
+    } else {
+        bail!("{operation} failed (native worldgen status {status})")
     }
 }
 
 fn required_c_string(pointer: *const c_char) -> Result<String> {
-    optional_c_string(pointer).ok_or_else(|| anyhow!("原生注册表返回了空名称"))
+    optional_c_string(pointer).ok_or_else(|| {
+        anyhow!(
+            "{}",
+            tr(
+                "native registry returned an empty string",
+                "原生注册表返回了空名称",
+            )
+        )
+    })
 }
 
 fn optional_c_string(pointer: *const c_char) -> Option<String> {

@@ -8,12 +8,15 @@ use clap::ValueEnum;
 use serde::Deserialize;
 
 use crate::config::{Anchor, CompiledCondition, CompiledFilter};
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+use crate::i18n::tr_gpu_backend_message;
+use crate::i18n::{is_zh, tr};
 use crate::native::{
     self, GpuCandidate, GpuPairPredicate, GpuPredicate, GpuSpawnConfig, GpuStructureConfig,
 };
 
 #[cfg(all(feature = "cuda", feature = "rocm"))]
-compile_error!("cuda 与 rocm feature 不能同时启用");
+compile_error!("cuda and rocm features cannot be enabled simultaneously");
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 const ERROR_CAPACITY: usize = 512;
@@ -37,14 +40,10 @@ const GPU_GROUPED_PAIR_MIN_PREDICATES: usize = 5;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
 pub enum AcceleratorKind {
-    /// 使用构建时包含且运行时可用的 GPU，否则安全回退 CPU
     #[default]
     Auto,
-    /// 仅使用多线程 CPU
     Cpu,
-    /// NVIDIA CUDA；构建时需要 `--features cuda`
     Cuda,
-    /// AMD ROCm/HIP；构建时需要 `--features rocm`
     #[serde(alias = "hip")]
     #[value(alias = "hip")]
     Rocm,
@@ -79,15 +78,28 @@ impl AcceleratorInfo {
                     .as_deref()
                     .map(|name| format!(" ({name})"))
                     .unwrap_or_default();
-                format!(
-                    "{}:{device}{name}，{} 个保守预筛选条件",
-                    self.backend, self.predicate_count
-                )
+                if is_zh() {
+                    format!(
+                        "{}:{device}{name}，{} 个保守预筛选条件",
+                        self.backend, self.predicate_count
+                    )
+                } else {
+                    format!(
+                        "{}:{device}{name}, {} conservative prefilter predicates",
+                        self.backend, self.predicate_count
+                    )
+                }
             }
             None => self.backend.to_owned(),
         };
         match &self.note {
-            Some(note) => format!("{description}（{note}）"),
+            Some(note) => {
+                if is_zh() {
+                    format!("{description}（{note}）")
+                } else {
+                    format!("{description} ({note})")
+                }
+            }
             None => description,
         }
     }
@@ -191,21 +203,42 @@ impl GpuPlan {
                 let Some(margin) = native::end_gateway_gpu_margin()? else {
                     return Ok(());
                 };
-                let radius = radius
-                    .checked_add(margin)
-                    .ok_or_else(|| anyhow!("末地折跃门 GPU 包络半径溢出"))?;
+                let radius = radius.checked_add(margin).ok_or_else(|| {
+                    anyhow!(
+                        "{}",
+                        tr(
+                            "End gateway GPU envelope radius overflow",
+                            "末地折跃门 GPU 包络半径溢出",
+                        )
+                    )
+                })?;
                 (GPU_ANCHOR_END_GATEWAY, 0, 0, radius)
             }
             Anchor::Coordinates { x, z } => (GPU_ANCHOR_COORDINATES, x, z, radius),
         };
-        let offset = u32::try_from(self.configs.len()).context("GPU 结构配置数量超出 u32")?;
+        let offset = u32::try_from(self.configs.len()).context(tr(
+            "GPU structure config count exceeds u32",
+            "GPU 结构配置数量超出 u32",
+        ))?;
         self.configs.extend(configs);
-        let end = u32::try_from(self.configs.len()).context("GPU 结构配置数量超出 u32")?;
-        let count = end
-            .checked_sub(offset)
-            .ok_or_else(|| anyhow!("GPU 结构配置范围溢出"))?;
+        let end = u32::try_from(self.configs.len()).context(tr(
+            "GPU structure config count exceeds u32",
+            "GPU 结构配置数量超出 u32",
+        ))?;
+        let count = end.checked_sub(offset).ok_or_else(|| {
+            anyhow!(
+                "{}",
+                tr("GPU structure config range overflow", "GPU 结构配置范围溢出")
+            )
+        })?;
         if count == 0 {
-            bail!("内部错误：GPU 预筛选条件没有结构配置");
+            bail!(
+                "{}",
+                tr(
+                    "internal error: GPU prefilter predicate has no structure configs",
+                    "内部错误：GPU 预筛选条件没有结构配置",
+                )
+            );
         }
         self.predicates.push(GpuPredicate {
             config_offset: offset,
@@ -228,12 +261,22 @@ impl GpuPlan {
         };
         // floor(x / 8) 在每个轴上最多再引入不足 1 格的取整误差；
         // 用 2 格覆盖二维误差的欧氏长度（sqrt(2)）。
-        let nether_radius = spawn_radius
-            .div_ceil(8)
-            .checked_add(2)
-            .ok_or_else(|| anyhow!("下界出生点细化半径溢出"))?;
+        let nether_radius = spawn_radius.div_ceil(8).checked_add(2).ok_or_else(|| {
+            anyhow!(
+                "{}",
+                tr(
+                    "Nether spawn refinement radius overflow",
+                    "下界出生点细化半径溢出",
+                )
+            )
+        })?;
         let mut coarse = self.predicates.clone();
-        expand_spawn_predicates(&mut coarse, spawn_radius, nether_radius, "GPU 粗筛")?;
+        expand_spawn_predicates(
+            &mut coarse,
+            spawn_radius,
+            nether_radius,
+            tr("GPU coarse filter", "GPU 粗筛"),
+        )?;
         coarse.sort_by_key(|predicate| predicate_order_key(&self.configs, predicate));
         self.coarse_predicates = Some(coarse);
         Ok(())
@@ -253,13 +296,31 @@ impl GpuPlan {
             .inner_radius
             .checked_add(config.output_rounding_radius)
             .and_then(|radius| radius.checked_add(refinement_radius))
-            .ok_or_else(|| anyhow!("GPU 外层出生点包络半径溢出"))?;
-        let nether_radius = spawn_radius
-            .div_ceil(8)
-            .checked_add(2)
-            .ok_or_else(|| anyhow!("GPU 外层下界出生点包络半径溢出"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr(
+                        "GPU outer spawn envelope radius overflow",
+                        "GPU 外层出生点包络半径溢出",
+                    )
+                )
+            })?;
+        let nether_radius = spawn_radius.div_ceil(8).checked_add(2).ok_or_else(|| {
+            anyhow!(
+                "{}",
+                tr(
+                    "GPU outer Nether spawn envelope radius overflow",
+                    "GPU 外层下界出生点包络半径溢出",
+                )
+            )
+        })?;
         let mut predicates = self.predicates.clone();
-        expand_spawn_predicates(&mut predicates, spawn_radius, nether_radius, "GPU 外层粗筛")?;
+        expand_spawn_predicates(
+            &mut predicates,
+            spawn_radius,
+            nether_radius,
+            tr("GPU outer coarse filter", "GPU 外层粗筛"),
+        )?;
         predicates.sort_by_key(|predicate| predicate_order_key(&self.configs, predicate));
         self.outer_pair_predicates = build_same_anchor_pairs(
             &self.configs,
@@ -294,27 +355,40 @@ impl GpuPlan {
             return Ok(());
         };
         // floor(x / 8) 在每个轴上引入不足一格的误差；两格覆盖二维误差。
-        let nether_radius = spawn_radius
-            .div_ceil(8)
-            .checked_add(2)
-            .ok_or_else(|| anyhow!("下界出生点原点半径溢出"))?;
+        let nether_radius = spawn_radius.div_ceil(8).checked_add(2).ok_or_else(|| {
+            anyhow!(
+                "{}",
+                tr("Nether spawn origin radius overflow", "下界出生点原点半径溢出")
+            )
+        })?;
 
         self.pre_spawn_predicates = self.predicates.clone();
         for predicate in &mut self.pre_spawn_predicates {
             match predicate.anchor_kind {
                 GPU_ANCHOR_SPAWN => {
                     predicate.anchor_kind = GPU_ANCHOR_ORIGIN;
-                    predicate.radius = predicate
-                        .radius
-                        .checked_add(spawn_radius)
-                        .ok_or_else(|| anyhow!("出生点前主世界结构包络半径溢出"))?;
+                    predicate.radius = predicate.radius.checked_add(spawn_radius).ok_or_else(|| {
+                        anyhow!(
+                            "{}",
+                            tr(
+                                "pre-spawn Overworld structure envelope radius overflow",
+                                "出生点前主世界结构包络半径溢出",
+                            )
+                        )
+                    })?;
                 }
                 GPU_ANCHOR_NETHER_SPAWN => {
                     predicate.anchor_kind = GPU_ANCHOR_ORIGIN;
-                    predicate.radius = predicate
-                        .radius
-                        .checked_add(nether_radius)
-                        .ok_or_else(|| anyhow!("出生点前下界结构包络半径溢出"))?;
+                    predicate.radius =
+                        predicate.radius.checked_add(nether_radius).ok_or_else(|| {
+                            anyhow!(
+                                "{}",
+                                tr(
+                                    "pre-spawn Nether structure envelope radius overflow",
+                                    "出生点前下界结构包络半径溢出",
+                                )
+                            )
+                        })?;
                 }
                 _ => {}
             }
@@ -370,10 +444,13 @@ fn expand_spawn_predicates(
             GPU_ANCHOR_NETHER_SPAWN => nether_radius,
             _ => 0,
         };
-        predicate.radius = predicate
-            .radius
-            .checked_add(expansion)
-            .ok_or_else(|| anyhow!("{stage}半径溢出"))?;
+        predicate.radius = predicate.radius.checked_add(expansion).ok_or_else(|| {
+            if is_zh() {
+                anyhow!("{stage}半径溢出")
+            } else {
+                anyhow!("{stage} radius overflow")
+            }
+        })?;
     }
     Ok(())
 }
@@ -632,51 +709,84 @@ impl SearchAccelerator {
     ) -> Result<Self> {
         if requested == AcceleratorKind::Cpu {
             if requested_device.is_some() {
-                bail!("--gpu-device 不能与 --accelerator cpu 同时使用");
+                bail!(
+                    "{}",
+                    tr(
+                        "--gpu-device cannot be used with --accelerator cpu",
+                        "--gpu-device 不能与 --accelerator cpu 同时使用",
+                    )
+                );
             }
             return Ok(Self::cpu(None));
         }
 
         let plan = GpuPlan::compile(filter)?;
         if plan.predicates.is_empty() {
-            let reason = "当前条件没有可安全下推的结构放置筛选";
+            let reason = tr(
+                "no structure placement predicates can be safely offloaded",
+                "当前条件没有可安全下推的结构放置筛选",
+            );
             return if requested == AcceleratorKind::Auto {
                 Ok(Self::cpu(Some(reason.to_owned())))
-            } else {
+            } else if is_zh() {
                 bail!("无法启用 {}：{reason}", requested.label())
+            } else {
+                bail!("cannot enable {}: {reason}", requested.label())
             };
         }
 
         let Some(compiled) = compiled_backend() else {
             if requested != AcceleratorKind::Auto {
                 bail!(
-                    "当前二进制未包含 GPU 后端；CUDA 请使用 `cargo build --release --features cuda`，ROCm/HIP 请使用 `cargo build --release --features rocm`"
+                    "{}",
+                    tr(
+                        "this binary does not include a GPU backend; rebuild with `cargo build --release --features cuda` for CUDA or `cargo build --release --features rocm` for ROCm/HIP",
+                        "当前二进制未包含 GPU 后端；CUDA 请使用 `cargo build --release --features cuda`，ROCm/HIP 请使用 `cargo build --release --features rocm`",
+                    )
                 );
             }
             return Ok(Self::cpu(Some(
-                "当前二进制未编译 CUDA/ROCm 后端".to_owned(),
+                tr(
+                    "this binary was built without a CUDA/ROCm backend",
+                    "当前二进制未编译 CUDA/ROCm 后端",
+                )
+                .to_owned(),
             )));
         };
         if requested != AcceleratorKind::Auto && requested != compiled {
-            bail!(
-                "当前二进制包含 {} 后端，不能使用 --accelerator {}",
-                compiled.label(),
-                requested.label()
-            );
+            if is_zh() {
+                bail!(
+                    "当前二进制包含 {} 后端，不能使用 --accelerator {}",
+                    compiled.label(),
+                    requested.label()
+                );
+            } else {
+                bail!(
+                    "this binary includes the {} backend, cannot use --accelerator {}",
+                    compiled.label(),
+                    requested.label()
+                );
+            }
         }
 
         let count = match BackendContext::device_count() {
             Ok(count) => count,
             Err(error) if requested == AcceleratorKind::Auto => {
-                return Ok(Self::cpu(Some(format!(
-                    "{} 运行时不可用：{error:#}",
-                    compiled.label()
-                ))));
+                let note = if is_zh() {
+                    format!("{} 运行时不可用：{error:#}", compiled.label())
+                } else {
+                    format!("{} runtime unavailable: {error:#}", compiled.label())
+                };
+                return Ok(Self::cpu(Some(note)));
             }
             Err(error) => return Err(error),
         };
         if count == 0 {
-            let reason = format!("没有检测到 {} 设备", compiled.label());
+            let reason = if is_zh() {
+                format!("没有检测到 {} 设备", compiled.label())
+            } else {
+                format!("no {} devices detected", compiled.label())
+            };
             return if requested == AcceleratorKind::Auto {
                 Ok(Self::cpu(Some(reason)))
             } else {
@@ -685,16 +795,27 @@ impl SearchAccelerator {
         }
         let device = requested_device.unwrap_or(0);
         if device >= count {
-            bail!(
-                "GPU 设备索引 {device} 超出范围；{} 后端检测到 {count} 个设备",
-                compiled.label()
-            );
+            if is_zh() {
+                bail!(
+                    "GPU 设备索引 {device} 超出范围；{} 后端检测到 {count} 个设备",
+                    compiled.label()
+                );
+            } else {
+                bail!(
+                    "GPU device index {device} out of range; {} backend detected {count} devices",
+                    compiled.label()
+                );
+            }
         }
         let (device_name, device_note) = match BackendContext::device_name(device) {
             Ok(name) => (Some(name), None),
             Err(error) => (
                 None,
-                Some(format!("无法读取设备名称，但设备初始化成功：{error:#}")),
+                Some(if is_zh() {
+                    format!("无法读取设备名称，但设备初始化成功：{error:#}")
+                } else {
+                    format!("failed to read device name, but device initialized: {error:#}")
+                }),
             ),
         };
         let spawn_config = plan
@@ -747,10 +868,12 @@ impl SearchAccelerator {
         })() {
             Ok(backends) => backends,
             Err(error) if requested == AcceleratorKind::Auto => {
-                return Ok(Self::cpu(Some(format!(
-                    "{} 初始化失败：{error:#}",
-                    compiled.label()
-                ))));
+                let note = if is_zh() {
+                    format!("{} 初始化失败：{error:#}", compiled.label())
+                } else {
+                    format!("{} initialization failed: {error:#}", compiled.label())
+                };
+                return Ok(Self::cpu(Some(note)));
             }
             Err(error) => return Err(error),
         };
@@ -828,7 +951,13 @@ impl SearchAccelerator {
     pub fn estimate_spawns(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<GpuCandidate>> {
         match self {
             Self::Gpu { backend, .. } => backend.estimate_spawns(candidates),
-            Self::Cpu(_) => bail!("内部错误：CPU 搜索调用了 GPU 出生点估算"),
+            Self::Cpu(_) => bail!(
+                "{}",
+                tr(
+                    "internal error: CPU search invoked GPU spawn estimator",
+                    "内部错误：CPU 搜索调用了 GPU 出生点估算",
+                )
+            ),
         }
     }
 
@@ -838,7 +967,13 @@ impl SearchAccelerator {
     ) -> Result<Vec<GpuCandidate>> {
         match self {
             Self::Gpu { backend, .. } => backend.estimate_spawn_outer(candidates),
-            Self::Cpu(_) => bail!("内部错误：CPU 搜索调用了 GPU 外层出生点估算"),
+            Self::Cpu(_) => bail!(
+                "{}",
+                tr(
+                    "internal error: CPU search invoked GPU outer spawn estimator",
+                    "内部错误：CPU 搜索调用了 GPU 外层出生点估算",
+                )
+            ),
         }
     }
 
@@ -849,7 +984,13 @@ impl SearchAccelerator {
     ) -> Result<Vec<GpuCandidate>> {
         match self {
             Self::Gpu { backend, .. } => backend.refine_spawn_estimates(candidates, state_indices),
-            Self::Cpu(_) => bail!("内部错误：CPU 搜索调用了 GPU 内层出生点细化"),
+            Self::Cpu(_) => bail!(
+                "{}",
+                tr(
+                    "internal error: CPU search invoked GPU inner spawn refiner",
+                    "内部错误：CPU 搜索调用了 GPU 内层出生点细化",
+                )
+            ),
         }
     }
 
@@ -859,8 +1000,20 @@ impl SearchAccelerator {
                 pre_spawn_backend: Some(backend),
                 ..
             } => backend.filter(candidates),
-            Self::Gpu { .. } => bail!("内部错误：当前 GPU 计划没有出生点前共址预筛阶段"),
-            Self::Cpu(_) => bail!("内部错误：CPU 搜索调用了 GPU 出生点前共址预筛"),
+            Self::Gpu { .. } => bail!(
+                "{}",
+                tr(
+                    "internal error: current GPU plan has no pre-spawn filter stage",
+                    "内部错误：当前 GPU 计划没有出生点前共址预筛阶段",
+                )
+            ),
+            Self::Cpu(_) => bail!(
+                "{}",
+                tr(
+                    "internal error: CPU search invoked GPU pre-spawn filter",
+                    "内部错误：CPU 搜索调用了 GPU 出生点前共址预筛",
+                )
+            ),
         }
     }
 
@@ -870,8 +1023,20 @@ impl SearchAccelerator {
                 coarse_backend: Some(backend),
                 ..
             } => backend.filter(candidates),
-            Self::Gpu { .. } => bail!("内部错误：当前 GPU 计划没有出生点粗筛阶段"),
-            Self::Cpu(_) => bail!("内部错误：CPU 搜索调用了 GPU 出生点粗筛"),
+            Self::Gpu { .. } => bail!(
+                "{}",
+                tr(
+                    "internal error: current GPU plan has no spawn coarse filter stage",
+                    "内部错误：当前 GPU 计划没有出生点粗筛阶段",
+                )
+            ),
+            Self::Cpu(_) => bail!(
+                "{}",
+                tr(
+                    "internal error: CPU search invoked GPU spawn coarse filter",
+                    "内部错误：CPU 搜索调用了 GPU 出生点粗筛",
+                )
+            ),
         }
     }
 
@@ -881,15 +1046,33 @@ impl SearchAccelerator {
                 outer_coarse_backend: Some(backend),
                 ..
             } => backend.filter(candidates),
-            Self::Gpu { .. } => bail!("内部错误：当前 GPU 计划没有外层出生点粗筛阶段"),
-            Self::Cpu(_) => bail!("内部错误：CPU 搜索调用了 GPU 外层出生点粗筛"),
+            Self::Gpu { .. } => bail!(
+                "{}",
+                tr(
+                    "internal error: current GPU plan has no outer spawn coarse filter stage",
+                    "内部错误：当前 GPU 计划没有外层出生点粗筛阶段",
+                )
+            ),
+            Self::Cpu(_) => bail!(
+                "{}",
+                tr(
+                    "internal error: CPU search invoked GPU outer spawn coarse filter",
+                    "内部错误：CPU 搜索调用了 GPU 外层出生点粗筛",
+                )
+            ),
         }
     }
 
     pub fn filter(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<u8>> {
         match self {
             Self::Gpu { backend, .. } => backend.filter(candidates),
-            Self::Cpu(_) => bail!("内部错误：CPU 搜索调用了 GPU 预筛选"),
+            Self::Cpu(_) => bail!(
+                "{}",
+                tr(
+                    "internal error: CPU search invoked GPU prefilter",
+                    "内部错误：CPU 搜索调用了 GPU 预筛选",
+                )
+            ),
         }
     }
 }
@@ -991,12 +1174,18 @@ impl BackendContext {
         let mut error = error_buffer();
         let status =
             unsafe { mcseed_gpu_device_count(&mut count, error.as_mut_ptr(), error.len()) };
-        ensure_backend_status(status, &error, "检测 GPU 设备")?;
-        u32::try_from(count).context("GPU 后端返回了负设备数量")
+        ensure_backend_status(status, &error, tr("detect GPU devices", "检测 GPU 设备"))?;
+        u32::try_from(count).context(tr(
+            "GPU backend returned negative device count",
+            "GPU 后端返回了负设备数量",
+        ))
     }
 
     fn device_name(device: u32) -> Result<String> {
-        let device = c_int::try_from(device).context("GPU 设备索引超出 i32")?;
+        let device = c_int::try_from(device).context(tr(
+            "GPU device index exceeds i32",
+            "GPU 设备索引超出 i32",
+        ))?;
         let mut name = [0 as c_char; DEVICE_NAME_CAPACITY];
         let mut error = error_buffer();
         let status = unsafe {
@@ -1008,7 +1197,7 @@ impl BackendContext {
                 error.len(),
             )
         };
-        ensure_backend_status(status, &error, "读取 GPU 设备名称")?;
+        ensure_backend_status(status, &error, tr("read GPU device name", "读取 GPU 设备名称"))?;
         Ok(unsafe { CStr::from_ptr(name.as_ptr()) }
             .to_string_lossy()
             .into_owned())
@@ -1030,7 +1219,10 @@ impl BackendContext {
         pair_predicates: &[GpuPairPredicate],
         spawn_config: Option<&GpuSpawnConfig>,
     ) -> Result<Self> {
-        let device = c_int::try_from(device).context("GPU 设备索引超出 i32")?;
+        let device = c_int::try_from(device).context(tr(
+            "GPU device index exceeds i32",
+            "GPU 设备索引超出 i32",
+        ))?;
         let mut error = error_buffer();
         let predicates_pointer = if predicates.is_empty() {
             std::ptr::null()
@@ -1057,8 +1249,13 @@ impl BackendContext {
                 error.len(),
             )
         };
-        let raw = NonNull::new(raw)
-            .ok_or_else(|| anyhow!("创建 GPU 上下文失败：{}", error_message(&error)))?;
+        let raw = NonNull::new(raw).ok_or_else(|| {
+            if is_zh() {
+                anyhow!("创建 GPU 上下文失败：{}", error_message(&error))
+            } else {
+                anyhow!("failed to create GPU context: {}", error_message(&error))
+            }
+        })?;
         Ok(Self {
             raw,
             spawn_estimator: spawn_config.is_some(),
@@ -1082,9 +1279,15 @@ impl BackendContext {
                 error.len(),
             )
         };
-        ensure_backend_status(status, &error, "执行 GPU 预筛选")?;
+        ensure_backend_status(status, &error, tr("run GPU prefilter", "执行 GPU 预筛选"))?;
         if matches.iter().any(|value| *value > 1) {
-            bail!("GPU 预筛选返回了无效布尔值");
+            bail!(
+                "{}",
+                tr(
+                    "GPU prefilter returned invalid boolean value",
+                    "GPU 预筛选返回了无效布尔值",
+                )
+            );
         }
         Ok(matches)
     }
@@ -1093,7 +1296,7 @@ impl BackendContext {
         self.run_spawn_estimator(
             candidates,
             mcseed_gpu_estimate_spawns,
-            "执行 GPU 出生点估算",
+            tr("run GPU spawn estimation", "执行 GPU 出生点估算"),
         )
     }
 
@@ -1101,7 +1304,7 @@ impl BackendContext {
         self.run_spawn_estimator(
             candidates,
             mcseed_gpu_estimate_spawn_outer,
-            "执行 GPU 外层出生点估算",
+            tr("run GPU outer spawn estimation", "执行 GPU 外层出生点估算"),
         )
     }
 
@@ -1111,10 +1314,22 @@ impl BackendContext {
         state_indices: &[u32],
     ) -> Result<Vec<GpuCandidate>> {
         if !self.spawn_estimator {
-            bail!("当前 GPU 上下文未启用出生点估算");
+            bail!(
+                "{}",
+                tr(
+                    "GPU spawn estimation is not enabled for this context",
+                    "当前 GPU 上下文未启用出生点估算",
+                )
+            );
         }
         if candidates.len() != state_indices.len() {
-            bail!("GPU 内层出生点候选数与缓存状态索引数不一致");
+            bail!(
+                "{}",
+                tr(
+                    "GPU inner spawn candidate count mismatches cached state index count",
+                    "GPU 内层出生点候选数与缓存状态索引数不一致",
+                )
+            );
         }
         let mut estimates = candidates.to_vec();
         let mut error = error_buffer();
@@ -1129,13 +1344,23 @@ impl BackendContext {
                 error.len(),
             )
         };
-        ensure_backend_status(status, &error, "执行 GPU 内层出生点细化")?;
+        ensure_backend_status(
+            status,
+            &error,
+            tr("run GPU inner spawn refinement", "执行 GPU 内层出生点细化"),
+        )?;
         if estimates
             .iter()
             .zip(candidates)
             .any(|(estimate, candidate)| estimate.seed != candidate.seed)
         {
-            bail!("GPU 内层出生点细化改变了候选种子顺序");
+            bail!(
+                "{}",
+                tr(
+                    "GPU inner spawn refinement altered candidate seed order",
+                    "GPU 内层出生点细化改变了候选种子顺序",
+                )
+            );
         }
         Ok(estimates)
     }
@@ -1154,7 +1379,13 @@ impl BackendContext {
         operation: &str,
     ) -> Result<Vec<GpuCandidate>> {
         if !self.spawn_estimator {
-            bail!("当前 GPU 上下文未启用出生点估算");
+            bail!(
+                "{}",
+                tr(
+                    "GPU spawn estimation is not enabled for this context",
+                    "当前 GPU 上下文未启用出生点估算",
+                )
+            );
         }
         let mut estimates = candidates.to_vec();
         let mut error = error_buffer();
@@ -1174,7 +1405,11 @@ impl BackendContext {
             .zip(candidates)
             .any(|(estimate, candidate)| estimate.seed != candidate.seed)
         {
-            bail!("{operation}改变了候选种子顺序");
+            if is_zh() {
+                bail!("{operation}改变了候选种子顺序");
+            } else {
+                bail!("{operation} altered candidate seed order");
+            }
         }
         Ok(estimates)
     }
@@ -1183,11 +1418,23 @@ impl BackendContext {
 #[cfg(not(any(feature = "cuda", feature = "rocm")))]
 impl BackendContext {
     fn device_count() -> Result<u32> {
-        bail!("当前二进制未包含 GPU 后端")
+        bail!(
+            "{}",
+            tr(
+                "this binary does not include a GPU backend",
+                "当前二进制未包含 GPU 后端",
+            )
+        )
     }
 
     fn device_name(_device: u32) -> Result<String> {
-        bail!("当前二进制未包含 GPU 后端")
+        bail!(
+            "{}",
+            tr(
+                "this binary does not include a GPU backend",
+                "当前二进制未包含 GPU 后端",
+            )
+        )
     }
 
     fn create(
@@ -1196,7 +1443,13 @@ impl BackendContext {
         _predicates: &[GpuPredicate],
         _pair_predicates: &[GpuPairPredicate],
     ) -> Result<Self> {
-        bail!("当前二进制未包含 GPU 后端")
+        bail!(
+            "{}",
+            tr(
+                "this binary does not include a GPU backend",
+                "当前二进制未包含 GPU 后端",
+            )
+        )
     }
 
     fn create_with_spawn(
@@ -1206,7 +1459,13 @@ impl BackendContext {
         _pair_predicates: &[GpuPairPredicate],
         _spawn_config: Option<&GpuSpawnConfig>,
     ) -> Result<Self> {
-        bail!("当前二进制未包含 GPU 后端")
+        bail!(
+            "{}",
+            tr(
+                "this binary does not include a GPU backend",
+                "当前二进制未包含 GPU 后端",
+            )
+        )
     }
 
     const fn has_spawn_estimator(&self) -> bool {
@@ -1214,15 +1473,33 @@ impl BackendContext {
     }
 
     fn filter(&mut self, _candidates: &[GpuCandidate]) -> Result<Vec<u8>> {
-        bail!("当前二进制未包含 GPU 后端")
+        bail!(
+            "{}",
+            tr(
+                "this binary does not include a GPU backend",
+                "当前二进制未包含 GPU 后端",
+            )
+        )
     }
 
     fn estimate_spawns(&mut self, _candidates: &[GpuCandidate]) -> Result<Vec<GpuCandidate>> {
-        bail!("当前二进制未包含 GPU 后端")
+        bail!(
+            "{}",
+            tr(
+                "this binary does not include a GPU backend",
+                "当前二进制未包含 GPU 后端",
+            )
+        )
     }
 
     fn estimate_spawn_outer(&mut self, _candidates: &[GpuCandidate]) -> Result<Vec<GpuCandidate>> {
-        bail!("当前二进制未包含 GPU 后端")
+        bail!(
+            "{}",
+            tr(
+                "this binary does not include a GPU backend",
+                "当前二进制未包含 GPU 后端",
+            )
+        )
     }
 
     fn refine_spawn_estimates(
@@ -1230,7 +1507,13 @@ impl BackendContext {
         _candidates: &[GpuCandidate],
         _state_indices: &[u32],
     ) -> Result<Vec<GpuCandidate>> {
-        bail!("当前二进制未包含 GPU 后端")
+        bail!(
+            "{}",
+            tr(
+                "this binary does not include a GPU backend",
+                "当前二进制未包含 GPU 后端",
+            )
+        )
     }
 }
 
@@ -1249,22 +1532,26 @@ fn error_buffer() -> [c_char; ERROR_CAPACITY] {
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 fn error_message(buffer: &[c_char]) -> String {
     if buffer.is_empty() || buffer[0] == 0 {
-        return "GPU 后端未提供错误详情".to_owned();
+        return tr(
+            "GPU backend did not provide error details",
+            "GPU 后端未提供错误详情",
+        )
+        .to_owned();
     }
-    unsafe { CStr::from_ptr(buffer.as_ptr()) }
+    let raw = unsafe { CStr::from_ptr(buffer.as_ptr()) }
         .to_string_lossy()
-        .into_owned()
+        .into_owned();
+    tr_gpu_backend_message(&raw)
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 fn ensure_backend_status(status: i32, error: &[c_char], operation: &str) -> Result<()> {
     if status == 0 {
         Ok(())
+    } else if is_zh() {
+        bail!("{operation}失败（错误码 {status}）：{}", error_message(error))
     } else {
-        bail!(
-            "{operation}失败（错误码 {status}）：{}",
-            error_message(error)
-        )
+        bail!("{operation} failed (status {status}): {}", error_message(error))
     }
 }
 
@@ -1298,12 +1585,12 @@ mod tests {
             backend: "rocm",
             device: Some(2),
             device_name: None,
-            note: Some("无法读取设备名称".to_owned()),
+            note: Some("device name unavailable".to_owned()),
             predicate_count: 3,
         };
         assert_eq!(
             info.description(),
-            "rocm:2，3 个保守预筛选条件（无法读取设备名称）"
+            "rocm:2, 3 conservative prefilter predicates (device name unavailable)"
         );
     }
 

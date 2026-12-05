@@ -8,6 +8,7 @@ use serde::Deserialize;
 
 use crate::accelerator::AcceleratorKind;
 use crate::domain::Dimension;
+use crate::i18n::{is_zh, tr};
 use crate::native::{self, BiomeInfo, StructureInfo};
 
 pub const MINECRAFT_VERSION: &str = env!("MCSEED_MINECRAFT_VERSION");
@@ -217,16 +218,34 @@ pub fn load_file(path: Option<&Path>) -> Result<FileConfig> {
     let Some(path) = path else {
         return Ok(FileConfig::default());
     };
-    let content =
-        fs::read_to_string(path).with_context(|| format!("无法读取配置文件 {}", path.display()))?;
-    let config: FileConfig = serde_json::from_str(&content)
-        .with_context(|| format!("配置文件 {} 格式错误", path.display()))?;
+    let content = fs::read_to_string(path).with_context(|| {
+        if is_zh() {
+            format!("无法读取配置文件 {}", path.display())
+        } else {
+            format!("failed to read config file {}", path.display())
+        }
+    })?;
+    let config: FileConfig = serde_json::from_str(&content).with_context(|| {
+        if is_zh() {
+            format!("配置文件 {} 格式错误", path.display())
+        } else {
+            format!("invalid JSON in config file {}", path.display())
+        }
+    })?;
     if config.version != MINECRAFT_VERSION {
-        bail!(
-            "配置要求 Minecraft {}，本程序只实现 {}",
-            config.version,
-            MINECRAFT_VERSION
-        );
+        if is_zh() {
+            bail!(
+                "配置要求 Minecraft {}，本程序只实现 {}",
+                config.version,
+                MINECRAFT_VERSION
+            );
+        } else {
+            bail!(
+                "config targets Minecraft {}, but this build implements {}",
+                config.version,
+                MINECRAFT_VERSION
+            );
+        }
     }
     Ok(config)
 }
@@ -274,9 +293,15 @@ pub fn conditions_from_flags(
 fn parse_biome_near(value: &str) -> Result<ConditionSpec> {
     let parts: Vec<&str> = value.split(':').collect();
     if !(3..=4).contains(&parts.len()) {
-        bail!(
-            "生物群系条件 {value:?} 格式错误；应为 DIMENSION:BIOME[,BIOME]:RADIUS[:Y|Y_MIN..Y_MAX]"
-        );
+        if is_zh() {
+            bail!(
+                "生物群系条件 {value:?} 格式错误；应为 DIMENSION:BIOME[,BIOME]:RADIUS[:Y|Y_MIN..Y_MAX]"
+            );
+        } else {
+            bail!(
+                "invalid biome filter {value:?}; expected DIMENSION:BIOME[,BIOME]:RADIUS[:Y|Y_MIN..Y_MAX]"
+            );
+        }
     }
     let dimension = Dimension::from_str(parts[0]).map_err(|error| anyhow!(error))?;
     let any_of = split_names(std::iter::once(parts[1]))?;
@@ -308,9 +333,13 @@ fn parse_biome_near(value: &str) -> Result<ConditionSpec> {
 }
 
 fn parse_structure_near(value: &str) -> Result<ConditionSpec> {
-    let (names, radius) = value
-        .rsplit_once(':')
-        .ok_or_else(|| anyhow!("结构条件 {value:?} 格式错误；应为 STRUCTURE[,STRUCTURE]:RADIUS"))?;
+    let (names, radius) = value.rsplit_once(':').ok_or_else(|| {
+        if is_zh() {
+            anyhow!("结构条件 {value:?} 格式错误；应为 STRUCTURE[,STRUCTURE]:RADIUS")
+        } else {
+            anyhow!("invalid structure filter {value:?}; expected STRUCTURE[,STRUCTURE]:RADIUS")
+        }
+    })?;
     Ok(ConditionSpec::StructureNear {
         dimension: None,
         any_of: split_names(std::iter::once(names))?,
@@ -323,14 +352,26 @@ fn parse_structure_near(value: &str) -> Result<ConditionSpec> {
 
 fn parse_piece_near(value: &str) -> Result<ConditionSpec> {
     let (head, radius) = value.rsplit_once(':').ok_or_else(|| {
-        anyhow!("子结构条件 {value:?} 格式错误；应为 STRUCTURE:PIECE[,PIECE]:RADIUS")
+        if is_zh() {
+            anyhow!("子结构条件 {value:?} 格式错误；应为 STRUCTURE:PIECE[,PIECE]:RADIUS")
+        } else {
+            anyhow!("invalid piece filter {value:?}; expected STRUCTURE:PIECE[,PIECE]:RADIUS")
+        }
     })?;
     let head = head.strip_prefix("minecraft:").unwrap_or(head);
     let (structure, pieces) = head.split_once(':').ok_or_else(|| {
-        anyhow!("子结构条件 {value:?} 格式错误；应为 STRUCTURE:PIECE[,PIECE]:RADIUS")
+        if is_zh() {
+            anyhow!("子结构条件 {value:?} 格式错误；应为 STRUCTURE:PIECE[,PIECE]:RADIUS")
+        } else {
+            anyhow!("invalid piece filter {value:?}; expected STRUCTURE:PIECE[,PIECE]:RADIUS")
+        }
     })?;
     if structure.trim().is_empty() {
-        bail!("子结构条件 {value:?} 的父结构不能为空");
+        if is_zh() {
+            bail!("子结构条件 {value:?} 的父结构不能为空");
+        } else {
+            bail!("parent structure in piece filter {value:?} cannot be empty");
+        }
     }
     Ok(ConditionSpec::StructurePieceNear {
         structure: structure.trim().to_owned(),
@@ -345,11 +386,21 @@ fn parse_piece_near(value: &str) -> Result<ConditionSpec> {
 fn parse_stronghold_eyes(value: &str) -> Result<ConditionSpec> {
     let value = value.trim();
     if value.is_empty() {
-        bail!("要塞眼数不能为空；应为 EYES 或 MIN..MAX");
+        bail!(
+            "{}",
+            tr(
+                "stronghold eyes filter cannot be empty; expected EYES or MIN..MAX",
+                "要塞眼数不能为空；应为 EYES 或 MIN..MAX",
+            )
+        );
     }
     if let Some((minimum, maximum)) = value.split_once("..") {
         if minimum.is_empty() || maximum.is_empty() {
-            bail!("要塞眼数 {value:?} 格式错误；范围应为 MIN..MAX");
+            if is_zh() {
+                bail!("要塞眼数 {value:?} 格式错误；范围应为 MIN..MAX");
+            } else {
+                bail!("invalid stronghold eyes {value:?}; expected range MIN..MAX");
+            }
         }
         Ok(ConditionSpec::StrongholdEyes {
             anchor: None,
@@ -371,7 +422,11 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
     match specification {
         ConditionSpec::SpawnBiome { any_of } => {
             let targets = resolve_biomes(any_of)?;
-            require_dimension("出生生物群系", &targets, Dimension::Overworld)?;
+            require_dimension(
+                tr("spawn biome", "出生生物群系"),
+                &targets,
+                Dimension::Overworld,
+            )?;
             Ok(CompiledCondition::SpawnBiome { targets })
         }
         ConditionSpec::BiomeNear {
@@ -388,12 +443,18 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
             validate_radius(radius)?;
             validate_counts(min_count, max_count)?;
             if y.is_some() && (y_min.is_some() || y_max.is_some()) {
-                bail!("biome_near 不能同时设置 y 和 y_min/y_max");
+                bail!(
+                    "{}",
+                    tr(
+                        "biome_near cannot set both y and y_min/y_max",
+                        "biome_near 不能同时设置 y 和 y_min/y_max",
+                    )
+                );
             }
             let targets = resolve_biomes(any_of)?;
             let inferred_dimension = common_biome_dimension(&targets)?;
             let dimension = dimension.unwrap_or(inferred_dimension);
-            require_dimension("生物群系", &targets, dimension)?;
+            require_dimension(tr("biome", "生物群系"), &targets, dimension)?;
             let (y_min, y_max) = resolve_y_range(dimension, y, y_min, y_max)?;
             Ok(CompiledCondition::BiomeNear {
                 dimension,
@@ -421,12 +482,21 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
             let dimension = dimension.unwrap_or(inferred_dimension);
             for target in &targets {
                 if target.dimension != dimension {
-                    bail!(
-                        "结构 {} 属于 {}，不能用于 {} 条件",
-                        target.name,
-                        target.dimension,
-                        dimension
-                    );
+                    if is_zh() {
+                        bail!(
+                            "结构 {} 属于 {}，不能用于 {} 条件",
+                            target.name,
+                            target.dimension,
+                            dimension
+                        );
+                    } else {
+                        bail!(
+                            "structure {} belongs to {}, cannot be used in a {} condition",
+                            target.name,
+                            target.dimension,
+                            dimension
+                        );
+                    }
                 }
             }
             Ok(CompiledCondition::StructureNear {
@@ -450,7 +520,13 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
             validate_counts(min_count, max_count)?;
             let parent = native::structure_by_name(&structure)?;
             if any_of.is_empty() {
-                bail!("子结构选择器列表不能为空");
+                bail!(
+                    "{}",
+                    tr(
+                        "piece selector list cannot be empty",
+                        "子结构选择器列表不能为空",
+                    )
+                );
             }
             let mut seen = HashSet::new();
             let selectors = any_of
@@ -484,7 +560,13 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
         }
         ConditionSpec::All { conditions } => {
             if conditions.is_empty() {
-                bail!("all 条件至少要包含一个子条件");
+                bail!(
+                    "{}",
+                    tr(
+                        "`all` condition must contain at least one child condition",
+                        "all 条件至少要包含一个子条件",
+                    )
+                );
             }
             let mut compiled = conditions
                 .into_iter()
@@ -495,7 +577,13 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
         }
         ConditionSpec::Any { conditions } => {
             if conditions.is_empty() {
-                bail!("any 条件至少要包含一个子条件");
+                bail!(
+                    "{}",
+                    tr(
+                        "`any` condition must contain at least one child condition",
+                        "any 条件至少要包含一个子条件",
+                    )
+                );
             }
             let mut compiled = conditions
                 .into_iter()
@@ -512,7 +600,10 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
 
 fn resolve_biomes(names: Vec<String>) -> Result<Vec<BiomeInfo>> {
     if names.is_empty() {
-        bail!("生物群系列表不能为空");
+        bail!(
+            "{}",
+            tr("biome list cannot be empty", "生物群系列表不能为空")
+        );
     }
     deduplicate(
         names
@@ -525,7 +616,10 @@ fn resolve_biomes(names: Vec<String>) -> Result<Vec<BiomeInfo>> {
 
 fn resolve_structures(names: Vec<String>) -> Result<Vec<StructureInfo>> {
     if names.is_empty() {
-        bail!("结构列表不能为空");
+        bail!(
+            "{}",
+            tr("structure list cannot be empty", "结构列表不能为空")
+        );
     }
     deduplicate(
         names
@@ -546,7 +640,10 @@ where
         .filter(|value| seen.insert(key(value)))
         .collect();
     if unique.is_empty() {
-        bail!("筛选目标不能为空");
+        bail!(
+            "{}",
+            tr("filter targets cannot be empty", "筛选目标不能为空")
+        );
     }
     Ok(unique)
 }
@@ -554,12 +651,21 @@ where
 fn require_dimension(label: &str, targets: &[BiomeInfo], dimension: Dimension) -> Result<()> {
     for target in targets {
         if target.dimension != dimension {
-            bail!(
-                "{label} {} 属于 {}，不能用于 {} 条件",
-                target.name,
-                target.dimension,
-                dimension
-            );
+            if is_zh() {
+                bail!(
+                    "{label} {} 属于 {}，不能用于 {} 条件",
+                    target.name,
+                    target.dimension,
+                    dimension
+                );
+            } else {
+                bail!(
+                    "{label} {} belongs to {}, cannot be used in a {} condition",
+                    target.name,
+                    target.dimension,
+                    dimension
+                );
+            }
         }
     }
     Ok(())
@@ -568,24 +674,32 @@ fn require_dimension(label: &str, targets: &[BiomeInfo], dimension: Dimension) -
 fn common_biome_dimension(targets: &[BiomeInfo]) -> Result<Dimension> {
     let dimension = targets
         .first()
-        .ok_or_else(|| anyhow!("生物群系列表不能为空"))?
+        .ok_or_else(|| anyhow!("{}", tr("biome list cannot be empty", "生物群系列表不能为空")))?
         .dimension;
-    require_dimension("生物群系", targets, dimension)?;
+    require_dimension(tr("biome", "生物群系"), targets, dimension)?;
     Ok(dimension)
 }
 
 fn common_structure_dimension(targets: &[StructureInfo]) -> Result<Dimension> {
     let dimension = targets
         .first()
-        .ok_or_else(|| anyhow!("结构列表不能为空"))?
+        .ok_or_else(|| anyhow!("{}", tr("structure list cannot be empty", "结构列表不能为空")))?
         .dimension;
     for target in targets {
         if target.dimension != dimension {
-            bail!(
-                "同一个 structure_near 中的结构必须处于同一维度；{} 属于 {}",
-                target.name,
-                target.dimension
-            );
+            if is_zh() {
+                bail!(
+                    "同一个 structure_near 中的结构必须处于同一维度；{} 属于 {}",
+                    target.name,
+                    target.dimension
+                );
+            } else {
+                bail!(
+                    "structures in the same structure_near must share a dimension; {} belongs to {}",
+                    target.name,
+                    target.dimension
+                );
+            }
         }
     }
     Ok(dimension)
@@ -599,11 +713,19 @@ fn compile_anchor(anchor: Option<AnchorSpec>, dimension: Dimension) -> Result<An
         Some(AnchorSpec::Named(AnchorName::EndGateway)) => Anchor::EndGateway,
         Some(AnchorSpec::Coordinates(value)) => {
             if value.x.unsigned_abs() > MAX_RADIUS || value.z.unsigned_abs() > MAX_RADIUS {
-                bail!(
-                    "自定义锚点必须位于世界边界 ±{MAX_RADIUS} 内，实际为 ({}, {})",
-                    value.x,
-                    value.z
-                );
+                if is_zh() {
+                    bail!(
+                        "自定义锚点必须位于世界边界 ±{MAX_RADIUS} 内，实际为 ({}, {})",
+                        value.x,
+                        value.z
+                    );
+                } else {
+                    bail!(
+                        "custom anchor must be within world border ±{MAX_RADIUS}, got ({}, {})",
+                        value.x,
+                        value.z
+                    );
+                }
             }
             Anchor::Coordinates {
                 x: value.x,
@@ -640,7 +762,11 @@ fn resolve_y_range(
         }
     };
     if minimum > maximum {
-        bail!("Y 范围无效：{minimum} 大于 {maximum}");
+        if is_zh() {
+            bail!("Y 范围无效：{minimum} 大于 {maximum}");
+        } else {
+            bail!("invalid Y range: {minimum} is greater than {maximum}");
+        }
     }
     let (world_minimum, world_maximum) = match dimension {
         Dimension::Overworld => (-64, 319),
@@ -648,21 +774,36 @@ fn resolve_y_range(
         Dimension::End => (0, 255),
     };
     if minimum < world_minimum || maximum > world_maximum {
-        bail!(
-            "{} 的 Y 范围必须在 {}..={} 内，实际为 {}..={}",
-            dimension,
-            world_minimum,
-            world_maximum,
-            minimum,
-            maximum
-        );
+        if is_zh() {
+            bail!(
+                "{} 的 Y 范围必须在 {}..={} 内，实际为 {}..={}",
+                dimension,
+                world_minimum,
+                world_maximum,
+                minimum,
+                maximum
+            );
+        } else {
+            bail!(
+                "Y range for {} must be within {}..={}, got {}..={}",
+                dimension,
+                world_minimum,
+                world_maximum,
+                minimum,
+                maximum
+            );
+        }
     }
     Ok((minimum, maximum))
 }
 
 fn validate_radius(radius: u32) -> Result<()> {
     if radius > MAX_RADIUS {
-        bail!("半径不能超过世界边界 {MAX_RADIUS} 格，实际为 {radius}");
+        if is_zh() {
+            bail!("半径不能超过世界边界 {MAX_RADIUS} 格，实际为 {radius}");
+        } else {
+            bail!("radius cannot exceed world border {MAX_RADIUS} blocks, got {radius}");
+        }
     }
     Ok(())
 }
@@ -670,20 +811,38 @@ fn validate_radius(radius: u32) -> Result<()> {
 fn validate_counts(minimum: u64, maximum: Option<u64>) -> Result<()> {
     if let Some(maximum) = maximum {
         if maximum < minimum {
-            bail!("max_count ({maximum}) 不能小于 min_count ({minimum})");
+            if is_zh() {
+                bail!("max_count ({maximum}) 不能小于 min_count ({minimum})");
+            } else {
+                bail!("max_count ({maximum}) cannot be less than min_count ({minimum})");
+            }
         }
     } else if minimum == 0 {
-        bail!("min_count=0 且未设置 max_count 的条件没有筛选作用");
+        bail!(
+            "{}",
+            tr(
+                "condition with min_count=0 and no max_count has no filtering effect",
+                "min_count=0 且未设置 max_count 的条件没有筛选作用",
+            )
+        );
     }
     Ok(())
 }
 
 fn parse_eye_count(value: &str, specification: &str) -> Result<u8> {
-    let count = value
-        .parse::<u8>()
-        .with_context(|| format!("要塞眼数 {specification:?} 中的 {value:?} 不是 0..12 的整数"))?;
+    let count = value.parse::<u8>().with_context(|| {
+        if is_zh() {
+            format!("要塞眼数 {specification:?} 中的 {value:?} 不是 0..12 的整数")
+        } else {
+            format!("value {value:?} in stronghold eyes {specification:?} is not an integer in 0..=12")
+        }
+    })?;
     if count > 12 {
-        bail!("要塞眼数不能超过 12，实际为 {count}");
+        if is_zh() {
+            bail!("要塞眼数不能超过 12，实际为 {count}");
+        } else {
+            bail!("stronghold eye count cannot exceed 12, got {count}");
+        }
     }
     Ok(count)
 }
@@ -695,20 +854,38 @@ fn resolve_eye_range(
 ) -> Result<(u8, u8)> {
     if let Some(eyes) = eyes {
         if minimum.is_some() || maximum.is_some() {
-            bail!("stronghold_eyes 不能同时设置 eyes 和 min_eyes/max_eyes");
+            bail!(
+                "{}",
+                tr(
+                    "stronghold_eyes cannot set both eyes and min_eyes/max_eyes",
+                    "stronghold_eyes 不能同时设置 eyes 和 min_eyes/max_eyes",
+                )
+            );
         }
         if eyes > 12 {
-            bail!("要塞眼数不能超过 12，实际为 {eyes}");
+            if is_zh() {
+                bail!("要塞眼数不能超过 12，实际为 {eyes}");
+            } else {
+                bail!("stronghold eye count cannot exceed 12, got {eyes}");
+            }
         }
         return Ok((eyes, eyes));
     }
     let minimum = minimum.unwrap_or(0);
     let maximum = maximum.unwrap_or(12);
     if minimum > 12 || maximum > 12 {
-        bail!("要塞眼数范围必须位于 0..=12，实际为 {minimum}..={maximum}");
+        if is_zh() {
+            bail!("要塞眼数范围必须位于 0..=12，实际为 {minimum}..={maximum}");
+        } else {
+            bail!("stronghold eye count range must be within 0..=12, got {minimum}..={maximum}");
+        }
     }
     if maximum < minimum {
-        bail!("max_eyes ({maximum}) 不能小于 min_eyes ({minimum})");
+        if is_zh() {
+            bail!("max_eyes ({maximum}) 不能小于 min_eyes ({minimum})");
+        } else {
+            bail!("max_eyes ({maximum}) cannot be less than min_eyes ({minimum})");
+        }
     }
     Ok((minimum, maximum))
 }
@@ -751,23 +928,31 @@ fn split_names<'a>(values: impl Iterator<Item = &'a str>) -> Result<Vec<String>>
         .map(ToOwned::to_owned)
         .collect();
     if names.is_empty() {
-        bail!("筛选名称不能为空");
+        bail!("{}", tr("filter names cannot be empty", "筛选名称不能为空"));
     }
     Ok(names)
 }
 
 fn parse_radius(value: &str, specification: &str) -> Result<u32> {
-    let radius = value
-        .parse::<u32>()
-        .with_context(|| format!("条件 {specification:?} 中的半径不是非负整数"))?;
+    let radius = value.parse::<u32>().with_context(|| {
+        if is_zh() {
+            format!("条件 {specification:?} 中的半径不是非负整数")
+        } else {
+            format!("radius in condition {specification:?} is not a non-negative integer")
+        }
+    })?;
     validate_radius(radius)?;
     Ok(radius)
 }
 
 fn parse_i32(value: &str, label: &str, specification: &str) -> Result<i32> {
-    value
-        .parse::<i32>()
-        .with_context(|| format!("条件 {specification:?} 中的 {label} 不是整数"))
+    value.parse::<i32>().with_context(|| {
+        if is_zh() {
+            format!("条件 {specification:?} 中的 {label} 不是整数")
+        } else {
+            format!("{label} in condition {specification:?} is not an integer")
+        }
+    })
 }
 
 fn default_version() -> String {
@@ -804,9 +989,9 @@ mod tests {
             r#"{"conditions":[{"type":"stronghold_eyes","eyes":2,"min_eyes":1}]}"#,
         )
         .expect("JSON 语法有效");
-        let error =
-            CompiledFilter::compile(file.conditions).expect_err("精确眼数和范围不能同时出现");
-        assert!(error.to_string().contains("不能同时设置"));
+        let error = CompiledFilter::compile(file.conditions)
+            .expect_err("exact eye count and range cannot be set together");
+        assert!(error.to_string().contains("cannot set both"));
     }
 
     #[test]

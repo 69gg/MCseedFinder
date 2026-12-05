@@ -1,34 +1,36 @@
-# GPU 加速
+# GPU Acceleration
 
-MCSeed Finder 的 GPU 后端面向 Linux x86_64，支持 NVIDIA CUDA 和 AMD ROCm/HIP。默认 CPU 构建没有 GPU 运行时依赖；CUDA 与 ROCm 是互斥的可选 Cargo feature。
+English | [简体中文](GPU.zh-CN.md) | [Back to README](../README.md)
 
-## 构建
+MCSeed Finder's GPU backends target Linux x86_64 with support for NVIDIA CUDA and AMD ROCm/HIP. Default CPU builds have no GPU runtime dependencies; CUDA and ROCm are mutually exclusive optional Cargo features.
 
-CUDA 构建需要可用的 CUDA Toolkit 和 `nvcc`：
+## Building
+
+CUDA builds require an available CUDA Toolkit and `nvcc`:
 
 ```bash
 cargo build --release --features cuda
 ```
 
-构建脚本从 `PATH` 查找 `nvcc`。非标准安装可以设置 `NVCC=/path/to/nvcc`。程序运行时还需要与该 Toolkit 兼容的 NVIDIA 驱动。
+The build script finds `nvcc` on `PATH`, or uses `NVCC=/path/to/nvcc` for non-standard installations. Running the binary also requires an NVIDIA driver compatible with that toolkit.
 
-ROCm 构建需要 ROCm HIP SDK 和 `hipcc`：
+ROCm builds require the ROCm HIP SDK and `hipcc`:
 
 ```bash
 cargo build --release --features rocm
 ```
 
-构建脚本依次使用 `HIPCC`、`PATH` 定位编译器，并通过 `ROCM_PATH`、`HIP_PATH`、`hipconfig --path` 或编译器位置发现 `libamdhip64`。例如：
+The build script locates the compiler via `HIPCC` then `PATH`, and discovers `libamdhip64` via `ROCM_PATH`, `HIP_PATH`, `hipconfig --path`, or the compiler directory. For example:
 
 ```bash
 HIPCC=/opt/rocm/bin/hipcc cargo build --release --features rocm
 ```
 
-当前若为非 Linux x86_64 目标，启用 GPU feature 会在构建期给出明确错误；不启用 feature 的 CPU 版本不受这个限制。不要同时启用 `cuda,rocm`。
+Enabling a GPU feature on non-Linux x86_64 targets currently emits a clear compile-time error; CPU builds without GPU features have no such restriction. Do not enable `cuda,rocm` together.
 
-## 使用
+## Usage
 
-GPU 变体默认采用自动模式：
+GPU builds use `auto` mode by default:
 
 ```bash
 mcseed-finder find \
@@ -38,15 +40,15 @@ mcseed-finder find \
   --structure-near village:256
 ```
 
-自动模式只有在以下条件都成立时才启用 GPU：
+`auto` mode enables the GPU only when all of the following hold:
 
-- 二进制包含 CUDA 或 ROCm 后端；
-- 运行时检测到设备；
-- 查询包含至少一个可安全下推的结构放置必要条件。
+- The binary was built with a CUDA or ROCm backend;
+- A device is detected at runtime;
+- The query contains at least one structure-placement predicate that can be safely offloaded.
 
-否则它会在 stderr 说明原因并回退多线程 CPU。需要严格要求某个后端时，显式使用 `--accelerator cuda` 或 `--accelerator rocm`；这时不会静默回退。`--gpu-device N` 选择设备，默认是 0。
+Otherwise it prints the reason to stderr and falls back to multithreaded CPU. To require a specific backend without silent fallback, pass `--accelerator cuda` or `--accelerator rocm`. `--gpu-device N` selects the device (default `0`).
 
-JSON 对应字段位于 `search`：
+The corresponding JSON fields live under `search`:
 
 ```json
 {
@@ -59,71 +61,70 @@ JSON 对应字段位于 `search`：
 }
 ```
 
-`hip` 也可作为 `rocm` 的输入别名。
+`hip` is also accepted as an input alias for `rocm`.
 
-## 正确性模型
+## Correctness Model
 
-GPU 执行精确出生点估算和保守结构放置筛选；最终世界条件仍由原生 CPU 路径确认：
+The GPU performs exact spawn estimation and conservative structure-placement filtering; final world predicates are always verified by the native CPU path:
 
-1. CPU 按遍历顺序生成种子。GPU 首先使用出生算法的严格原点包络检查正向结构条件和共享出生点所必需的结构对关系；当前配置的主世界上界是 2697 格，下界投影上界是 340 格。这个阶段完全不计算出生点。
-2. 不能直接假设出生点为 `(0, 0)`：合法出生点可能离原点数千格。第一阶段只在“任何合法出生点都不可能满足条件”时淘汰，因此不会把远离原点但有效的种子漏掉。
-3. 对幸存种子，GPU 用 64 线程专用核只扫描 Mojang 出生点估算的外层候选。每个 Perlin octave 独立初始化，候选按适应度和原始遍历序号归约；外层状态留在显存，后续内层无需重新生成排列数组。
-4. 外层胜者到最终出生点的严格上界来自活动版本配置：内层半径 512 格、区块中心取整 12 格、地表细化 125 格，合计 649 格；下界投影安全换算为 84 格。GPU 以外层胜者为锚点执行扩大半径结构筛选，并检查多个主世界结构及其 `/8` 下界结构是否可能围绕同一出生点共存。
-5. 只有通过外层联合几何筛选的种子才进入 256 线程内层搜索。内层从缓存的 Perlin 状态和外层胜者继续，所得完整估计点与 CPU 参考逐种子一致；随后用 125/18 格包络做更精确的结构粗筛。
-6. 对现代同心环要塞，GPU 复现 Java LCG、环数推进和 128 个近似位置。距离判断按每轴扩张“生物群系定位上界 + 设备三角函数舍入余量”；不与包络相交才会淘汰，因此该阶段不把近似位置当成实际要塞。
-7. 对 `end_gateway` 锚点，GPU 复现首轮洗牌决定的第一座主岛折跃门方向，并以名义 1024 格出口为中心，把条件半径扩大活动版本声明的 320 格严格包络。包络覆盖沿射线寻找非空区块、区块内候选偏移和 33×33 最高地形搜索；它只负责无漏筛，真实外岛出口由 CPU 末地地形算法确定。
-8. CPU 从已保存的完整估计点继续执行带地表落脚检查的出生点细化，不会再次运行估算搜索。GPU 随后用原始出生点半径精筛；固定坐标和末地折跃门条件不需要这一级出生点准备。
-9. 最终幸存种子回到原有 Cubiomes 路径，完整检查生物群系、地形、结构竞争、Jigsaw 布局、末地要塞眼数与末地折跃门真实出口等条件。只有 CPU 精确路径通过的种子才会输出；已生成的出生点和折跃门出口会在报告阶段复用。
+1. The CPU generates seeds in traversal order. The GPU first evaluates positive structure conditions and shared-spawn pair colocation using a strict origin envelope of the spawn algorithm; in the active profile, the Overworld bound is 2697 blocks and the Nether projection bound is 340 blocks. This stage does not evaluate spawn at all.
+2. Spawn cannot simply be assumed to be `(0, 0)`: valid spawns can lie thousands of blocks from the origin. Stage 1 rejects a seed only when no legal spawn could possibly satisfy the conditions, so distant valid spawns are never dropped.
+3. For surviving seeds, a dedicated 64-thread GPU kernel scans only the outer candidates of Mojang's spawn estimator. Each Perlin octave initializes independently, and candidates reduce by fitness and original traversal index; outer state remains in VRAM so the inner stage does not recompute permutation arrays.
+4. Strict bounds from the outer winner to the final spawn come from the active version profile: 512-block inner radius, 12-block chunk-center rounding, and 125-block surface refinement, totaling 649 blocks (safely scaled to 84 blocks in the Nether). The GPU filters with expanded radii anchored at the outer winner and checks whether multiple Overworld structures and their `/8` Nether counterparts can coexist around the same spawn.
+5. Only seeds passing outer joint geometry enter the 256-thread inner search. The inner kernel resumes from cached Perlin state and the outer winner, matching the CPU reference estimate per seed; it then runs a tighter coarse filter using the 125/18-block envelope.
+6. For modern concentric-ring strongholds, the GPU reproduces the Java LCG, ring progression, and 128 approximate positions. Distance checks expand per axis by the biome-locate bound plus device trigonometric rounding slack; seeds are rejected only if they do not intersect the envelope, so approximate positions are never treated as true strongholds.
+7. For `end_gateway` anchors, the GPU reproduces the first-shuffle main-island gateway direction and expands the predicate radius centered at the nominal 1024-block exit by the active profile's strict 320-block envelope. The envelope covers ray marching for non-empty chunks, chunk offsets, and the 33×33 highest-terrain scan; it only avoids false negatives while the CPU computes the true outer-island exit.
+8. The CPU resumes surface spawn refinement from the saved exact estimate without re-running the estimator search. The GPU then runs an exact-radius spawn filter; fixed-coordinate and `end_gateway` predicates skip this spawn preparation.
+9. Final survivors return to the standard Cubiomes path to verify biomes, terrain, structure competition, Jigsaw piece layout, stronghold preset eyes, and true End gateway exits. Only seeds passing the exact CPU path are emitted; already computed spawns and gateway exits are reused during reporting.
 
-出生点估算保持活动版本配置的候选顺序和单精度角度/半径推进方式，并逐级计算严格下界：先检查到原点的距离，再检查偏移与怪异度、陆地性，只有仍可能优于当前最优解时才采样其余气候噪声。内层搜索按最多 256 个候选分块，每块归约出的更优阈值会用于下一块，减少昂贵的双精度采样。该优化只省略不可能获胜的计算，不改变相等值的先后选择规则。
+Spawn estimation preserves the active profile's candidate order and single-precision angle/radius stepping, computing strict lower bounds incrementally: distance from origin first, then offset, weirdness, and continentalness, sampling the remaining climate noises only when a candidate can still beat the current best. The inner search chunks up to 256 candidates per step so tighter thresholds propagate across blocks, skipping expensive double-precision evaluations without altering tie-breaking rules.
 
-噪声种子、octave、幅度、搜索半径和适应度规则由 `native/version.h` 选择的能力配置提供，Rust 调度层不比较版本字符串。新增版本只有在显式声明兼容配置后才启用 GPU 出生点估算，否则继续使用已有 CPU 路径。HIP 使用 `-ffp-contract=off`，CUDA 使用 `--fmad=false`，防止融合乘加改变临界舍入；设备测试会逐种子与 CPU 估算坐标比较。
+Noise seeds, octaves, amplitudes, search radii, and fitness rules come from the capability profile selected by `native/version.h`; the Rust scheduler never compares version strings. New versions enable GPU spawn estimation only after explicitly declaring a compatible profile, otherwise keeping the CPU path. HIP builds use `-ffp-contract=off` and CUDA builds use `--fmad=false` to prevent FMA from altering boundary rounding; device tests compare estimated coordinates seed-by-seed against the CPU.
 
-随机分区放置参数来自 `native/bridge.c` 的现有结构注册表与 Cubiomes 版本配置；强要塞数量、距离、扩散，以及首个末地折跃门的名义距离和误差包络均由 `native/version.h` 的活动版本能力配置提供。CPU 参考实现和 CUDA/HIP 内核共享 `native/gpu/placement.h`。原生测试会逐分区比较全部随机放置白名单与 Cubiomes、逐种子验证折跃门真实出口落在 GPU 包络内，并把优化后的强要塞扫描和不剪枝的 128 次定位逐坐标比较；装有 GPU SDK/设备时还会逐字节比较设备内核与 CPU 参考掩码。
+Random-spread placement parameters come from `native/bridge.c`'s structure registry and Cubiomes version configuration; stronghold count, distance, spread, and the first End gateway nominal distance and error envelope come from `native/version.h`. The CPU reference and CUDA/HIP kernels share `native/gpu/placement.h`. Native tests verify every whitelisted random-spread structure against Cubiomes per region, verify true gateway exits fall inside the GPU envelope per seed, compare pruned stronghold scans coordinate-by-coordinate against unpruned 128-ring scans, and compare device kernel masks byte-for-byte against CPU reference masks when a GPU SDK/device is present.
 
-结构放置算法采用显式白名单映射；以后新增但尚未确认放置语义的结构默认留在 CPU 路径，不会猜测其兼容性。
+Structure placement uses an explicit whitelist mapping; future structures with unverified placement semantics remain on the CPU rather than guessing compatibility.
 
-当前可下推 22 个结构族中的 20 个随机分区放置族和现代同心环要塞。废弃矿井不使用已实现的放置模型，因此不下推。以下逻辑也会保留在 CPU：
+Currently offloadable: 20 of 22 structure families using random-region placement, plus modern concentric-ring strongholds. Mineshafts do not use the implemented placement model and stay on the CPU. The following also remain on the CPU:
 
-- 生物群系、完整地形和出生生物群系；
-- 最近要塞与末地传送门已有眼数；
-- Jigsaw 或其他结构内部部件的最终判断；
-- `any`、`not`，以及只有最大数量的排除条件。
+- Biomes, full terrain, and spawn biome checks;
+- Nearest stronghold and preset End portal eye counts;
+- Final evaluation of Jigsaw or other internal structure pieces;
+- `any`, `not`, and max-count-only exclusion predicates.
 
-正向子部件条件可以安全下推“父结构候选必须存在”这一必要条件，但部件本身仍由 CPU 生成并验证。若一个“任一结构”条件中含有无法下推的结构族，整个条件不会部分下推，以防漏解。
+Positive piece conditions safely offload the necessary parent-structure existence check while piece generation and verification remain on the CPU. If an "any of structures" condition contains a non-offloadable family, the whole condition stays on CPU rather than partially offloading to prevent false negatives.
 
-## 性能
+## Performance
 
-GPU 对半径较小、放置候选稀少、后续生物群系或子结构校验昂贵的组合最有效。只有出生生物群系、要塞眼数，或半径大到几乎每个种子都有候选时，GPU 可能没有收益；自动模式会跳过完全不可加速的查询，但不会尝试根据未知硬件自动预测盈亏。
+GPU acceleration shines when radii are small, placement candidates are sparse, and downstream biome or piece validation is expensive. Queries checking only spawn biome, stronghold eyes, or very large radii where nearly every seed matches may see little benefit; `auto` mode skips completely non-offloadable queries without attempting to guess hardware profitability.
 
-同一查询的结构对预筛、粗筛和精筛会分别按扫描面积与估计放置密度排序，让更可能淘汰候选的条件先执行并尽早结束当前线程。强要塞环需要按种子顺序推进随机状态，因此会排在便宜的随机分区条件之后，并在不同种子之间由 GPU 并行；它不会进入不适用的随机分区结构对扫描。这些调整只重排必须同时成立的必要条件，不影响筛选语义。
+Within a query, prefilter, coarse, and exact stages sort predicates by scan area and estimated placement density so selective predicates short-circuit early. Stronghold rings advance RNG sequentially per seed and are placed after cheaper random-spread checks, parallelized across seeds by the GPU without entering inapplicable random-spread pair scans. Reordering only permutes required AND predicates and preserves semantics.
 
-`--threads` 在 GPU 模式下控制幸存者出生点细化和精确复核并行度，通常保留系统默认值即可。细化任务会拆成多于线程数的小分片并通过共享队列动态领取，少量候选搜索路径较长时，已空闲的核心可以继续处理剩余分片。
+`--threads` controls parallelism for survivor spawn refinement and exact CPU validation in GPU mode and can generally stay at the system default. Work is split into more shards than threads and pulled dynamically so idle cores pick up remaining long-tail chunks.
 
-`--batch-size` 默认 4096；更大的批次会向 GPU 提供更多独立种子并摊薄固定开销，但会增加内存占用、进度刷新间隔和找到足够结果后的停止延迟。分级出生点管线会尝试为每个外层候选缓存活动版本的 Perlin 状态；当前配置约为每个候选 14 KiB，分配失败时会安全回退到为内层幸存者重新初始化。10 GB RX 6750 GRE 上，这类出生点重查询的实测最佳区间约为 20000–40000；`120000` 可运行但不一定更快。不同 GPU 应以固定 `--random-seed` 和 `--max-attempts` 做短基准，不要仅凭显存把批次调到最大。
+`--batch-size` defaults to `4096`; larger batches feed more independent seeds to the GPU and amortize fixed overhead, at the cost of higher VRAM usage, coarser progress intervals, and higher stop latency after finding enough matches. The staged spawn pipeline tries to cache the active version's Perlin state per outer candidate (~14 KiB per candidate in the active profile), safely falling back to re-initialization for inner survivors if allocation fails. On a 10 GB RX 6750 GRE, spawn-heavy queries peaked around `20000–40000`; `120000` works but is not necessarily faster. Run short fixed `--random-seed` and `--max-attempts` benchmarks for your GPU instead of blindly maximizing batch size.
 
-进度与完成摘要会分别显示出生点前结构预筛、外层出生点估算、外层联合粗筛、内层出生点细化、完整估计点粗筛、地表细化、原半径精筛和 CPU 完整验证耗时，并报告各级保留数/原始候选数。
+Progress and completion summaries report timings for candidate prep, pre-spawn filter, outer spawn estimation, outer coarse filter, inner spawn refinement, estimate coarse filter, surface spawn refinement, final prefilter, and exact CPU validation, along with retention counts at each stage.
 
-## 验证
+## Verification
 
-默认 CPU 路径：
+Default CPU path:
 
 ```bash
 cargo test --offline
 cargo clippy --all-targets --offline -- -D warnings
 ```
 
-对应 GPU SDK 已安装时：
+When the corresponding GPU SDK is installed:
 
 ```bash
 cargo test --offline --features cuda
-cargo clippy --all-targets --offline --features cuda -- -D warnings
-
 cargo test --offline --features rocm
+cargo clippy --all-targets --offline --features cuda -- -D warnings
 cargo clippy --all-targets --offline --features rocm -- -D warnings
 ```
 
-日常 GPU 测试只使用固定小样本，比较 CPU/GPU 出生点、随机分区和强要塞包络掩码、强要塞精确命中的保守性以及跨批次最终结果；不会启动大范围随机搜索。另有默认忽略的 10000 种子精确对照，可在性能验证时显式运行：
+Note: standard GPU tests use small fixed samples to compare CPU/GPU spawn estimates, random-spread and stronghold envelope masks, stronghold pruning conservativeness, and cross-batch result parity without launching long random searches. An ignored 10,000-seed exact comparison test can be run explicitly for validation:
 
 ```bash
 cargo test --release --features rocm \

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn minecraft_version() -> String {
-    let header = fs::read_to_string("native/version.h").expect("无法读取 native/version.h");
+    let header = fs::read_to_string("native/version.h").expect("failed to read native/version.h");
     header
         .lines()
         .find_map(|line| {
@@ -15,13 +15,13 @@ fn minecraft_version() -> String {
             let value = value.strip_prefix('"')?.strip_suffix('"')?;
             (!value.is_empty()).then(|| value.to_owned())
         })
-        .expect("native/version.h 缺少 MCSEED_VERSION_NAME")
+        .expect("native/version.h is missing MCSEED_VERSION_NAME")
 }
 
 fn collect_c_sources(directory: &Path, sources: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = fs::read_dir(directory)
-        .unwrap_or_else(|error| panic!("无法读取 {}: {error}", directory.display()))
-        .map(|entry| entry.expect("无法读取目录项").path())
+        .unwrap_or_else(|error| panic!("failed to read {}: {error}", directory.display()))
+        .map(|entry| entry.expect("failed to read directory entry").path())
         .collect();
     entries.sort();
 
@@ -83,13 +83,13 @@ fn compile_gpu_backend(target_os: &str, target_arch: &str) {
     let cuda = env::var_os("CARGO_FEATURE_CUDA").is_some();
     let rocm = env::var_os("CARGO_FEATURE_ROCM").is_some();
     if cuda && rocm {
-        panic!("cuda 与 rocm feature 不能同时启用；请为目标 GPU 选择一个后端");
+        panic!("cuda and rocm features cannot be enabled together; pick one GPU backend");
     }
     if !cuda && !rocm {
         return;
     }
     if target_os != "linux" || target_arch != "x86_64" {
-        panic!("GPU 加速目前只支持 Linux x86_64，当前目标为 {target_os}/{target_arch}");
+        panic!("GPU acceleration currently supports Linux x86_64 only, got {target_os}/{target_arch}");
     }
 
     if cuda {
@@ -111,7 +111,7 @@ fn compile_gpu_backend(target_os: &str, target_arch: &str) {
     if rocm {
         let hipcc_name = env::var("HIPCC").unwrap_or_else(|_| "hipcc".to_owned());
         let hipcc = command_path(&hipcc_name).unwrap_or_else(|| {
-            panic!("启用 rocm feature 需要 hipcc；请安装 ROCm HIP SDK 或设置 HIPCC")
+            panic!("the rocm feature requires hipcc; install the ROCm HIP SDK or set HIPCC")
         });
         let mut build = cc::Build::new();
         build

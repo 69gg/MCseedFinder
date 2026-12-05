@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::accelerator::{AcceleratorInfo, AcceleratorKind, SearchAccelerator};
 use crate::config::{Anchor, CompiledCondition, CompiledFilter, MINECRAFT_VERSION};
 use crate::domain::{Dimension, Position, SpawnInfo, project_to_nether};
+use crate::i18n::{is_zh, tr};
 use crate::native::{self, GpuCandidate, NativeContext, NativeHit, NativePieceHit, NativeSpawn};
 
 pub const DEFAULT_START: i128 = 0;
@@ -53,35 +54,72 @@ impl SearchSettings {
             SearchMode::Sequential { start, end } => {
                 const END_AFTER_I64_MAX: i128 = i64::MAX as i128 + 1;
                 if start < i64::MIN as i128 {
-                    bail!("--start 小于 Minecraft 可用的最小种子 {}", i64::MIN);
+                    if is_zh() {
+                        bail!("--start 小于 Minecraft 可用的最小种子 {}", i64::MIN);
+                    } else {
+                        bail!("--start is below the minimum Minecraft seed {}", i64::MIN);
+                    }
                 }
                 if end > END_AFTER_I64_MAX {
-                    bail!("--end 最大只能是 {END_AFTER_I64_MAX}（i64::MAX 后一个值）");
+                    if is_zh() {
+                        bail!("--end 最大只能是 {END_AFTER_I64_MAX}（i64::MAX 后一个值）");
+                    } else {
+                        bail!("--end cannot exceed {END_AFTER_I64_MAX} (one past i64::MAX)");
+                    }
                 }
                 if start >= end {
-                    bail!("种子范围必须满足 start < end，当前为 {start}..{end}");
+                    if is_zh() {
+                        bail!("种子范围必须满足 start < end，当前为 {start}..{end}");
+                    } else {
+                        bail!("seed range must satisfy start < end, got {start}..{end}");
+                    }
                 }
             }
             SearchMode::Random { max_attempts, .. } => {
                 if max_attempts == 0 {
-                    bail!("--max-attempts 必须大于 0");
+                    bail!(
+                        "{}",
+                        tr(
+                            "--max-attempts must be greater than 0",
+                            "--max-attempts 必须大于 0",
+                        )
+                    );
                 }
                 if max_attempts > FULL_SEED_SPACE {
-                    bail!("--max-attempts 不能超过完整 64 位种子空间 {FULL_SEED_SPACE}");
+                    if is_zh() {
+                        bail!("--max-attempts 不能超过完整 64 位种子空间 {FULL_SEED_SPACE}");
+                    } else {
+                        bail!("--max-attempts cannot exceed full 64-bit seed space {FULL_SEED_SPACE}");
+                    }
                 }
             }
         }
         if self.results == 0 {
-            bail!("结果数量必须大于 0");
+            bail!(
+                "{}",
+                tr("result count must be greater than 0", "结果数量必须大于 0")
+            );
         }
         if self.threads == 0 {
-            bail!("线程数必须大于 0");
+            bail!(
+                "{}",
+                tr("thread count must be greater than 0", "线程数必须大于 0")
+            );
         }
         if self.batch_size == 0 {
-            bail!("批大小必须大于 0");
+            bail!(
+                "{}",
+                tr("batch size must be greater than 0", "批大小必须大于 0")
+            );
         }
         if self.accelerator == AcceleratorKind::Cpu && self.gpu_device.is_some() {
-            bail!("--gpu-device 不能与 --accelerator cpu 同时使用");
+            bail!(
+                "{}",
+                tr(
+                    "--gpu-device cannot be used with --accelerator cpu",
+                    "--gpu-device 不能与 --accelerator cpu 同时使用",
+                )
+            );
         }
         Ok(())
     }
@@ -91,7 +129,8 @@ impl SearchMode {
     fn candidate_count(self) -> u128 {
         match self {
             Self::Sequential { start, end } => {
-                u128::try_from(end - start).expect("已验证的顺序种子范围长度应可表示为 u128")
+                u128::try_from(end - start)
+                    .expect("validated sequential seed range length must fit in u128")
             }
             Self::Random { max_attempts, .. } => max_attempts,
         }
@@ -100,14 +139,29 @@ impl SearchMode {
     fn seed_at(self, index: u128) -> Result<i64> {
         match self {
             Self::Sequential { start, .. } => {
-                let offset = i128::try_from(index).context("顺序种子偏移超出 i128 范围")?;
-                let seed = start
-                    .checked_add(offset)
-                    .ok_or_else(|| anyhow!("顺序种子计算溢出"))?;
-                i64::try_from(seed).with_context(|| format!("种子 {seed} 超出 i64 范围"))
+                let offset = i128::try_from(index).context(tr(
+                    "sequential seed offset exceeds i128 range",
+                    "顺序种子偏移超出 i128 范围",
+                ))?;
+                let seed = start.checked_add(offset).ok_or_else(|| {
+                    anyhow!(
+                        "{}",
+                        tr("sequential seed calculation overflow", "顺序种子计算溢出")
+                    )
+                })?;
+                i64::try_from(seed).with_context(|| {
+                    if is_zh() {
+                        format!("种子 {seed} 超出 i64 范围")
+                    } else {
+                        format!("seed {seed} exceeds i64 range")
+                    }
+                })
             }
             Self::Random { random_seed, .. } => {
-                let index = u64::try_from(index).context("随机种子索引超出 64 位空间")?;
+                let index = u64::try_from(index).context(tr(
+                    "random seed index exceeds 64-bit space",
+                    "随机种子索引超出 64 位空间",
+                ))?;
                 let bits = splitmix64_permutation(index.wrapping_add(random_seed));
                 Ok(i64::from_ne_bytes(bits.to_ne_bytes()))
             }
@@ -254,7 +308,10 @@ impl PrepareJob {
         worker_count: usize,
         preparation: SpawnPreparation,
     ) -> Result<Self> {
-        let candidate_count = usize::try_from(end - start).context("GPU 批次长度超出 usize")?;
+        let candidate_count = usize::try_from(end - start).context(tr(
+            "GPU batch length exceeds usize",
+            "GPU 批次长度超出 usize",
+        ))?;
         let shard_count = worker_count
             .saturating_mul(DYNAMIC_SHARDS_PER_WORKER)
             .max(1);
@@ -268,10 +325,12 @@ impl PrepareJob {
     }
 
     fn take_range(&self) -> Result<Option<(u128, u128)>> {
-        let mut next = self
-            .next
-            .lock()
-            .map_err(|_| anyhow!("GPU 准备任务队列锁已损坏"))?;
+        let mut next = self.next.lock().map_err(|_| {
+            anyhow!(
+                "{}",
+                tr("GPU prepare task queue lock poisoned", "GPU 准备任务队列锁已损坏")
+            )
+        })?;
         if *next >= self.end {
             return Ok(None);
         }
@@ -300,10 +359,12 @@ impl CandidateJob {
     }
 
     fn take_chunk(&self) -> Result<Option<Vec<PreparedCandidate>>> {
-        let mut candidates = self
-            .candidates
-            .lock()
-            .map_err(|_| anyhow!("GPU 出生点任务队列锁已损坏"))?;
+        let mut candidates = self.candidates.lock().map_err(|_| {
+            anyhow!(
+                "{}",
+                tr("GPU spawn task queue lock poisoned", "GPU 出生点任务队列锁已损坏")
+            )
+        })?;
         if candidates.is_empty() {
             return Ok(None);
         }
@@ -316,13 +377,26 @@ impl PreparedCandidate {
     fn gpu_candidate(&self, preparation: SpawnPreparation) -> Result<GpuCandidate> {
         let position = match preparation {
             SpawnPreparation::None => None,
-            SpawnPreparation::Estimate => Some(
-                self.estimated_spawn
-                    .ok_or_else(|| anyhow!("GPU 粗筛候选缺少估计出生点"))?,
-            ),
+            SpawnPreparation::Estimate => Some(self.estimated_spawn.ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr(
+                        "GPU coarse filter candidate missing estimated spawn",
+                        "GPU 粗筛候选缺少估计出生点",
+                    )
+                )
+            })?),
             SpawnPreparation::Exact => Some(
                 self.spawn
-                    .ok_or_else(|| anyhow!("GPU 精筛候选缺少完整出生点"))?
+                    .ok_or_else(|| {
+                        anyhow!(
+                            "{}",
+                            tr(
+                                "GPU exact filter candidate missing full spawn",
+                                "GPU 精筛候选缺少完整出生点",
+                            )
+                        )
+                    })?
                     .position,
             ),
         };
@@ -473,7 +547,13 @@ pub fn search(
                         }
                     }
                 })
-                .with_context(|| format!("无法启动搜索工作线程 {}", worker + 1))?;
+                .with_context(|| {
+                    if is_zh() {
+                        format!("无法启动搜索工作线程 {}", worker + 1)
+                    } else {
+                        format!("failed to spawn search worker {}", worker + 1)
+                    }
+                })?;
             handles.push(handle);
             task_senders.push(task_sender);
             reply_receivers.push(reply_receiver);
@@ -481,10 +561,19 @@ pub fn search(
 
         let coordinator_result = (|| -> Result<SearchOutcome> {
             for receiver in &reply_receivers {
-                match receiver.recv().context("搜索工作线程在初始化时断开")? {
+                match receiver.recv().context(tr(
+                    "search worker disconnected during initialization",
+                    "搜索工作线程在初始化时断开",
+                ))? {
                     WorkerReply::Ready(result) => result?,
                     WorkerReply::Prepared(_) | WorkerReply::Complete(_) => {
-                        bail!("搜索工作线程返回了无效的初始化消息")
+                        bail!(
+                            "{}",
+                            tr(
+                                "search worker returned invalid initialization message",
+                                "搜索工作线程返回了无效的初始化消息",
+                            )
+                        )
                     }
                 }
             }
@@ -551,7 +640,14 @@ pub fn search(
                         sender
                             .send(WorkerCommand::Prepare(Arc::clone(&preparation_job)))
                             .with_context(|| {
-                                format!("无法向搜索工作线程 {} 派发 GPU 准备任务", worker + 1)
+                                if is_zh() {
+                                    format!("无法向搜索工作线程 {} 派发 GPU 准备任务", worker + 1)
+                                } else {
+                                    format!(
+                                        "failed to dispatch GPU prepare job to worker {}",
+                                        worker + 1
+                                    )
+                                }
                             })?;
                     }
 
@@ -560,11 +656,24 @@ pub fn search(
                         reply_receivers.iter().take(active_workers).enumerate()
                     {
                         let prepared = match receiver.recv().with_context(|| {
-                            format!("搜索工作线程 {} 在准备 GPU 批次时意外断开", worker + 1)
+                            if is_zh() {
+                                format!("搜索工作线程 {} 在准备 GPU 批次时意外断开", worker + 1)
+                            } else {
+                                format!(
+                                    "search worker {} disconnected while preparing GPU batch",
+                                    worker + 1
+                                )
+                            }
                         })? {
                             WorkerReply::Prepared(result) => result?,
                             WorkerReply::Ready(_) | WorkerReply::Complete(_) => {
-                                bail!("搜索工作线程返回了无效的 GPU 准备消息")
+                                bail!(
+                                    "{}",
+                                    tr(
+                                        "search worker returned invalid GPU prepare message",
+                                        "搜索工作线程返回了无效的 GPU 准备消息",
+                                    )
+                                )
                             }
                         };
                         prepared_chunks.push(prepared);
@@ -580,14 +689,36 @@ pub fn search(
                             .collect::<Result<Vec<_>>>()?;
                         let matches = accelerator.filter_pre_spawn(&pre_spawn_candidates)?;
                         if matches.len() != pre_spawn_candidates.len() {
-                            bail!("GPU 出生点前预筛结果数量与候选种子数量不一致");
+                            bail!(
+                                "{}",
+                                tr(
+                                    "GPU pre-spawn filter result count mismatches candidate count",
+                                    "GPU 出生点前预筛结果数量与候选种子数量不一致",
+                                )
+                            );
                         }
                         gpu_pre_spawn_candidates = gpu_pre_spawn_candidates
                             .checked_add(matches.len() as u128)
-                            .ok_or_else(|| anyhow!("GPU 出生点前预筛候选数溢出"))?;
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "{}",
+                                    tr(
+                                        "GPU pre-spawn filter candidate count overflow",
+                                        "GPU 出生点前预筛候选数溢出",
+                                    )
+                                )
+                            })?;
                         gpu_pre_spawn_survivors = gpu_pre_spawn_survivors
                             .checked_add(matches.iter().map(|value| u128::from(*value)).sum())
-                            .ok_or_else(|| anyhow!("GPU 出生点前预筛保留候选数溢出"))?;
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "{}",
+                                    tr(
+                                        "GPU pre-spawn filter survivor count overflow",
+                                        "GPU 出生点前预筛保留候选数溢出",
+                                    )
+                                )
+                            })?;
                         gpu_timings.pre_spawn_filter += pre_spawn_started.elapsed();
 
                         let estimation_started = Instant::now();
@@ -595,7 +726,7 @@ pub fn search(
                             prepared_chunks,
                             &matches,
                             active_workers,
-                            "GPU 出生点前预筛",
+                            tr("GPU pre-spawn filter", "GPU 出生点前预筛"),
                         )?;
                         if gpu_spawn_estimator {
                             let mut survivors = survivors;
@@ -610,10 +741,17 @@ pub fn search(
                                 sender
                                     .send(WorkerCommand::EstimateSpawn(Arc::clone(&estimation_job)))
                                     .with_context(|| {
-                                        format!(
-                                            "无法向搜索工作线程 {} 派发出生点估算任务",
-                                            worker + 1
-                                        )
+                                        if is_zh() {
+                                            format!(
+                                                "无法向搜索工作线程 {} 派发出生点估算任务",
+                                                worker + 1
+                                            )
+                                        } else {
+                                            format!(
+                                                "failed to dispatch spawn estimation job to worker {}",
+                                                worker + 1
+                                            )
+                                        }
                                     })?;
                             }
                             prepared_chunks = Vec::with_capacity(active_workers);
@@ -621,11 +759,27 @@ pub fn search(
                                 reply_receivers.iter().take(active_workers).enumerate()
                             {
                                 let prepared = match receiver.recv().with_context(|| {
-                                    format!("搜索工作线程 {} 在估算出生点时意外断开", worker + 1)
+                                    if is_zh() {
+                                        format!(
+                                            "搜索工作线程 {} 在估算出生点时意外断开",
+                                            worker + 1
+                                        )
+                                    } else {
+                                        format!(
+                                            "search worker {} disconnected while estimating spawn",
+                                            worker + 1
+                                        )
+                                    }
                                 })? {
                                     WorkerReply::Prepared(result) => result?,
                                     WorkerReply::Ready(_) | WorkerReply::Complete(_) => {
-                                        bail!("搜索工作线程返回了无效的出生点估算消息")
+                                        bail!(
+                                            "{}",
+                                            tr(
+                                                "search worker returned invalid spawn estimation message",
+                                                "搜索工作线程返回了无效的出生点估算消息",
+                                            )
+                                        )
                                     }
                                 };
                                 prepared_chunks.push(prepared);
@@ -670,16 +824,38 @@ pub fn search(
                         }
                         let compact_matches = accelerator.filter_coarse(&coarse_candidates)?;
                         if compact_matches.len() != coarse_candidates.len() {
-                            bail!("GPU 粗筛结果数量与候选种子数量不一致");
+                            bail!(
+                                "{}",
+                                tr(
+                                    "GPU coarse filter result count mismatches candidate count",
+                                    "GPU 粗筛结果数量与候选种子数量不一致",
+                                )
+                            );
                         }
                         gpu_coarse_candidates = gpu_coarse_candidates
                             .checked_add(compact_matches.len() as u128)
-                            .ok_or_else(|| anyhow!("GPU 粗筛候选数溢出"))?;
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "{}",
+                                    tr(
+                                        "GPU coarse filter candidate count overflow",
+                                        "GPU 粗筛候选数溢出",
+                                    )
+                                )
+                            })?;
                         gpu_coarse_survivors = gpu_coarse_survivors
                             .checked_add(
                                 compact_matches.iter().map(|value| u128::from(*value)).sum(),
                             )
-                            .ok_or_else(|| anyhow!("GPU 粗筛保留候选数溢出"))?;
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "{}",
+                                    tr(
+                                        "GPU coarse filter survivor count overflow",
+                                        "GPU 粗筛保留候选数溢出",
+                                    )
+                                )
+                            })?;
                         let mut coarse_matches = vec![0; batch_candidate_count];
                         for (index, placement_match) in
                             coarse_indexes.into_iter().zip(compact_matches)
@@ -693,7 +869,7 @@ pub fn search(
                             prepared_chunks,
                             &coarse_matches,
                             active_workers,
-                            "GPU 粗筛",
+                            tr("GPU coarse filter", "GPU 粗筛"),
                         )?;
                         let refinement_job = Arc::new(CandidateJob::new(survivors, active_workers));
                         for (worker, sender) in task_senders.iter().take(active_workers).enumerate()
@@ -701,7 +877,17 @@ pub fn search(
                             sender
                                 .send(WorkerCommand::RefineSpawn(Arc::clone(&refinement_job)))
                                 .with_context(|| {
-                                    format!("无法向搜索工作线程 {} 派发出生点细化任务", worker + 1)
+                                    if is_zh() {
+                                        format!(
+                                            "无法向搜索工作线程 {} 派发出生点细化任务",
+                                            worker + 1
+                                        )
+                                    } else {
+                                        format!(
+                                            "failed to dispatch spawn refinement job to worker {}",
+                                            worker + 1
+                                        )
+                                    }
                                 })?;
                         }
 
@@ -710,11 +896,24 @@ pub fn search(
                             reply_receivers.iter().take(active_workers).enumerate()
                         {
                             let prepared = match receiver.recv().with_context(|| {
-                                format!("搜索工作线程 {} 在细化出生点时意外断开", worker + 1)
+                                if is_zh() {
+                                    format!("搜索工作线程 {} 在细化出生点时意外断开", worker + 1)
+                                } else {
+                                    format!(
+                                        "search worker {} disconnected while refining spawn",
+                                        worker + 1
+                                    )
+                                }
                             })? {
                                 WorkerReply::Prepared(result) => result?,
                                 WorkerReply::Ready(_) | WorkerReply::Complete(_) => {
-                                    bail!("搜索工作线程返回了无效的出生点细化消息")
+                                    bail!(
+                                        "{}",
+                                        tr(
+                                            "search worker returned invalid spawn refinement message",
+                                            "搜索工作线程返回了无效的出生点细化消息",
+                                        )
+                                    )
                                 }
                             };
                             prepared_chunks.push(prepared);
@@ -747,7 +946,13 @@ pub fn search(
                         }
                         let exact_matches = accelerator.filter(&exact_candidates)?;
                         if exact_matches.len() != exact_candidates.len() {
-                            bail!("GPU 精筛结果数量与粗筛幸存者数量不一致");
+                            bail!(
+                                "{}",
+                                tr(
+                                    "GPU exact filter result count mismatches coarse survivor count",
+                                    "GPU 精筛结果数量与粗筛幸存者数量不一致",
+                                )
+                            );
                         }
                         let mut matches = vec![0; batch_candidate_count];
                         for (index, placement_match) in
@@ -764,17 +969,33 @@ pub fn search(
                             .collect::<Result<Vec<_>>>()?;
                         let matches = accelerator.filter(&gpu_candidates)?;
                         if matches.len() != gpu_candidates.len() {
-                            bail!("GPU 预筛选结果数量与候选种子数量不一致");
+                            bail!(
+                                "{}",
+                                tr(
+                                    "GPU prefilter result count mismatches candidate count",
+                                    "GPU 预筛选结果数量与候选种子数量不一致",
+                                )
+                            );
                         }
                         matches
                     };
                     gpu_timings.exact_filter += exact_started.elapsed();
                     gpu_candidates_checked = gpu_candidates_checked
                         .checked_add(batch_candidate_count as u128)
-                        .ok_or_else(|| anyhow!("GPU 已检查候选数溢出"))?;
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "{}",
+                                tr("GPU checked candidate count overflow", "GPU 已检查候选数溢出")
+                            )
+                        })?;
                     gpu_survivors = gpu_survivors
                         .checked_add(matches.iter().map(|value| u128::from(*value)).sum())
-                        .ok_or_else(|| anyhow!("GPU 保留候选数溢出"))?;
+                        .ok_or_else(|| {
+                            anyhow!(
+                                "{}",
+                                tr("GPU survivor candidate count overflow", "GPU 保留候选数溢出")
+                            )
+                        })?;
 
                     let mut match_offset = 0;
                     let validation_started = Instant::now();
@@ -792,7 +1013,14 @@ pub fn search(
                                 result_limit: remaining,
                             })
                             .with_context(|| {
-                                format!("无法向搜索工作线程 {} 派发精确复核任务", worker + 1)
+                                if is_zh() {
+                                    format!("无法向搜索工作线程 {} 派发精确复核任务", worker + 1)
+                                } else {
+                                    format!(
+                                        "failed to dispatch exact validation job to worker {}",
+                                        worker + 1
+                                    )
+                                }
                             })?;
                         match_offset = match_end;
                     }
@@ -800,18 +1028,30 @@ pub fn search(
                     for (worker, receiver) in
                         reply_receivers.iter().take(active_workers).enumerate()
                     {
-                        let result = match receiver
-                            .recv()
-                            .with_context(|| format!("搜索工作线程 {} 意外断开", worker + 1))?
-                        {
+                        let result = match receiver.recv().with_context(|| {
+                            if is_zh() {
+                                format!("搜索工作线程 {} 意外断开", worker + 1)
+                            } else {
+                                format!("search worker {} disconnected unexpectedly", worker + 1)
+                            }
+                        })? {
                             WorkerReply::Complete(result) => result?,
                             WorkerReply::Ready(_) | WorkerReply::Prepared(_) => {
-                                bail!("搜索工作线程返回了无效的完成消息")
+                                bail!(
+                                    "{}",
+                                    tr(
+                                        "search worker returned invalid completion message",
+                                        "搜索工作线程返回了无效的完成消息",
+                                    )
+                                )
                             }
                         };
-                        checked = checked
-                            .checked_add(result.checked)
-                            .ok_or_else(|| anyhow!("已检查种子数溢出"))?;
+                        checked = checked.checked_add(result.checked).ok_or_else(|| {
+                            anyhow!(
+                                "{}",
+                                tr("checked seed count overflow", "已检查种子数溢出")
+                            )
+                        })?;
                         batch_reports.extend(result.reports);
                     }
                     gpu_timings.cpu_validation += validation_started.elapsed();
@@ -835,7 +1075,11 @@ pub fn search(
                                 result_limit: remaining,
                             }))
                             .with_context(|| {
-                                format!("无法向搜索工作线程 {} 派发任务", worker + 1)
+                                if is_zh() {
+                                    format!("无法向搜索工作线程 {} 派发任务", worker + 1)
+                                } else {
+                                    format!("failed to dispatch task to worker {}", worker + 1)
+                                }
                             })?;
                     }
 
@@ -843,18 +1087,30 @@ pub fn search(
                     for (worker, receiver) in
                         reply_receivers.iter().take(active_workers).enumerate()
                     {
-                        let result = match receiver
-                            .recv()
-                            .with_context(|| format!("搜索工作线程 {} 意外断开", worker + 1))?
-                        {
+                        let result = match receiver.recv().with_context(|| {
+                            if is_zh() {
+                                format!("搜索工作线程 {} 意外断开", worker + 1)
+                            } else {
+                                format!("search worker {} disconnected unexpectedly", worker + 1)
+                            }
+                        })? {
                             WorkerReply::Complete(result) => result?,
                             WorkerReply::Ready(_) | WorkerReply::Prepared(_) => {
-                                bail!("搜索工作线程返回了无效的完成消息")
+                                bail!(
+                                    "{}",
+                                    tr(
+                                        "search worker returned invalid completion message",
+                                        "搜索工作线程返回了无效的完成消息",
+                                    )
+                                )
                             }
                         };
-                        checked = checked
-                            .checked_add(result.checked)
-                            .ok_or_else(|| anyhow!("已检查种子数溢出"))?;
+                        checked = checked.checked_add(result.checked).ok_or_else(|| {
+                            anyhow!(
+                                "{}",
+                                tr("checked seed count overflow", "已检查种子数溢出")
+                            )
+                        })?;
                         batch_reports.extend(result.reports);
                     }
 
@@ -872,24 +1128,48 @@ pub fn search(
                     let rate = checked as f64 / started.elapsed().as_secs_f64().max(0.001);
                     if accelerator.is_gpu() {
                         if gpu_pre_spawn_candidates > 0 {
-                            eprintln!(
-                                "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 出生点前 {gpu_pre_spawn_survivors}/{gpu_pre_spawn_candidates}，粗筛 {gpu_coarse_survivors}/{gpu_coarse_candidates}，最终保留 {gpu_survivors}/{gpu_candidates_checked}",
-                                reports.len()
-                            );
+                            if is_zh() {
+                                eprintln!(
+                                    "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 出生点前 {gpu_pre_spawn_survivors}/{gpu_pre_spawn_candidates}，粗筛 {gpu_coarse_survivors}/{gpu_coarse_candidates}，最终保留 {gpu_survivors}/{gpu_candidates_checked}",
+                                    reports.len()
+                                );
+                            } else {
+                                eprintln!(
+                                    "Checked {checked} seeds, found {} matches, {rate:.0} seeds/s; GPU pre-spawn {gpu_pre_spawn_survivors}/{gpu_pre_spawn_candidates}, coarse {gpu_coarse_survivors}/{gpu_coarse_candidates}, retained {gpu_survivors}/{gpu_candidates_checked}",
+                                    reports.len()
+                                );
+                            }
                         } else if gpu_coarse_candidates > 0 {
-                            eprintln!(
-                                "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 粗筛 {gpu_coarse_survivors}/{gpu_coarse_candidates}，最终保留 {gpu_survivors}/{gpu_candidates_checked}",
-                                reports.len()
-                            );
-                        } else {
+                            if is_zh() {
+                                eprintln!(
+                                    "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 粗筛 {gpu_coarse_survivors}/{gpu_coarse_candidates}，最终保留 {gpu_survivors}/{gpu_candidates_checked}",
+                                    reports.len()
+                                );
+                            } else {
+                                eprintln!(
+                                    "Checked {checked} seeds, found {} matches, {rate:.0} seeds/s; GPU coarse {gpu_coarse_survivors}/{gpu_coarse_candidates}, retained {gpu_survivors}/{gpu_candidates_checked}",
+                                    reports.len()
+                                );
+                            }
+                        } else if is_zh() {
                             eprintln!(
                                 "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 保留 {gpu_survivors}/{gpu_candidates_checked}",
                                 reports.len()
                             );
+                        } else {
+                            eprintln!(
+                                "Checked {checked} seeds, found {} matches, {rate:.0} seeds/s; GPU retained {gpu_survivors}/{gpu_candidates_checked}",
+                                reports.len()
+                            );
                         }
-                    } else {
+                    } else if is_zh() {
                         eprintln!(
                             "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s",
+                            reports.len()
+                        );
+                    } else {
+                        eprintln!(
+                            "Checked {checked} seeds, found {} matches, {rate:.0} seeds/s",
                             reports.len()
                         );
                     }
@@ -922,7 +1202,10 @@ pub fn search(
             worker_panicked |= handle.join().is_err();
         }
         if worker_panicked {
-            bail!("搜索工作线程意外退出");
+            bail!(
+                "{}",
+                tr("search worker exited unexpectedly", "搜索工作线程意外退出")
+            );
         }
         coordinator_result
     })
@@ -937,9 +1220,15 @@ fn prepare_gpu_spawn_pipeline_batch(
 ) -> Result<GpuSpawnPipelineBatch> {
     let active_workers = min(
         worker_count,
-        usize::try_from(end - start).context("GPU 流水线批次长度超出 usize")?,
+        usize::try_from(end - start).context(tr(
+            "GPU pipeline batch length exceeds usize",
+            "GPU 流水线批次长度超出 usize",
+        ))?,
     );
-    let candidate_count = usize::try_from(end - start).context("GPU 流水线批次长度超出 usize")?;
+    let candidate_count = usize::try_from(end - start).context(tr(
+        "GPU pipeline batch length exceeds usize",
+        "GPU 流水线批次长度超出 usize",
+    ))?;
     let mut timings = GpuStageTimings::default();
 
     let preparation_started = Instant::now();
@@ -966,13 +1255,23 @@ fn prepare_gpu_spawn_pipeline_batch(
             .collect::<Result<Vec<_>>>()?;
         let matches = accelerator.filter_pre_spawn(&gpu_candidates)?;
         if matches.len() != candidates.len() {
-            bail!("GPU 出生点前预筛结果数量与候选种子数量不一致");
+            bail!(
+                "{}",
+                tr(
+                    "GPU pre-spawn filter result count mismatches candidate count",
+                    "GPU 出生点前预筛结果数量与候选种子数量不一致",
+                )
+            );
         }
         pre_spawn_candidates = matches.len() as u128;
         pre_spawn_survivors = matches.iter().map(|value| u128::from(*value)).sum();
         let chunks = ordered_candidate_chunks(candidates, active_workers);
-        let partitioned =
-            partition_candidates(chunks, &matches, active_workers, "GPU 出生点前预筛")?;
+        let partitioned = partition_candidates(
+            chunks,
+            &matches,
+            active_workers,
+            tr("GPU pre-spawn filter", "GPU 出生点前预筛"),
+        )?;
         timings.pre_spawn_filter += pre_spawn_started.elapsed();
         partitioned
     } else {
@@ -983,7 +1282,13 @@ fn prepare_gpu_spawn_pipeline_batch(
     };
 
     if !accelerator.has_outer_coarse_stage() {
-        bail!("内部错误：GPU 分级出生点流水线缺少外层粗筛计划");
+        bail!(
+            "{}",
+            tr(
+                "internal error: staged GPU spawn pipeline is missing outer coarse stage",
+                "内部错误：GPU 分级出生点流水线缺少外层粗筛计划",
+            )
+        );
     }
 
     let outer_estimation_started = Instant::now();
@@ -997,7 +1302,13 @@ fn prepare_gpu_spawn_pipeline_batch(
         .collect::<Result<Vec<_>>>()?;
     let outer_coarse_matches = accelerator.filter_outer_coarse(&outer_gpu_candidates)?;
     if outer_coarse_matches.len() != estimation_candidates.len() {
-        bail!("GPU 外层出生点粗筛结果数量与候选种子数量不一致");
+        bail!(
+            "{}",
+            tr(
+                "GPU outer spawn coarse filter result count mismatches candidate count",
+                "GPU 外层出生点粗筛结果数量与候选种子数量不一致",
+            )
+        );
     }
     let outer_coarse_candidates = outer_coarse_matches.len() as u128;
     let outer_coarse_survivors = outer_coarse_matches
@@ -1009,7 +1320,7 @@ fn prepare_gpu_spawn_pipeline_batch(
         outer_chunks,
         &outer_coarse_matches,
         active_workers,
-        "GPU 外层出生点粗筛",
+        tr("GPU outer spawn coarse filter", "GPU 外层出生点粗筛"),
     )?;
     timings.outer_coarse_filter += outer_coarse_started.elapsed();
 
@@ -1024,7 +1335,13 @@ fn prepare_gpu_spawn_pipeline_batch(
         .collect::<Result<Vec<_>>>()?;
     let coarse_matches = accelerator.filter_coarse(&coarse_gpu_candidates)?;
     if coarse_matches.len() != detailed_estimation_candidates.len() {
-        bail!("GPU 粗筛结果数量与候选种子数量不一致");
+        bail!(
+            "{}",
+            tr(
+                "GPU coarse filter result count mismatches candidate count",
+                "GPU 粗筛结果数量与候选种子数量不一致",
+            )
+        );
     }
     let coarse_candidates = coarse_matches.len() as u128;
     let coarse_survivors = coarse_matches.iter().map(|value| u128::from(*value)).sum();
@@ -1033,7 +1350,7 @@ fn prepare_gpu_spawn_pipeline_batch(
         estimated_chunks,
         &coarse_matches,
         active_workers,
-        "GPU 粗筛",
+        tr("GPU coarse filter", "GPU 粗筛"),
     )?;
     merge_rejected_candidates(&mut rejected_chunks, outer_rejected);
     merge_rejected_candidates(&mut rejected_chunks, pre_spawn_rejected);
@@ -1089,7 +1406,16 @@ fn search_gpu_spawn_pipeline(
         for (worker, sender) in task_senders.iter().take(current.active_workers).enumerate() {
             sender
                 .send(WorkerCommand::RefineSpawn(Arc::clone(&refinement_job)))
-                .with_context(|| format!("无法向搜索工作线程 {} 派发出生点细化任务", worker + 1))?;
+                .with_context(|| {
+                    if is_zh() {
+                        format!("无法向搜索工作线程 {} 派发出生点细化任务", worker + 1)
+                    } else {
+                        format!(
+                            "failed to dispatch spawn refinement job to worker {}",
+                            worker + 1
+                        )
+                    }
+                })?;
         }
 
         let prefetched = if next_start < candidate_count {
@@ -1115,13 +1441,25 @@ fn search_gpu_spawn_pipeline(
             .take(current.active_workers)
             .enumerate()
         {
-            let prepared = match receiver
-                .recv()
-                .with_context(|| format!("搜索工作线程 {} 在细化出生点时意外断开", worker + 1))?
-            {
+            let prepared = match receiver.recv().with_context(|| {
+                if is_zh() {
+                    format!("搜索工作线程 {} 在细化出生点时意外断开", worker + 1)
+                } else {
+                    format!(
+                        "search worker {} disconnected while refining spawn",
+                        worker + 1
+                    )
+                }
+            })? {
                 WorkerReply::Prepared(result) => result?,
                 WorkerReply::Ready(_) | WorkerReply::Complete(_) => {
-                    bail!("搜索工作线程返回了无效的出生点细化消息")
+                    bail!(
+                        "{}",
+                        tr(
+                            "search worker returned invalid spawn refinement message",
+                            "搜索工作线程返回了无效的出生点细化消息",
+                        )
+                    )
                 }
             };
             prepared_chunks.push(prepared);
@@ -1148,7 +1486,13 @@ fn search_gpu_spawn_pipeline(
         }
         let exact_matches = accelerator.filter(&exact_candidates)?;
         if exact_matches.len() != exact_candidates.len() {
-            bail!("GPU 精筛结果数量与粗筛幸存者数量不一致");
+            bail!(
+                "{}",
+                tr(
+                    "GPU exact filter result count mismatches coarse survivor count",
+                    "GPU 精筛结果数量与粗筛幸存者数量不一致",
+                )
+            );
         }
         let mut matches = vec![0; current.candidate_count];
         for (index, placement_match) in survivor_indexes.into_iter().zip(exact_matches) {
@@ -1172,7 +1516,16 @@ fn search_gpu_spawn_pipeline(
                     matches: matches[match_offset..match_end].to_vec(),
                     result_limit: remaining,
                 })
-                .with_context(|| format!("无法向搜索工作线程 {} 派发精确复核任务", worker + 1))?;
+                .with_context(|| {
+                    if is_zh() {
+                        format!("无法向搜索工作线程 {} 派发精确复核任务", worker + 1)
+                    } else {
+                        format!(
+                            "failed to dispatch exact validation job to worker {}",
+                            worker + 1
+                        )
+                    }
+                })?;
             match_offset = match_end;
         }
         let mut batch_reports = Vec::new();
@@ -1181,18 +1534,30 @@ fn search_gpu_spawn_pipeline(
             .take(current.active_workers)
             .enumerate()
         {
-            let result = match receiver
-                .recv()
-                .with_context(|| format!("搜索工作线程 {} 意外断开", worker + 1))?
-            {
+            let result = match receiver.recv().with_context(|| {
+                if is_zh() {
+                    format!("搜索工作线程 {} 意外断开", worker + 1)
+                } else {
+                    format!("search worker {} disconnected unexpectedly", worker + 1)
+                }
+            })? {
                 WorkerReply::Complete(result) => result?,
                 WorkerReply::Ready(_) | WorkerReply::Prepared(_) => {
-                    bail!("搜索工作线程返回了无效的完成消息")
+                    bail!(
+                        "{}",
+                        tr(
+                            "search worker returned invalid completion message",
+                            "搜索工作线程返回了无效的完成消息",
+                        )
+                    )
                 }
             };
-            checked = checked
-                .checked_add(result.checked)
-                .ok_or_else(|| anyhow!("已检查种子数溢出"))?;
+            checked = checked.checked_add(result.checked).ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr("checked seed count overflow", "已检查种子数溢出")
+                )
+            })?;
             batch_reports.extend(result.reports);
         }
         current.timings.cpu_validation += validation_started.elapsed();
@@ -1206,39 +1571,106 @@ fn search_gpu_spawn_pipeline(
         );
         gpu_candidates_checked = gpu_candidates_checked
             .checked_add(current.candidate_count as u128)
-            .ok_or_else(|| anyhow!("GPU 已检查候选数溢出"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr("GPU checked candidate count overflow", "GPU 已检查候选数溢出")
+                )
+            })?;
         gpu_survivors = gpu_survivors
             .checked_add(matches.iter().map(|value| u128::from(*value)).sum())
-            .ok_or_else(|| anyhow!("GPU 保留候选数溢出"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr("GPU survivor candidate count overflow", "GPU 保留候选数溢出")
+                )
+            })?;
         gpu_pre_spawn_candidates = gpu_pre_spawn_candidates
             .checked_add(current.pre_spawn_candidates)
-            .ok_or_else(|| anyhow!("GPU 出生点前预筛候选数溢出"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr(
+                        "GPU pre-spawn filter candidate count overflow",
+                        "GPU 出生点前预筛候选数溢出",
+                    )
+                )
+            })?;
         gpu_pre_spawn_survivors = gpu_pre_spawn_survivors
             .checked_add(current.pre_spawn_survivors)
-            .ok_or_else(|| anyhow!("GPU 出生点前预筛保留候选数溢出"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr(
+                        "GPU pre-spawn filter survivor count overflow",
+                        "GPU 出生点前预筛保留候选数溢出",
+                    )
+                )
+            })?;
         gpu_outer_coarse_candidates = gpu_outer_coarse_candidates
             .checked_add(current.outer_coarse_candidates)
-            .ok_or_else(|| anyhow!("GPU 外层出生点粗筛候选数溢出"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr(
+                        "GPU outer spawn coarse filter candidate count overflow",
+                        "GPU 外层出生点粗筛候选数溢出",
+                    )
+                )
+            })?;
         gpu_outer_coarse_survivors = gpu_outer_coarse_survivors
             .checked_add(current.outer_coarse_survivors)
-            .ok_or_else(|| anyhow!("GPU 外层出生点粗筛保留候选数溢出"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr(
+                        "GPU outer spawn coarse filter survivor count overflow",
+                        "GPU 外层出生点粗筛保留候选数溢出",
+                    )
+                )
+            })?;
         gpu_coarse_candidates = gpu_coarse_candidates
             .checked_add(current.coarse_candidates)
-            .ok_or_else(|| anyhow!("GPU 粗筛候选数溢出"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr("GPU coarse filter candidate count overflow", "GPU 粗筛候选数溢出")
+                )
+            })?;
         gpu_coarse_survivors = gpu_coarse_survivors
             .checked_add(current.coarse_survivors)
-            .ok_or_else(|| anyhow!("GPU 粗筛保留候选数溢出"))?;
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr(
+                        "GPU coarse filter survivor count overflow",
+                        "GPU 粗筛保留候选数溢出",
+                    )
+                )
+            })?;
         gpu_timings.accumulate(current.timings);
         if settings.progress {
             let rate = checked as f64 / started.elapsed().as_secs_f64().max(0.001);
             if gpu_pre_spawn_candidates > 0 {
+                if is_zh() {
+                    eprintln!(
+                        "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 出生点前 {gpu_pre_spawn_survivors}/{gpu_pre_spawn_candidates}，外层粗筛 {gpu_outer_coarse_survivors}/{gpu_outer_coarse_candidates}，精估粗筛 {gpu_coarse_survivors}/{gpu_coarse_candidates}，最终保留 {gpu_survivors}/{gpu_candidates_checked}",
+                        reports.len()
+                    );
+                } else {
+                    eprintln!(
+                        "Checked {checked} seeds, found {} matches, {rate:.0} seeds/s; GPU pre-spawn {gpu_pre_spawn_survivors}/{gpu_pre_spawn_candidates}, outer coarse {gpu_outer_coarse_survivors}/{gpu_outer_coarse_candidates}, coarse {gpu_coarse_survivors}/{gpu_coarse_candidates}, retained {gpu_survivors}/{gpu_candidates_checked}",
+                        reports.len()
+                    );
+                }
+            } else if is_zh() {
                 eprintln!(
-                    "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 出生点前 {gpu_pre_spawn_survivors}/{gpu_pre_spawn_candidates}，外层粗筛 {gpu_outer_coarse_survivors}/{gpu_outer_coarse_candidates}，精估粗筛 {gpu_coarse_survivors}/{gpu_coarse_candidates}，最终保留 {gpu_survivors}/{gpu_candidates_checked}",
+                    "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 外层粗筛 {gpu_outer_coarse_survivors}/{gpu_outer_coarse_candidates}，精估粗筛 {gpu_coarse_survivors}/{gpu_coarse_candidates}，最终保留 {gpu_survivors}/{gpu_candidates_checked}",
                     reports.len()
                 );
             } else {
                 eprintln!(
-                    "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 外层粗筛 {gpu_outer_coarse_survivors}/{gpu_outer_coarse_candidates}，精估粗筛 {gpu_coarse_survivors}/{gpu_coarse_candidates}，最终保留 {gpu_survivors}/{gpu_candidates_checked}",
+                    "Checked {checked} seeds, found {} matches, {rate:.0} seeds/s; GPU outer coarse {gpu_outer_coarse_survivors}/{gpu_outer_coarse_candidates}, coarse {gpu_coarse_survivors}/{gpu_coarse_candidates}, retained {gpu_survivors}/{gpu_candidates_checked}",
                     reports.len()
                 );
             }
@@ -1308,7 +1740,10 @@ fn prepare_index_range(
     preparation: SpawnPreparation,
     native: &mut NativeContext,
 ) -> Result<Vec<PreparedCandidate>> {
-    let capacity = usize::try_from(end - start).context("GPU 准备批次长度超出 usize")?;
+    let capacity = usize::try_from(end - start).context(tr(
+        "GPU prepare batch length exceeds usize",
+        "GPU 准备批次长度超出 usize",
+    ))?;
     let mut candidates = Vec::with_capacity(capacity);
     for index in start..end {
         let seed = mode.seed_at(index)?;
@@ -1360,9 +1795,15 @@ fn refine_candidate_job(
     while let Some(mut candidates) = job.take_chunk()? {
         for candidate in &mut candidates {
             native.set_seed(candidate.seed);
-            let estimate = candidate
-                .estimated_spawn
-                .ok_or_else(|| anyhow!("GPU 粗筛幸存者缺少估算出生点"))?;
+            let estimate = candidate.estimated_spawn.ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr(
+                        "GPU coarse filter survivor missing estimated spawn",
+                        "GPU 粗筛幸存者缺少估算出生点",
+                    )
+                )
+            })?;
             candidate.spawn = Some(native.spawn_from_estimate(estimate)?);
         }
         refined.extend(candidates);
@@ -1394,7 +1835,11 @@ fn estimate_candidate_batch_on_gpu(
         .map(|candidate| candidate.gpu_candidate(SpawnPreparation::None))
         .collect::<Result<Vec<_>>>()?;
     let estimates = accelerator.estimate_spawns(&gpu_candidates)?;
-    apply_gpu_spawn_estimates(candidates, estimates, "GPU 出生点估算")
+    apply_gpu_spawn_estimates(
+        candidates,
+        estimates,
+        tr("GPU spawn estimation", "GPU 出生点估算"),
+    )
 }
 
 fn estimate_candidate_batch_outer_on_gpu(
@@ -1406,10 +1851,16 @@ fn estimate_candidate_batch_outer_on_gpu(
         .map(|candidate| candidate.gpu_candidate(SpawnPreparation::None))
         .collect::<Result<Vec<_>>>()?;
     let estimates = accelerator.estimate_spawn_outer(&gpu_candidates)?;
-    apply_gpu_spawn_estimates(candidates, estimates, "GPU 外层出生点估算")?;
+    apply_gpu_spawn_estimates(
+        candidates,
+        estimates,
+        tr("GPU outer spawn estimation", "GPU 外层出生点估算"),
+    )?;
     for (index, candidate) in candidates.iter_mut().enumerate() {
-        candidate.gpu_spawn_state =
-            Some(u32::try_from(index).context("GPU 外层出生点状态索引超出 u32")?);
+        candidate.gpu_spawn_state = Some(u32::try_from(index).context(tr(
+            "GPU outer spawn state index exceeds u32",
+            "GPU 外层出生点状态索引超出 u32",
+        ))?);
     }
     Ok(())
 }
@@ -1425,13 +1876,23 @@ fn refine_candidate_batch_on_gpu(
     let state_indices = candidates
         .iter()
         .map(|candidate| {
-            candidate
-                .gpu_spawn_state
-                .ok_or_else(|| anyhow!("GPU 内层出生点候选缺少缓存状态索引"))
+            candidate.gpu_spawn_state.ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr(
+                        "GPU inner spawn candidate missing cached state index",
+                        "GPU 内层出生点候选缺少缓存状态索引",
+                    )
+                )
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     let estimates = accelerator.refine_spawn_estimates(&gpu_candidates, &state_indices)?;
-    apply_gpu_spawn_estimates(candidates, estimates, "GPU 内层出生点细化")
+    apply_gpu_spawn_estimates(
+        candidates,
+        estimates,
+        tr("GPU inner spawn refinement", "GPU 内层出生点细化"),
+    )
 }
 
 fn apply_gpu_spawn_estimates(
@@ -1440,11 +1901,19 @@ fn apply_gpu_spawn_estimates(
     stage: &str,
 ) -> Result<()> {
     if estimates.len() != candidates.len() {
-        bail!("{stage}结果数量与候选种子数量不一致");
+        if is_zh() {
+            bail!("{stage}结果数量与候选种子数量不一致");
+        } else {
+            bail!("{stage} result count mismatches candidate seed count");
+        }
     }
     for (candidate, estimate) in candidates.iter_mut().zip(estimates) {
         if estimate.seed != candidate.seed as u64 {
-            bail!("{stage}结果与候选种子顺序不一致");
+            if is_zh() {
+                bail!("{stage}结果与候选种子顺序不一致");
+            } else {
+                bail!("{stage} result order mismatches candidate seeds");
+            }
         }
         candidate.estimated_spawn = Some(Position {
             x: estimate.spawn_x,
@@ -1485,7 +1954,11 @@ fn partition_candidates(
 ) -> Result<(Vec<PreparedCandidate>, Vec<Vec<PreparedCandidate>>)> {
     let candidate_count = chunks.iter().map(Vec::len).sum::<usize>();
     if candidate_count != matches.len() {
-        bail!("{stage}批次的候选数与掩码长度不一致");
+        if is_zh() {
+            bail!("{stage}批次的候选数与掩码长度不一致");
+        } else {
+            bail!("{stage} batch candidate count mismatches mask length");
+        }
     }
     let mut survivors = Vec::with_capacity(matches.iter().filter(|value| **value == 1).count());
     let mut rejected = (0..worker_count).map(|_| Vec::new()).collect::<Vec<_>>();
@@ -1497,7 +1970,13 @@ fn partition_candidates(
                 rejected_index += 1;
             }
             1 => survivors.push(candidate),
-            value => bail!("{stage}返回了无效布尔值 {value}"),
+            value => {
+                if is_zh() {
+                    bail!("{stage}返回了无效布尔值 {value}");
+                } else {
+                    bail!("{stage} returned invalid boolean value {value}");
+                }
+            }
         }
     }
     Ok((survivors, rejected))
@@ -1521,7 +2000,13 @@ fn evaluate_prepared_range(
     native: &mut NativeContext,
 ) -> Result<WorkResult> {
     if candidates.len() != matches.len() {
-        bail!("GPU 精确复核批次的候选数与掩码长度不一致");
+        bail!(
+            "{}",
+            tr(
+                "GPU exact validation batch candidate count mismatches mask length",
+                "GPU 精确复核批次的候选数与掩码长度不一致",
+            )
+        );
     }
     let mut reports = Vec::new();
     let mut checked = 0_u128;
@@ -1531,7 +2016,11 @@ fn evaluate_prepared_range(
             continue;
         }
         if placement_match != 1 {
-            bail!("GPU 预筛选返回了无效布尔值 {placement_match}");
+            if is_zh() {
+                bail!("GPU 预筛选返回了无效布尔值 {placement_match}");
+            } else {
+                bail!("GPU prefilter returned invalid boolean value {placement_match}");
+            }
         }
         native.set_seed(candidate.seed);
         let spawn = candidate.spawn.map(NativeSpawn::into_info).transpose()?;
@@ -1565,10 +2054,12 @@ impl<'a> Evaluation<'a> {
     }
 
     fn report(&mut self, seed: i64, filter: &CompiledFilter) -> Result<SeedReport> {
-        let filter_report = self
-            .evaluate(&filter.root, true)?
-            .report
-            .ok_or_else(|| anyhow!("内部错误：缺少条件报告"))?;
+        let filter_report = self.evaluate(&filter.root, true)?.report.ok_or_else(|| {
+            anyhow!(
+                "{}",
+                tr("internal error: missing condition report", "内部错误：缺少条件报告")
+            )
+        })?;
         let spawn = self.spawn()?.clone();
         Ok(SeedReport {
             version: MINECRAFT_VERSION,
@@ -1591,11 +2082,19 @@ impl<'a> Evaluation<'a> {
                 let report = collect.then(|| ConditionReport {
                     condition: "spawn_biome".to_owned(),
                     matched,
-                    description: format!(
-                        "出生生物群系 {}，目标为 [{}]",
-                        spawn.biome,
-                        join_names(targets.iter().map(|target| target.name.as_str()))
-                    ),
+                    description: if is_zh() {
+                        format!(
+                            "出生生物群系 {}，目标为 [{}]",
+                            spawn.biome,
+                            join_names(targets.iter().map(|target| target.name.as_str()))
+                        )
+                    } else {
+                        format!(
+                            "spawn biome {}, expected [{}]",
+                            spawn.biome,
+                            join_names(targets.iter().map(|target| target.name.as_str()))
+                        )
+                    },
                     observed_count: Some(u64::from(matched)),
                     count_is_lower_bound: false,
                     hits: Vec::new(),
@@ -1623,16 +2122,39 @@ impl<'a> Evaluation<'a> {
                 let report = collect.then(|| ConditionReport {
                     condition: "biome_near".to_owned(),
                     matched,
-                    description: format!(
-                        "{} 中 [{}] 距 {} ({anchor_x}, {anchor_z}) 不超过 {} 格，Y={}..={}；{}",
-                        dimension,
-                        join_names(targets.iter().map(|target| target.name.as_str())),
-                        anchor.label(),
-                        radius,
-                        y_min,
-                        y_max,
-                        count_description(scan.found, scan.limit_reached, *min_count, *max_count)
-                    ),
+                    description: if is_zh() {
+                        format!(
+                            "{} 中 [{}] 距 {} ({anchor_x}, {anchor_z}) 不超过 {} 格，Y={}..={}；{}",
+                            dimension,
+                            join_names(targets.iter().map(|target| target.name.as_str())),
+                            anchor.label(),
+                            radius,
+                            y_min,
+                            y_max,
+                            count_description(
+                                scan.found,
+                                scan.limit_reached,
+                                *min_count,
+                                *max_count
+                            )
+                        )
+                    } else {
+                        format!(
+                            "[{}] in {} within {} blocks of {} ({anchor_x}, {anchor_z}), Y={}..={}; {}",
+                            join_names(targets.iter().map(|target| target.name.as_str())),
+                            dimension,
+                            radius,
+                            anchor.label(),
+                            y_min,
+                            y_max,
+                            count_description(
+                                scan.found,
+                                scan.limit_reached,
+                                *min_count,
+                                *max_count
+                            )
+                        )
+                    },
                     observed_count: Some(scan.found),
                     count_is_lower_bound: scan.limit_reached,
                     hits: scan
@@ -1670,9 +2192,9 @@ impl<'a> Evaluation<'a> {
                         limit - found,
                         collect,
                     )?;
-                    found = found
-                        .checked_add(scan.found)
-                        .ok_or_else(|| anyhow!("结构计数溢出"))?;
+                    found = found.checked_add(scan.found).ok_or_else(|| {
+                        anyhow!("{}", tr("structure count overflow", "结构计数溢出"))
+                    })?;
                     lower_bound |= scan.limit_reached;
                     if collect {
                         hits.extend(scan.hits.iter().map(|hit| HitReport {
@@ -1695,14 +2217,25 @@ impl<'a> Evaluation<'a> {
                 let report = collect.then(|| ConditionReport {
                     condition: "structure_near".to_owned(),
                     matched,
-                    description: format!(
-                        "{} 中 [{}] 距 {} ({anchor_x}, {anchor_z}) 不超过 {} 格；{}",
-                        dimension,
-                        join_names(targets.iter().map(|target| target.name.as_str())),
-                        anchor.label(),
-                        radius,
-                        count_description(found, lower_bound, *min_count, *max_count)
-                    ),
+                    description: if is_zh() {
+                        format!(
+                            "{} 中 [{}] 距 {} ({anchor_x}, {anchor_z}) 不超过 {} 格；{}",
+                            dimension,
+                            join_names(targets.iter().map(|target| target.name.as_str())),
+                            anchor.label(),
+                            radius,
+                            count_description(found, lower_bound, *min_count, *max_count)
+                        )
+                    } else {
+                        format!(
+                            "[{}] in {} within {} blocks of {} ({anchor_x}, {anchor_z}); {}",
+                            join_names(targets.iter().map(|target| target.name.as_str())),
+                            dimension,
+                            radius,
+                            anchor.label(),
+                            count_description(found, lower_bound, *min_count, *max_count)
+                        )
+                    },
                     observed_count: Some(found),
                     count_is_lower_bound: lower_bound,
                     hits,
@@ -1727,20 +2260,37 @@ impl<'a> Evaluation<'a> {
                 let report = collect.then(|| ConditionReport {
                     condition: "structure_piece_near".to_owned(),
                     matched,
-                    description: format!(
-                        "{} 中 {} 的子结构 [{}]；父结构起点距 {} ({anchor_x}, {anchor_z}) 不超过 {} 格；{}",
-                        parent.dimension,
-                        parent.name,
-                        join_names(selectors.iter().map(String::as_str)),
-                        anchor.label(),
-                        radius,
-                        count_description(
-                            scan.found,
-                            scan.limit_reached,
-                            *min_count,
-                            *max_count
+                    description: if is_zh() {
+                        format!(
+                            "{} 中 {} 的子结构 [{}]；父结构起点距 {} ({anchor_x}, {anchor_z}) 不超过 {} 格；{}",
+                            parent.dimension,
+                            parent.name,
+                            join_names(selectors.iter().map(String::as_str)),
+                            anchor.label(),
+                            radius,
+                            count_description(
+                                scan.found,
+                                scan.limit_reached,
+                                *min_count,
+                                *max_count
+                            )
                         )
-                    ),
+                    } else {
+                        format!(
+                            "pieces [{}] of {} in {} with parent origin within {} blocks of {} ({anchor_x}, {anchor_z}); {}",
+                            join_names(selectors.iter().map(String::as_str)),
+                            parent.name,
+                            parent.dimension,
+                            radius,
+                            anchor.label(),
+                            count_description(
+                                scan.found,
+                                scan.limit_reached,
+                                *min_count,
+                                *max_count
+                            )
+                        )
+                    },
                     observed_count: Some(scan.found),
                     count_is_lower_bound: scan.limit_reached,
                     hits: scan
@@ -1772,18 +2322,31 @@ impl<'a> Evaluation<'a> {
             } => {
                 let (anchor_x, anchor_z) = self.resolve_anchor(*anchor)?;
                 let hit = self.stronghold_portal(anchor_x, anchor_z)?;
-                let eye_mask = hit
-                    .eye_mask
-                    .ok_or_else(|| anyhow!("最近要塞传送门房没有返回眼框掩码"))?;
+                let eye_mask = hit.eye_mask.ok_or_else(|| {
+                    anyhow!(
+                        "{}",
+                        tr(
+                            "nearest stronghold portal room did not return an eye mask",
+                            "最近要塞传送门房没有返回眼框掩码",
+                        )
+                    )
+                })?;
                 let eye_count = eye_mask.count_ones() as u8;
                 let matched = eye_count >= *min_eyes && eye_count <= *max_eyes;
                 let report = collect.then(|| ConditionReport {
                     condition: "stronghold_eyes".to_owned(),
                     matched,
-                    description: format!(
-                        "末影之眼从 {} ({anchor_x}, {anchor_z}) 定位的最近要塞传送门已有 {eye_count}/12 颗眼；要求 {min_eyes}..={max_eyes} 颗",
-                        anchor.label()
-                    ),
+                    description: if is_zh() {
+                        format!(
+                            "末影之眼从 {} ({anchor_x}, {anchor_z}) 定位的最近要塞传送门已有 {eye_count}/12 颗眼；要求 {min_eyes}..={max_eyes} 颗",
+                            anchor.label()
+                        )
+                    } else {
+                        format!(
+                            "nearest stronghold portal from {} ({anchor_x}, {anchor_z}) has {eye_count}/12 preset eyes; expected {min_eyes}..={max_eyes}",
+                            anchor.label()
+                        )
+                    },
                     observed_count: Some(u64::from(eye_count)),
                     count_is_lower_bound: false,
                     hits: vec![HitReport {
@@ -1820,7 +2383,11 @@ impl<'a> Evaluation<'a> {
                 let report = collect.then(|| ConditionReport {
                     condition: "all".to_owned(),
                     matched,
-                    description: format!("全部 {} 个条件均需满足", children.len()),
+                    description: if is_zh() {
+                        format!("全部 {} 个条件均需满足", children.len())
+                    } else {
+                        format!("all {} conditions must match", children.len())
+                    },
                     observed_count: None,
                     count_is_lower_bound: false,
                     hits: Vec::new(),
@@ -1844,7 +2411,11 @@ impl<'a> Evaluation<'a> {
                 let report = collect.then(|| ConditionReport {
                     condition: "any".to_owned(),
                     matched,
-                    description: format!("{} 个条件中至少满足一个", children.len()),
+                    description: if is_zh() {
+                        format!("{} 个条件中至少满足一个", children.len())
+                    } else {
+                        format!("at least one of {} conditions must match", children.len())
+                    },
                     observed_count: None,
                     count_is_lower_bound: false,
                     hits: Vec::new(),
@@ -1858,7 +2429,7 @@ impl<'a> Evaluation<'a> {
                 let report = collect.then(|| ConditionReport {
                     condition: "not".to_owned(),
                     matched,
-                    description: "子条件必须不成立".to_owned(),
+                    description: tr("child condition must not match", "子条件必须不成立").to_owned(),
                     observed_count: None,
                     count_is_lower_bound: false,
                     hits: Vec::new(),
@@ -1873,9 +2444,12 @@ impl<'a> Evaluation<'a> {
         if self.spawn.is_none() {
             self.spawn = Some(self.native.spawn()?);
         }
-        self.spawn
-            .as_ref()
-            .ok_or_else(|| anyhow!("内部错误：出生点缓存为空"))
+        self.spawn.as_ref().ok_or_else(|| {
+            anyhow!(
+                "{}",
+                tr("internal error: spawn cache is empty", "内部错误：出生点缓存为空")
+            )
+        })
     }
 
     fn stronghold_portal(&mut self, anchor_x: i32, anchor_z: i32) -> Result<NativePieceHit> {
@@ -1926,9 +2500,15 @@ impl<'a> Evaluation<'a> {
 
 fn scan_limit(minimum: u64, maximum: Option<u64>) -> Result<u64> {
     if let Some(maximum) = maximum {
-        maximum
-            .checked_add(1)
-            .ok_or_else(|| anyhow!("max_count 太大，无法计算停止阈值"))
+        maximum.checked_add(1).ok_or_else(|| {
+            anyhow!(
+                "{}",
+                tr(
+                    "max_count is too large to compute stop threshold",
+                    "max_count 太大，无法计算停止阈值",
+                )
+            )
+        })
     } else {
         Ok(minimum.max(1))
     }
@@ -1939,14 +2519,26 @@ fn count_matches(found: u64, minimum: u64, maximum: Option<u64>) -> bool {
 }
 
 fn count_description(found: u64, lower_bound: bool, minimum: u64, maximum: Option<u64>) -> String {
-    let observed = if lower_bound {
-        format!("至少找到 {found} 个")
+    if is_zh() {
+        let observed = if lower_bound {
+            format!("至少找到 {found} 个")
+        } else {
+            format!("找到 {found} 个")
+        };
+        match maximum {
+            Some(maximum) => format!("{observed}，要求 {minimum}..={maximum} 个"),
+            None => format!("{observed}，要求至少 {minimum} 个"),
+        }
     } else {
-        format!("找到 {found} 个")
-    };
-    match maximum {
-        Some(maximum) => format!("{observed}，要求 {minimum}..={maximum} 个"),
-        None => format!("{observed}，要求至少 {minimum} 个"),
+        let observed = if lower_bound {
+            format!("found at least {found}")
+        } else {
+            format!("found {found}")
+        };
+        match maximum {
+            Some(maximum) => format!("{observed}, expected {minimum}..={maximum}"),
+            None => format!("{observed}, expected at least {minimum}"),
+        }
     }
 }
 
