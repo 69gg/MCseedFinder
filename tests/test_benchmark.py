@@ -2,22 +2,25 @@ import argparse
 import json
 import subprocess
 import unittest
+from itertools import product
 from unittest.mock import patch
 
 from scripts import benchmark
 
 
 class BenchmarkTests(unittest.TestCase):
-    def test_phase_one_archives(self) -> None:
+    def test_archived_windows_match_phase_one(self) -> None:
         directory = benchmark.ROOT / "docs/benchmarks"
         windows: dict[str, tuple[int, int, str]] = {}
-        for backend, batch, suffix in (
+        configurations: tuple[tuple[str, int, str], ...] = (
             ("cpu", 4096, ""),
             ("rocm", 4096, ""),
             ("rocm", 32768, "_32768"),
-        ):
-            path = directory / f"baseline_{backend}{suffix}.json"
+        )
+        for tag, (backend, batch, suffix) in product(("baseline", "opt1_crossdim"), configurations):
+            path = directory / f"{tag}_{backend}{suffix}.json"
             report = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual((report["tag"], report["threads"]), (tag, 12))
             self.assertEqual((report["backend"], report["batch_size"]), (backend, batch))
             self.assertEqual((report["random_seed"], report["count"]), (20270101, 100000))
             self.assertEqual([r["name"] for r in report["results"]], list(benchmark.SCENARIOS))
@@ -31,6 +34,37 @@ class BenchmarkTests(unittest.TestCase):
                         self.assertEqual(row[key], value)
                     hits = (row["checked"], row["found"], row["ordered_seeds_sha256"])
                     self.assertEqual(hits, windows.setdefault(name, hits))
+
+    def test_cross_dimension_report_parity(self) -> None:
+        directory = benchmark.ROOT / "docs/benchmarks/supplemental"
+        reference = json.loads((directory / "phase1_replay.json").read_text(encoding="utf-8"))
+        current = json.loads((directory / "report_parity.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(reference), 3)
+        self.assertEqual([row["name"] for row in current["results"]], list(benchmark.SCENARIOS))
+        for replay in reference:
+            for old, new in zip(replay["results"], current["results"], strict=True):
+                with self.subTest(backend=replay["backend"], batch=replay["batch_size"], name=new["name"]):
+                    self.assertEqual(old["name"], new["name"])
+                    self.assertEqual(old["jsonl_sha256"], new["jsonl_sha256"])
+
+    def test_legacy_supplemental_runs(self) -> None:
+        directory = benchmark.ROOT / "docs/benchmarks/supplemental"
+        classic = json.loads((directory / "legacy_1_8_9.json").read_text(encoding="utf-8"))
+        origin = json.loads((directory / "legacy_origin_results.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(classic), 6)
+        groups = [classic]
+        for version in ("1.7.10", "1.8.9"):
+            runs = [row for row in origin if row["version"] == version]
+            self.assertEqual(len(runs), 4)
+            groups.append(runs)
+            gpu = next(row for row in runs if row["label"] == "opt1_crossdim_rocm")
+            stage = gpu["gpu_retention"]["pre-spawn structure filter"]
+            self.assertEqual(stage["candidates"], gpu["checked"])
+            self.assertLess(stage["retained"], gpu["checked"])
+            self.assertGreaterEqual(stage["retained"], gpu["found"])
+        for group in groups:
+            for key in ("checked", "found", "ordered_seeds_sha256", "jsonl_sha256"):
+                self.assertEqual(len({row[key] for row in group}), 1, key)
 
     def test_gpu_stages(self) -> None:
         stderr = """Search backend: cuda:1 (GPU), 3 conservative prefilter predicates
