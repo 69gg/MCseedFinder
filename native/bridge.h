@@ -56,6 +56,13 @@ int32_t mcseed_spawn_from_estimate(
 int32_t mcseed_estimated_spawn(McSeedContext *context, McSeedHit *spawn);
 /** Slow reference path used to verify optimized spawn estimation. */
 int32_t mcseed_estimated_spawn_reference(McSeedContext *context, McSeedHit *spawn);
+/** Cubiomes reference paths for differential tests. */
+int32_t mcseed_spawn_reference(McSeedContext *ctx, McSeedHit *spawn, int32_t *biome);
+int32_t mcseed_gateway_reference(McSeedContext *ctx, McSeedHit *exit);
+/** Return the unoptimized viability of the city in a placement region. */
+int32_t mcseed_end_city_reference(McSeedContext *ctx, int32_t rx, int32_t rz, McSeedHit *hit);
+/** Number of precise biome locations in the last uncached nearest search. */
+int32_t mcseed_stronghold_locates(const McSeedContext *ctx);
 /** Return 1 and the strict estimate-to-final horizontal bound when available. */
 int32_t mcseed_spawn_refinement_radius(int32_t version_id, uint32_t *radius);
 /** Return 1 and a strict origin-to-final-spawn horizontal bound when available. */
