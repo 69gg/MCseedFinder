@@ -155,7 +155,7 @@ impl SearchSettings {
 }
 
 impl SearchMode {
-    fn candidate_count(self) -> u128 {
+    pub(crate) fn candidate_count(self) -> u128 {
         match self {
             Self::Sequential { start, end } => u128::try_from(end - start)
                 .expect("validated sequential seed range length must fit in u128"),
@@ -438,6 +438,18 @@ struct Evaluation<'a> {
     end_gateway: Option<Position>,
     stronghold_portals: Vec<(i32, i32, NativePieceHit)>,
     village_scan: Option<VillageScan>,
+    keep_biome_hits: bool,
+    biome_scan: Option<(BiomeQuery, native::ScanResult)>,
+}
+
+#[derive(PartialEq)]
+struct BiomeQuery {
+    dimension: Dimension,
+    ids: Vec<i32>,
+    anchor: (i32, i32),
+    radius: u32,
+    y_range: (i32, i32),
+    limit: u64,
 }
 
 // Per-seed only. The report tree may visit identical village selectors in
@@ -845,8 +857,22 @@ impl GpuBuffers {
         accelerator: &mut SearchAccelerator,
         batch: &mut GpuSpawnPipelineBatch,
     ) -> Result<()> {
-        if accelerator.has_gpu_spawn_estimator() {
+        if accelerator.has_outer_coarse_stage() {
             self.estimate(accelerator, batch, false)?;
+        } else if accelerator.has_gpu_spawn_estimator() {
+            // A biome-only plan needs no outer placement mask. Run both
+            // searches together and refine the exact surface before scanning.
+            let started = Instant::now();
+            self.load(&batch.candidates, SpawnPreparation::None)?;
+            let estimates = accelerator.estimate_spawns(&self.input)?;
+            for (candidate, estimate) in batch.candidates.iter_mut().zip(estimates) {
+                candidate.estimated_spawn = Some(Position {
+                    x: estimate.spawn_x,
+                    y: None,
+                    z: estimate.spawn_z,
+                });
+            }
+            batch.timings.spawn_estimation += started.elapsed();
         } else if !accelerator.needs_spawn() {
             self.pre_filter(accelerator, batch)?;
         }
@@ -862,6 +888,10 @@ impl GpuBuffers {
         self.load(&batch.candidates, SpawnPreparation::None)?;
         accelerator.filter_pre_spawn(&self.input, &mut self.mask)?;
         self.retain(&mut batch.candidates);
+        if !accelerator.needs_spawn() && accelerator.has_biome_filter() {
+            batch.timings.exact_filter += start.elapsed();
+            return Ok(());
+        }
         batch.pre_spawn_candidates = batch.candidate_count as u128;
         batch.pre_spawn_survivors = batch.candidates.len() as u128;
         batch.timings.pre_spawn_filter += start.elapsed();
@@ -899,7 +929,7 @@ impl GpuBuffers {
         if accelerator.needs_spawn() && accelerator.has_pre_spawn_stage() {
             self.pre_filter(accelerator, &mut batch)?;
         }
-        if accelerator.has_gpu_spawn_estimator() {
+        if accelerator.has_outer_coarse_stage() {
             self.estimate(accelerator, &mut batch, true)?;
         }
         Ok(batch)
@@ -987,7 +1017,6 @@ fn search_gpu_pipeline(
     };
     let mut buffers = GpuBuffers::default();
     let staged = accelerator.has_gpu_spawn_estimator();
-    debug_assert!(!staged || accelerator.has_outer_coarse_stage());
     let first_end = min(settings.batch_size as u128, candidate_count);
     let mut current = buffers.begin_batch(accelerator, settings, 0, first_end, Vec::new())?;
     buffers.finish_batch(accelerator, &mut current)?;
@@ -1030,7 +1059,12 @@ fn search_gpu_pipeline(
         // Double buffer in search order. The GPU computes the next outer
         // anchors during surface refinement. Its cache survives the exact
         // placement mask, so the inner pass can overlap CPU validation.
-        let mut prefetched = if current.end < candidate_count && !settings.probe_finished(started) {
+        // A timed GPU probe must exercise both sides of the double buffer.
+        // Explicit warmup windows and formal searches still end at candidate_count.
+        let first_probe_batch = settings.probe_duration.is_some() && current.end == first_end;
+        let mut prefetched = if current.end < candidate_count
+            && (first_probe_batch || !settings.probe_finished(started))
+        {
             let end = min(
                 current.end.saturating_add(settings.batch_size as u128),
                 candidate_count,
@@ -1241,6 +1275,9 @@ fn evaluate_prepared_range(
                 native.set_spawn_anchor(anchor);
             }
             let mut evaluation = Evaluation::new(native);
+            // A climate survivor is much more likely to need a report.
+            // Retain the exact CPU witnesses once, except during probes.
+            evaluation.keep_biome_hits = result_limit > 0;
             if evaluation.evaluate(&filter.search_root, false)?.matched && result_limit > 0 {
                 reports.push(IndexedReport {
                     index: candidate.index,
@@ -1265,6 +1302,8 @@ impl<'a> Evaluation<'a> {
             end_gateway: None,
             stronghold_portals: Vec::new(),
             village_scan: None,
+            keep_biome_hits: false,
+            biome_scan: None,
         }
     }
 
@@ -1332,11 +1371,40 @@ impl<'a> Evaluation<'a> {
             } => {
                 let (anchor_x, anchor_z) = self.resolve_anchor(*anchor)?;
                 let limit = scan_limit(*min_count, *max_count)?;
-                let ids: Vec<i32> = targets.iter().map(|target| target.id).collect();
-                let scan = self.native.find_biomes(
-                    *dimension, &ids, anchor_x, anchor_z, *radius, *y_min, *y_max, limit, collect,
-                )?;
+                let query = BiomeQuery {
+                    dimension: *dimension,
+                    ids: targets.iter().map(|target| target.id).collect(),
+                    anchor: (anchor_x, anchor_z),
+                    radius: *radius,
+                    y_range: (*y_min, *y_max),
+                    limit,
+                };
+                let scan = if let Some((_, scan)) = self
+                    .biome_scan
+                    .take_if(|(previous, _)| collect && *previous == query)
+                {
+                    scan
+                } else {
+                    self.native.find_biomes(
+                        *dimension,
+                        &query.ids,
+                        anchor_x,
+                        anchor_z,
+                        *radius,
+                        *y_min,
+                        *y_max,
+                        limit,
+                        collect || self.keep_biome_hits,
+                    )?
+                };
                 let matched = count_matches(scan.found, *min_count, *max_count);
+                if !collect && matched && self.keep_biome_hits {
+                    self.biome_scan = Some((query, scan));
+                    return Ok(ConditionOutcome {
+                        matched,
+                        report: None,
+                    });
+                }
                 let report = collect.then(|| ConditionReport {
                     condition: "biome_near".to_owned(),
                     matched,

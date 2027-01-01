@@ -8,12 +8,13 @@ use clap::ValueEnum;
 use serde::Deserialize;
 
 use crate::config::{Anchor, CompiledCondition, CompiledFilter};
+use crate::domain::Dimension;
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::i18n::tr_gpu_backend_message;
 use crate::i18n::{is_zh, tr};
 use crate::native::{
-    self, GpuBudget, GpuCandidate, GpuPairPredicate, GpuPredicate, GpuSpawnConfig,
-    GpuStructureConfig,
+    self, GpuBiomePredicate, GpuBudget, GpuCandidate, GpuPairPredicate, GpuPredicate,
+    GpuSpawnConfig, GpuStructureConfig,
 };
 
 #[cfg(all(feature = "cuda", feature = "rocm"))]
@@ -109,6 +110,7 @@ pub struct GpuPlan {
     version: native::Version,
     pub(crate) configs: Vec<GpuStructureConfig>,
     pub(crate) predicates: Vec<GpuPredicate>,
+    biomes: Vec<GpuBiomePredicate>,
     coarse_predicates: Option<Vec<GpuPredicate>>,
     outer_coarse_predicates: Option<Vec<GpuPredicate>>,
     outer_pair_predicates: Vec<GpuPairPredicate>,
@@ -123,6 +125,7 @@ impl GpuPlan {
             version: filter.version,
             configs: Vec::new(),
             predicates: Vec::new(),
+            biomes: Vec::new(),
             coarse_predicates: None,
             outer_coarse_predicates: None,
             outer_pair_predicates: Vec::new(),
@@ -135,6 +138,18 @@ impl GpuPlan {
         plan.prepare_coarse_predicates()?;
         plan.prepare_outer_coarse_predicates()?;
         plan.prepare_pre_spawn_filter()?;
+        // Leave multi-structure searches on their selective placement pipeline.
+        // Its CPU validator can short-circuit before an expensive area scan.
+        if plan.predicates.len() > 1 {
+            plan.biomes.clear();
+        }
+        plan.biomes.sort_by_key(|p| p.radius);
+        // Biomes use the exact surface anchor. They never require placement
+        // envelopes, even when the only other condition is spawn_biome.
+        plan.needs_spawn |= plan
+            .biomes
+            .iter()
+            .any(|p| p.anchor_kind == GPU_ANCHOR_SPAWN);
         Ok(plan)
     }
 
@@ -143,6 +158,30 @@ impl GpuPlan {
             CompiledCondition::All(children) => {
                 for child in children {
                     self.collect_required(child)?;
+                }
+            }
+            CompiledCondition::BiomeNear {
+                dimension: Dimension::Overworld,
+                targets,
+                anchor,
+                radius,
+                min_count,
+                ..
+            } if *min_count > 0 && self.version.gpu_spawn => {
+                let (anchor_kind, anchor_x, anchor_z) = match anchor {
+                    Anchor::Origin => (GPU_ANCHOR_ORIGIN, 0, 0),
+                    Anchor::Coordinates { x, z } => (GPU_ANCHOR_COORDINATES, *x, *z),
+                    Anchor::Spawn => (GPU_ANCHOR_SPAWN, 0, 0),
+                    _ => return Ok(()),
+                };
+                if let Some(bounds) = native::gpu_biome_bounds(self.version, targets) {
+                    self.biomes.push(GpuBiomePredicate {
+                        bounds,
+                        radius: *radius,
+                        anchor_kind,
+                        anchor_x,
+                        anchor_z,
+                    });
                 }
             }
             CompiledCondition::StructureNear {
@@ -730,10 +769,10 @@ impl SearchAccelerator {
         }
 
         let plan = GpuPlan::compile(filter)?;
-        if plan.predicates.is_empty() {
+        if plan.predicates.is_empty() && plan.biomes.is_empty() {
             let reason = tr(
-                "no structure placement predicates can be safely offloaded",
-                "当前条件没有可安全下推的结构放置筛选",
+                "no structure placement or biome climate predicates can be safely offloaded",
+                "当前条件没有可安全下推的结构放置或生物群系气候筛选",
             );
             return if requested == AcceleratorKind::Auto {
                 Ok(Self::cpu(Some(reason.to_owned())))
@@ -827,8 +866,7 @@ impl SearchAccelerator {
                 }),
             ),
         };
-        let spawn_config = plan
-            .needs_spawn()
+        let spawn_config = (plan.needs_spawn() || !plan.biomes.is_empty())
             .then(|| native::gpu_spawn_config(plan.version))
             .transpose()?
             .flatten();
@@ -845,6 +883,7 @@ impl SearchAccelerator {
                 &exact,
                 &[],
                 spawn_config.as_ref(),
+                &plan.biomes,
                 &mut budget,
             )?;
             let mut create = |predicates: &[GpuPredicate], pairs: &[GpuPairPredicate]| {
@@ -854,6 +893,7 @@ impl SearchAccelerator {
                     predicates,
                     pairs,
                     None,
+                    &[],
                     &mut budget,
                 )
             };
@@ -908,7 +948,11 @@ impl SearchAccelerator {
                 coarse_backend,
                 outer_coarse_backend,
                 pre_spawn_backend,
-                budget.cache_stride,
+                if plan.has_outer_coarse_stage() {
+                    budget.cache_stride
+                } else {
+                    0
+                },
             ))
         })() {
             Ok(backends) => backends,
@@ -922,13 +966,23 @@ impl SearchAccelerator {
             }
             Err(error) => return Err(error),
         };
+        let device_note = if !plan.biomes.is_empty() {
+            let climate = tr("biome climate filter", "生物群系气候预筛");
+            Some(
+                device_note.map_or_else(|| climate.to_owned(), |note| format!("{note}, {climate}")),
+            )
+        } else {
+            device_note
+        };
         Ok(Self::Gpu {
             info: AcceleratorInfo {
                 backend: compiled.label(),
                 device: Some(device),
                 device_name,
                 note: device_note,
-                predicate_count: plan.predicates.len() + plan.pair_predicates.len(),
+                predicate_count: plan.predicates.len()
+                    + plan.pair_predicates.len()
+                    + plan.biomes.len(),
             },
             plan: Box::new(plan),
             backend: backends.0,
@@ -966,6 +1020,10 @@ impl SearchAccelerator {
         matches!(self, Self::Gpu { .. })
     }
 
+    pub fn has_biome_filter(&self) -> bool {
+        matches!(self, Self::Gpu { plan, .. } if !plan.biomes.is_empty())
+    }
+
     pub const fn needs_spawn(&self) -> bool {
         match self {
             Self::Gpu { plan, .. } => plan.needs_spawn(),
@@ -996,8 +1054,21 @@ impl SearchAccelerator {
 
     pub const fn has_gpu_spawn_estimator(&self) -> bool {
         match self {
-            Self::Gpu { backend, .. } => backend.has_spawn_estimator(),
+            Self::Gpu { backend, plan, .. } => plan.needs_spawn() && backend.has_spawn_estimator(),
             Self::Cpu(_) => false,
+        }
+    }
+
+    pub fn estimate_spawns(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<GpuCandidate>> {
+        match self {
+            Self::Gpu { backend, .. } => backend.estimate_spawns(candidates),
+            Self::Cpu(_) => bail!(
+                "{}",
+                tr(
+                    "GPU spawn pipeline is unavailable",
+                    "GPU 出生点流水线不可用"
+                )
+            ),
         }
     }
 
@@ -1141,6 +1212,8 @@ unsafe extern "C" {
         pair_predicates: *const GpuPairPredicate,
         pair_predicate_count: usize,
         spawn_config: *const GpuSpawnConfig,
+        biomes: *const GpuBiomePredicate,
+        biome_count: usize,
         budget: *mut GpuBudget,
         error: *mut c_char,
         error_capacity: usize,
@@ -1170,7 +1243,6 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> c_int;
-    #[cfg(test)]
     fn mcseed_gpu_estimate_spawns(
         context: *mut RawBackendContext,
         candidates: *const GpuCandidate,
@@ -1260,6 +1332,7 @@ impl BackendContext {
             predicates,
             pair_predicates,
             None,
+            &[],
             &mut GpuBudget::new(None),
         )
     }
@@ -1270,6 +1343,7 @@ impl BackendContext {
         predicates: &[GpuPredicate],
         pair_predicates: &[GpuPairPredicate],
         spawn_config: Option<&GpuSpawnConfig>,
+        biomes: &[GpuBiomePredicate],
         budget: &mut GpuBudget,
     ) -> Result<Self> {
         let device = c_int::try_from(device)
@@ -1296,6 +1370,8 @@ impl BackendContext {
                 pair_predicates_pointer,
                 pair_predicates.len(),
                 spawn_config_pointer,
+                biomes.as_ptr(),
+                biomes.len(),
                 budget,
                 error.as_mut_ptr(),
                 error.len(),
@@ -1389,8 +1465,9 @@ impl BackendContext {
     }
 }
 
-#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+#[cfg(any(feature = "cuda", feature = "rocm"))]
 impl BackendContext {
+    #[cfg(test)]
     fn filter(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<u8>> {
         let mut matches = Vec::new();
         self.filter_into(candidates, &mut matches)?;
@@ -1405,6 +1482,7 @@ impl BackendContext {
         )
     }
 
+    #[cfg(test)]
     fn estimate_spawn_outer(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<GpuCandidate>> {
         self.run_spawn_estimator(
             candidates,
@@ -1413,6 +1491,7 @@ impl BackendContext {
         )
     }
 
+    #[cfg(test)]
     fn refine_spawn_estimates(
         &mut self,
         candidates: &[GpuCandidate],
@@ -1548,6 +1627,7 @@ impl BackendContext {
         _predicates: &[GpuPredicate],
         _pair_predicates: &[GpuPairPredicate],
         _spawn_config: Option<&GpuSpawnConfig>,
+        _biomes: &[GpuBiomePredicate],
         _budget: &mut GpuBudget,
     ) -> Result<Self> {
         bail!(
@@ -1561,6 +1641,16 @@ impl BackendContext {
 
     const fn has_spawn_estimator(&self) -> bool {
         false
+    }
+
+    fn estimate_spawns(&mut self, _candidates: &[GpuCandidate]) -> Result<Vec<GpuCandidate>> {
+        bail!(
+            "{}",
+            tr(
+                "this binary does not include a GPU backend",
+                "当前二进制未包含 GPU 后端"
+            )
+        )
     }
 
     fn filter_into(&mut self, _candidates: &[GpuCandidate], _matches: &mut Vec<u8>) -> Result<()> {
@@ -1718,6 +1808,24 @@ mod tests {
                 .iter()
                 .any(|config| config.kind == crate::native::GPU_PLACEMENT_STRONGHOLD)
         );
+    }
+
+    #[test]
+    fn climate_plan_only_extracts_positive_required_overworld_searches() {
+        let specs = serde_json::from_str(r#"[
+            {"type":"biome_near","any_of":["mushroom_fields"],"anchor":"origin","radius":256},
+            {"type":"biome_near","any_of":["crimson_forest"],"radius":32},
+            {"type":"biome_near","any_of":["mushroom_fields","plains"],"radius":32},
+            {"type":"biome_near","any_of":["mushroom_fields"],"radius":32,"min_count":0,"max_count":0},
+            {"type":"not","condition":{"type":"biome_near","any_of":["pale_garden"],"radius":32}},
+            {"type":"any","conditions":[{"type":"biome_near","any_of":["cherry_grove"],"radius":32}]}
+        ]"#).unwrap();
+        let filter = CompiledFilter::compile(Version::default(), specs).unwrap();
+        let plan = GpuPlan::compile(&filter).unwrap();
+        assert_eq!(plan.biomes.len(), 1);
+        assert_eq!(plan.biomes[0].radius, 256);
+        assert!(!plan.needs_spawn());
+        assert!(plan.predicates.is_empty());
     }
 
     #[test]
@@ -2497,6 +2605,7 @@ mod tests {
             &plan.predicates,
             &[],
             Some(&config),
+            &[],
             &mut super::GpuBudget::new(None),
         )
         .unwrap();
@@ -2563,6 +2672,7 @@ mod tests {
             &plan.predicates,
             &[],
             Some(&spawn_config),
+            &[],
             &mut super::GpuBudget::new(None),
         )
         .expect("创建 GPU 出生点上下文");

@@ -31,7 +31,21 @@ class AutotuneTests(unittest.TestCase):
             with self.subTest(flag=flag), patch("sys.stderr"), self.assertRaises(SystemExit):
                 autotune.parse_args([flag, value])
 
-    def test_two_stages_keep_config_and_cap_memory(self) -> None:
+    def test_gpu_defaults_and_unlimited_alias(self) -> None:
+        for backend in ("cuda", "rocm"):
+            args = autotune.parse_args(["--backend", backend])
+            self.assertEqual(args.batch_sizes, [4096, 8192, 16384, 32768, 65536, 131072])
+            self.assertEqual(args.limits, [128, 512, 1024, 2048, None])
+            self.assertEqual(autotune.memory_limits("0,128,unlimited,0"), [None, 128])
+            for options in (["--count", "5"], ["-n5"], ["--count=5"], ["-n", "5"]):
+                args.flags = options
+                trial = autotune.command("finder", args, 2, 131072, None, probe=True)
+                self.assertEqual(trial[2:4], ["--count", "10000000"])
+                self.assertEqual(trial[4], "--accelerator")
+                self.assertNotIn("--gpu-memory-limit-mb", trial)
+                self.assertEqual(args.flags, options)
+
+    def test_gpu_grid_keeps_config_and_caps_memory(self) -> None:
         with (
             tempfile.TemporaryDirectory() as tmp,
             patch.object(autotune.os, "sched_getaffinity", return_value={0, 1}),
@@ -50,7 +64,7 @@ class AutotuneTests(unittest.TestCase):
                 "--threads-range",
                 "1,2",
                 "--gpu-memory-limits-mb",
-                "8,16,32",
+                "8,16,32,unlimited",
             ]
             args = autotune.parse_args(flags)
             self.assertEqual(args.limits, [8, 16])
@@ -81,7 +95,10 @@ class AutotuneTests(unittest.TestCase):
                     ("batch", 2, 128, 16),
                     ("batch", 2, 256, 8),
                     ("batch", 2, 256, 16),
+                    ("threads", 1, 128, 8),
+                    ("threads", 1, 128, 16),
                     ("threads", 1, 256, 8),
+                    ("threads", 1, 256, 16),
                 ],
             )
             self.assertEqual(
@@ -141,6 +158,8 @@ class AutotuneTests(unittest.TestCase):
             ):
                 self.assertEqual(autotune.main(flags), 1)
             probe, final = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(probe[probe.index("--count") + 1], "10000000")
+            self.assertNotIn("--count", final)
             self.assertEqual(probe[probe.index("--probe-ms") + 1], "50")
             self.assertEqual(probe[probe.index("--warmup-seeds") + 1], "7")
             data = json.loads(report.read_text(encoding="utf-8"))
@@ -164,3 +183,15 @@ class AutotuneTests(unittest.TestCase):
                 self.assertRaises(error),
             ):
                 autotune.measure("finder", args, "batch", 1, 2048, None)
+
+    def test_reject_truncated_gpu_probe_before_ranking(self) -> None:
+        args = autotune.parse_args(["--backend", "cuda", "--warmup-seeds", "64"])
+        stderr = "Warmup: checked 64 seeds in 0.01s\nProbe batch_size=8192\n"
+        proc = subprocess.CompletedProcess(["finder"], 0, "", stderr)
+        stats = {"actual_backend": "cuda", "checked": 6200}
+        with (
+            patch.object(autotune.subprocess, "run", return_value=proc),
+            patch.object(autotune.benchmark, "parse_stats", return_value=stats),
+            self.assertRaisesRegex(ValueError, "未完成两批"),
+        ):
+            autotune.measure("finder", args, "batch", 12, 8192, None)

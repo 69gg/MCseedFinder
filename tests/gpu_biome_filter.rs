@@ -1,0 +1,259 @@
+//! Check table boundaries even in CPU-only builds. Device tests compare
+//! ordered, complete reports (including Cubiomes' first quart witnesses).
+use std::ffi::{CStr, c_char};
+
+#[repr(C)]
+#[derive(Default, Debug)]
+struct Bounds {
+    lo: [i32; 5],
+    hi: [i32; 5],
+}
+
+#[link(name = "mcseed_worldgen", kind = "static")]
+unsafe extern "C" {
+    fn mcseed_version_id_from_name(name: *const c_char) -> i32;
+    fn mcseed_biome_id_from_name(version: i32, name: *const c_char) -> i32;
+    fn mcseed_gpu_biome_bounds(version: i32, ids: *const i32, len: usize, out: *mut Bounds) -> i32;
+}
+
+fn bounds(version: &CStr, names: &[&CStr]) -> Option<Bounds> {
+    let version = unsafe { mcseed_version_id_from_name(version.as_ptr()) };
+    assert!(version >= 0);
+    let ids = names
+        .iter()
+        .map(|name| unsafe { mcseed_biome_id_from_name(version, name.as_ptr()) })
+        .collect::<Vec<_>>();
+    let mut b = Bounds::default();
+    let status = unsafe { mcseed_gpu_biome_bounds(version, ids.as_ptr(), ids.len(), &mut b) };
+    assert!(matches!(status, 0 | 1));
+    (status == 1).then_some(b)
+}
+
+const MODERN: [&CStr; 8] = [
+    c"1.18.2", c"1.19.4", c"1.20.1", c"1.20.6", c"1.21.1", c"1.21.4", c"1.21.11", c"26.2",
+];
+
+#[test]
+fn versioned_boxes_preserve_outer_edges_and_cave_distance_advantages() {
+    assert!(bounds(c"1.16.5", &[c"mushroom_fields"]).is_none());
+    assert!(bounds(c"26.2", &[]).is_none());
+    assert!(bounds(c"26.2", &[c"mushroom_fields", c"plains"]).is_none());
+    for version in MODERN {
+        let b = bounds(version, &[c"mushroom_fields"]).unwrap();
+        assert_eq!(b.lo, [i32::MIN; 5]);
+        assert!((-10500..=-10490).contains(&b.hi[2]));
+        assert_eq!(b.hi[4], i32::MAX);
+    }
+    let winter = bounds(c"1.21.4", &[c"pale_garden"]).unwrap();
+    let spring = bounds(c"1.21.11", &[c"pale_garden"]).unwrap();
+    assert!(winter.lo[4] > 0);
+    assert_eq!(spring.lo[4], i32::MIN);
+    let sulfur = bounds(c"26.2", &[c"sulfur_caves"]).unwrap();
+    assert!(sulfur.hi[4] > -8500 && sulfur.hi[4] < 0);
+    let dark = bounds(c"26.2", &[c"deep_dark"]).unwrap();
+    assert!(dark.hi[3] > -3750 && dark.hi[3] < 10000);
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+mod device {
+    use super::MODERN;
+    use serde_json::{Value, json};
+    use std::process::{Command, Output};
+
+    #[cfg(feature = "cuda")]
+    const BACKEND: &str = "cuda";
+    #[cfg(feature = "rocm")]
+    const BACKEND: &str = "rocm";
+
+    fn run(backend: &str, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_mcseed-finder"))
+            .args([
+                "--lang",
+                "en",
+                "find",
+                "--format",
+                "jsonl",
+                "--threads",
+                "4",
+                "--accelerator",
+                backend,
+            ])
+            .args(args)
+            .output()
+            .unwrap()
+    }
+
+    fn available() -> bool {
+        let result = run(
+            BACKEND,
+            &[
+                "--end",
+                "1",
+                "--biome-near",
+                "overworld:mushroom_fields:0:64",
+            ],
+        );
+        let log = String::from_utf8_lossy(&result.stderr);
+        if log.contains("devices detected") || log.contains("detect GPU devices failed") {
+            eprintln!("GPU unavailable: {log}");
+            return false;
+        }
+        assert!(log.contains("biome climate filter"), "{log}");
+        true
+    }
+
+    fn compare(version: &str, seed: i64, conditions: Value, backend: &str) {
+        let config = json!({"version": version, "conditions": conditions});
+        let path = std::env::temp_dir().join(format!(
+            "mcseed-biome-{}-{}-{seed}.json",
+            std::process::id(),
+            version
+        ));
+        std::fs::write(&path, config.to_string()).unwrap();
+        // Odd-sized batches exercise compaction and the short final batch.
+        let args = [
+            "--config",
+            path.to_str().unwrap(),
+            "--start",
+            &seed.to_string(),
+            "--end",
+            &(seed + 17).to_string(),
+            "--count",
+            "18",
+            "--batch-size",
+            "7",
+            "--gpu-memory-limit-mb",
+            "1",
+        ];
+        let cpu = run("cpu", &args);
+        let gpu = run(backend, &args);
+        std::fs::remove_file(path).unwrap();
+        let log = String::from_utf8_lossy(&gpu.stderr);
+        assert!(
+            cpu.status.success(),
+            "{config} {}",
+            String::from_utf8_lossy(&cpu.stderr)
+        );
+        assert!(gpu.status.success(), "{config} {log}");
+        assert!(
+            log.contains(&format!("Search backend: {BACKEND}:")),
+            "{log}"
+        );
+        assert!(log.contains("biome climate filter"), "{log}");
+        assert_eq!(
+            String::from_utf8(cpu.stdout).unwrap(),
+            String::from_utf8(gpu.stdout).unwrap(),
+            "{config} {log}"
+        );
+        let kept: usize = log
+            .lines()
+            .find(|line| line.starts_with("GPU prefilter:"))
+            .unwrap()
+            .split("retained ")
+            .nth(1)
+            .unwrap()
+            .split('/')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(kept < 17, "{config} {log}");
+    }
+
+    #[test]
+    fn mushroom_islands_keep_known_negative_seed_on_every_modern_generator() {
+        if !available() {
+            return;
+        }
+        for version in MODERN {
+            compare(
+                version.to_str().unwrap(),
+                -1720121469026572750,
+                json!([{"type":"biome_near","any_of":["mushroom_fields"],
+                    "anchor":{"x":-1129,"z":-1041},"radius":23,"y":64}]),
+                BACKEND,
+            );
+        }
+    }
+
+    #[test]
+    fn exact_reports_match_for_rare_biomes_and_mixed_anchors() {
+        if !available() {
+            return;
+        }
+        for (version, name, seed, x, y, z) in [
+            ("1.20.1", "cherry_grove", 18, -64, 64, 196),
+            ("1.21.4", "pale_garden", 13, -133, 64, -217),
+            ("1.21.11", "pale_garden", 8, -41, 64, -41),
+            ("26.2", "sulfur_caves", 0, -189, 0, -349),
+            ("26.2", "deep_dark", 2, -369, -52, -385),
+        ] {
+            compare(
+                version,
+                seed,
+                json!([{"type":"biome_near","any_of":[name],
+                "anchor":{"x":x,"z":z},"radius":23,"y_min":y-6,"y_max":y+7}]),
+                BACKEND,
+            );
+        }
+        compare(
+            "1.20.1",
+            17,
+            json!([
+                {"type":"structure_piece_near","structure":"village","any_of":["blacksmith"],"radius":512},
+                {"type":"biome_near","any_of":["cherry_grove"],"radius":256,"y":64}
+            ]),
+            BACKEND,
+        );
+        compare(
+            "26.2",
+            7,
+            json!([
+                {"type":"biome_near","any_of":["pale_garden"],"anchor":"origin","radius":193,"y":64},
+                {"type":"biome_near","any_of":["pale_garden","cherry_grove"],"radius":192,"y":64}
+            ]),
+            "auto",
+        );
+        compare(
+            "26.2",
+            16,
+            json!([
+                {"type":"spawn_biome","any_of":["forest","plains"]},
+                {"type":"biome_near","any_of":["cherry_grove"],"radius":257,"y":64}
+            ]),
+            "auto",
+        );
+    }
+
+    #[test]
+    fn timed_probe_runs_two_full_batches_despite_small_results() {
+        if !available() {
+            return;
+        }
+        let gpu = run(
+            BACKEND,
+            &[
+                "--config",
+                "examples/cross_dim_26_2_speedrun.json",
+                "--warmup-seeds",
+                "2",
+                "--probe-ms",
+                "1",
+                "--batch-size",
+                "256",
+            ],
+        );
+        let log = String::from_utf8_lossy(&gpu.stderr);
+        assert!(gpu.status.success() && gpu.stdout.is_empty(), "{log}");
+        let checked: usize = log
+            .split("Done: checked ")
+            .nth(1)
+            .unwrap()
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(checked >= 512 && checked.is_multiple_of(256), "{log}");
+    }
+}

@@ -171,6 +171,12 @@ unsafe extern "C" {
     fn mcseed_first_end_gateway_exit(context: *mut RawContext, exit: *mut RawHit) -> c_int;
     fn mcseed_end_gateway_gpu_margin(version_id: c_int, radius: *mut c_uint) -> c_int;
     fn mcseed_gpu_spawn_config(version_id: c_int, config: *mut GpuSpawnConfig) -> c_int;
+    fn mcseed_gpu_biome_bounds(
+        version_id: c_int,
+        biome_ids: *const c_int,
+        biome_count: usize,
+        bounds: *mut GpuBiomeBounds,
+    ) -> c_int;
 
     fn mcseed_biome_count(version_id: c_int) -> c_int;
     fn mcseed_biome_name_at(version_id: c_int, index: c_int) -> *const c_char;
@@ -306,6 +312,23 @@ pub(crate) struct GpuStructureConfig {
 }
 
 pub(crate) const GPU_PLACEMENT_STRONGHOLD: i32 = 7;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GpuBiomeBounds {
+    pub min_p: [i32; GPU_SPAWN_NOISE_COUNT - 1],
+    pub max_p: [i32; GPU_SPAWN_NOISE_COUNT - 1],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GpuBiomePredicate {
+    pub bounds: GpuBiomeBounds,
+    pub radius: u32,
+    pub anchor_kind: i32,
+    pub anchor_x: i32,
+    pub anchor_z: i32,
+}
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1108,6 +1131,14 @@ pub(crate) fn end_gateway_gpu_margin(version: Version) -> Result<Option<u32>> {
     }
 }
 
+pub(crate) fn gpu_biome_bounds(version: Version, targets: &[BiomeInfo]) -> Option<GpuBiomeBounds> {
+    let ids: Vec<_> = targets.iter().map(|target| target.id).collect();
+    let mut bounds = GpuBiomeBounds::default();
+    let status =
+        unsafe { mcseed_gpu_biome_bounds(version.id, ids.as_ptr(), ids.len(), &mut bounds) };
+    (status == 1).then_some(bounds)
+}
+
 pub(crate) fn gpu_spawn_config(version: Version) -> Result<Option<GpuSpawnConfig>> {
     let mut config = GpuSpawnConfig::default();
     match unsafe { mcseed_gpu_spawn_config(version.id, &mut config) } {
@@ -1432,6 +1463,7 @@ mod tests {
 
     #[test]
     fn gpu_ffi_layout_matches_the_native_abi() {
+        assert_eq!(std::mem::size_of::<super::GpuBiomePredicate>(), 56);
         assert_eq!(std::mem::size_of::<GpuStructureConfig>(), 24);
         assert_eq!(std::mem::size_of::<GpuPredicate>(), 32);
         assert_eq!(std::mem::size_of::<GpuPairPredicate>(), 32);
