@@ -153,6 +153,24 @@ int32_t mcjigsaw_generate(
     size_t capacity
 );
 
+/* A nonzero callback result accepts the immutable prefix through this
+ * placement. No further queue entries or heights are evaluated. */
+typedef int (*McJigsawStop)(void *context, const McJigsawPiece *piece);
+int32_t mcjigsaw_generate_until(
+    McJigsawWorkspace *workspace,
+    const McJigsawData *data,
+    uint64_t world_seed,
+    int32_t start_x,
+    int32_t start_z,
+    int32_t style,
+    McJigsawHeightFunction height_function,
+    void *height_context,
+    McJigsawPiece *pieces,
+    size_t capacity,
+    McJigsawStop stop,
+    void *stop_context
+);
+
 #ifdef __cplusplus
 }
 #endif

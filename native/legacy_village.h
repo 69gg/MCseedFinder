@@ -18,7 +18,23 @@ enum McLegacyVillagePiece {
     LV_ROAD,
     LV_LAMP,
     LV_PIECE_COUNT,
+    LV_ZOMBIE = 1u << LV_PIECE_COUNT,
 };
+
+typedef struct McSeedBiomeCache {
+    int *data;
+    size_t capacity;
+} McSeedBiomeCache;
+
+int *mcseed_biome_buffer(McSeedBiomeCache *cache, const Generator *g, Range area);
+
+/* A zero mask and zero limit request start validity only. With a nonzero
+ * mask the scan may discard layouts that cannot contain any matching type.
+ * The caller owns the reusable biome buffer. */
+int mcseed_scan_legacy_village(
+    const Generator *generator, Pos parent, Piece *pieces, int capacity,
+    StructureVariant *variant, McSeedBiomeCache *cache, uint16_t mask, uint64_t limit
+);
 
 /**
  * Generate MapGenVillage.Start for a viable chunk origin in a seeded Overworld.

@@ -45,7 +45,11 @@ typedef struct VillageStart {
     int remaining[HOUSE_TYPES], total_weight, active_types, previous;
     Piece *pieces;
     int count, capacity, overflow;
-    Pending roads, buildings;
+    Pending roads;
+    int non_roads;
+    uint16_t mask;
+    uint64_t remaining_matches;
+    int8_t viability[256];
     Range area;
     int *biomes;
 } VillageStart;
@@ -99,7 +103,7 @@ static int span(const Piece *piece)
 /* Both avp and aqw check a square in the 1:4 generation layer for EVERY
  * building and road. The old allowed list already includes savanna (ID 35).
  * bcb drops these checks entirely. Only the village start needs a valid biome. */
-static int viable_box(const VillageStart *v, const Piece *piece)
+static int viable_box(VillageStart *v, const Piece *piece)
 {
     if (!v->biomes)
         return 1;
@@ -113,7 +117,12 @@ static int viable_box(const VillageStart *v, const Piece *piece)
     int z1 = floordiv(z + radius, 4) - v->area.z;
     for (int j = z0; j <= z1; j++) {
         for (int i = x0; i <= x1; i++) {
-            if (!isViableFeatureBiome(v->mc, Village, v->biomes[j * v->area.sx + i]))
+            int id = v->biomes[j * v->area.sx + i];
+            if ((unsigned)id >= sizeof(v->viability))
+                return 0;
+            if (!v->viability[id])
+                v->viability[id] = isViableFeatureBiome(v->mc, Village, id) ? 1 : -1;
+            if (v->viability[id] < 0)
                 return 0;
         }
     }
@@ -131,6 +140,12 @@ static Piece *enqueue(VillageStart *v, Piece piece, Pending *queue)
     Piece *added = &v->pieces[v->count++];
     *added = piece;
     added->pos = added->bb0;
+    if (v->remaining_matches && (v->mask & (1u << piece.type)))
+        v->remaining_matches--;
+    if (!queue) {
+        v->non_roads++;
+        return added;
+    }
     if (queue->last)
         queue->last->next = added;
     else
@@ -143,7 +158,8 @@ static Piece *enqueue(VillageStart *v, Piece piece, Pending *queue)
 static int fits(const VillageStart *v, Piece *piece, Pos3 pos, Pos3 size)
 {
     orientBox(pos, (Pos3){0}, size, piece->rot, &piece->bb0, &piece->bb1);
-    for (int i = 0; i < v->count; i++) {
+    /* Recently placed neighbours are most likely to collide. */
+    for (int i = v->count - 1; i >= 0; --i) {
         const Piece *other = &v->pieces[i];
         if (hasIntersection(piece->bb0, piece->bb1, other->bb0, other->bb1))
             return 0;
@@ -176,6 +192,7 @@ static Piece *add_building(VillageStart *v, Pos3 pos, int facing, int depth)
     if (depth > 50 || !within_bounds(v, pos) || !v->total_weight)
         return NULL;
     Piece piece = {.rot = facing, .depth = depth + 1};
+    unsigned rejected = 0;
     for (int attempt = 0; attempt < 5; attempt++) {
         int draw = nextInt(&v->rng, v->total_weight);
         for (int i = 0; i < HOUSE_TYPES; i++) {
@@ -185,8 +202,12 @@ static Piece *add_building(VillageStart *v, Pos3 pos, int facing, int depth)
              * entries in the same list, without drawing a new weight. */
             if (v->previous == i && v->active_types > 1)
                 break;
-            if (!fits(v, &piece, pos, houses[i].size))
+            if (rejected & (1u << i))
                 continue;
+            if (!fits(v, &piece, pos, houses[i].size)) {
+                rejected |= 1u << i;
+                continue;
+            }
             piece.type = i;
             draw_house_details(v, i);
             v->previous = i;
@@ -194,12 +215,12 @@ static Piece *add_building(VillageStart *v, Pos3 pos, int facing, int depth)
                 v->total_weight -= houses[i].weight;
                 v->active_types--;
             }
-            return enqueue(v, piece, &v->buildings);
+            return enqueue(v, piece, NULL);
         }
     }
     piece.type = LV_LAMP;
     if (fits(v, &piece, pos, (Pos3){3, 4, 2}))
-        return enqueue(v, piece, &v->buildings);
+        return enqueue(v, piece, NULL);
     return NULL;
 }
 
@@ -233,6 +254,8 @@ static void build_road(VillageStart *v, const Piece *road)
                 ? (Pos3){side ? hi.x + 1 : lo.x - 1, lo.y, lo.z + i}
                 : (Pos3){lo.x + i, lo.y, side ? hi.z + 1 : lo.z - 1};
             Piece *added = add_building(v, pos, facing, road->depth);
+            if (v->non_roads > 2 && !v->remaining_matches)
+                return;
             if (added) {
                 i += span(added);
                 built = 1;
@@ -266,9 +289,24 @@ static int well_style(const Generator *g, Pos3 well)
     return category == desert || category == savanna || category == taiga ? category : plains;
 }
 
-int mcseed_generate_legacy_village(
-    const Generator *g, Pos parent,
-    Piece *pieces, int capacity, StructureVariant *variant
+int *mcseed_biome_buffer(McSeedBiomeCache *cache, const Generator *g, Range area)
+{
+    size_t n = getMinCacheSize(g, area.scale, area.sx, area.sy, area.sz);
+    if (!n || n > SIZE_MAX / sizeof(int))
+        return NULL;
+    if (n > cache->capacity) {
+        int *data = realloc(cache->data, n * sizeof(int));
+        if (!data)
+            return NULL;
+        cache->data = data;
+        cache->capacity = n;
+    }
+    return cache->data;
+}
+
+static int generate(
+    const Generator *g, Pos parent, Piece *pieces, int capacity, StructureVariant *variant,
+    McSeedBiomeCache *cache, uint16_t mask, uint64_t limit, int need_style
 )
 {
     const int margin = BIOME_RADIUS + 2;
@@ -289,23 +327,37 @@ int mcseed_generate_legacy_village(
     int facing = nextInt(&v.rng, 4);
     if (g->mc == MC_1_7_10)
         facing = (facing + 2) % 4; /* 1.7 used south, west, north, east. */
-    *variant = (StructureVariant){.rotation = facing, .biome = well_style(g, well)};
+    *variant = (StructureVariant){.rotation = facing, .biome = need_style ? well_style(g, well) : none};
     if (g->mc >= MC_1_10) {
         /* Start chooses abandonment after the well orientation, before roads. */
         variant->abandoned = nextInt(&v.rng, 50) == 0;
-    } else {
+    }
+    /* The initial weight draw is the only source of ordinary houses.
+     * An absent type cannot appear later, even in an otherwise valid start. */
+    if (mask && !(variant->abandoned && (mask & LV_ZOMBIE))) {
+        unsigned possible = (1u << LV_WELL) | (1u << LV_ROAD) | (1u << LV_LAMP);
+        for (int i = 0; i < HOUSE_TYPES; ++i)
+            if (v.remaining[i])
+                possible |= 1u << i;
+        if (!(possible & mask))
+            return 0;
+    }
+    if (g->mc < MC_1_10) {
         /* Sample the generation layer once, shared by all viability checks. */
         int x0 = floordiv(well.x - BIOME_RADIUS, 4);
         int z0 = floordiv(well.z - BIOME_RADIUS, 4);
         v.area = (Range){4, x0, z0, floordiv(well.x + BIOME_RADIUS, 4) - x0 + 1,
                         floordiv(well.z + BIOME_RADIUS, 4) - z0 + 1, 0, 1};
-        v.biomes = allocCache(g, v.area);
-        if (!v.biomes || genBiomes(g, v.biomes, v.area)) {
-            free(v.biomes);
+        v.biomes = mcseed_biome_buffer(cache, g, v.area);
+        if (!v.biomes || genBiomes(g, v.biomes, v.area))
             return -2;
-        }
     }
 
+    v.mask = variant->abandoned && (mask & LV_ZOMBIE) ? UINT16_MAX : mask;
+    v.remaining_matches = limit;
+    if (limit && (v.mask & (1u << LV_WELL)))
+        v.remaining_matches--;
+    v.non_roads = 1;
     pieces[v.count++] = (Piece){
         .type = LV_WELL, .pos = well, .rot = facing,
         .bb0 = well, .bb1 = {well.x + 5, 78, well.z + 5},
@@ -317,20 +369,31 @@ int mcseed_generate_legacy_village(
     add_road(&v, (Pos3){well.x + 1, y, well.z - 1}, NORTH, 0);
     add_road(&v, (Pos3){well.x + 1, y, end.z + 1}, SOUTH, 0);
 
-    /* All three Start constructors prioritize roads. Ordinary houses have
-     * no children, but each removal still consumes a bounded Java draw. */
-    int non_roads = 1; /* Start is a Well. Torches also count as non-roads. */
-    while (!v.overflow && (v.roads.count || v.buildings.count)) {
-        if (v.roads.count) {
-            Piece *road = take_random(&v.roads, &v.rng);
-            build_road(&v, road);
-        } else {
-            take_random(&v.buildings, &v.rng);
-            non_roads++;
-        }
+    /* Roads always have priority. Buildings are terminal, so removing
+     * them after the final road cannot affect the layout or validity. */
+    while (!v.overflow && v.roads.count && (v.non_roads <= 2 || v.remaining_matches)) {
+        Piece *road = take_random(&v.roads, &v.rng);
+        build_road(&v, road);
     }
-    free(v.biomes);
     if (v.overflow)
         return -4;
-    return non_roads > 2 ? v.count : 0;
+    return v.non_roads > 2 ? v.count : 0;
+}
+
+int mcseed_scan_legacy_village(
+    const Generator *g, Pos parent, Piece *pieces, int capacity, StructureVariant *variant,
+    McSeedBiomeCache *cache, uint16_t mask, uint64_t limit
+)
+{
+    return generate(g, parent, pieces, capacity, variant, cache, mask, limit, 0);
+}
+
+int mcseed_generate_legacy_village(
+    const Generator *g, Pos parent, Piece *pieces, int capacity, StructureVariant *variant
+)
+{
+    McSeedBiomeCache cache = {0};
+    int count = generate(g, parent, pieces, capacity, variant, &cache, 0, UINT64_MAX, 1);
+    free(cache.data);
+    return count;
 }
