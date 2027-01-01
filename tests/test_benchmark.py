@@ -39,6 +39,7 @@ class BenchmarkTests(unittest.TestCase):
                 patch.object(benchmark.time, "monotonic", side_effect=[0.0, 1.5]),
             ):
                 row = benchmark.run_case("finder", args, name)
+            self.assertIn("--auto-tune=false", row["command"])
             self.assertIn(f"--warmup-seeds {count}" if count else "--warmup=false", row["command"])
             self.assertEqual(row["warmup_seeds"], count)
             self.assertEqual(row["wall_s"], 1.25 if count else 1.5)

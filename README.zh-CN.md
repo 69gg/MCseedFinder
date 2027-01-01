@@ -220,11 +220,11 @@ mcseed-finder find --structure-near end_city:500
 
 ## 预热和自动调参
 
-`find` 默认关闭预热和调参。短搜索可以保留默认值。长搜索可以用 `--auto-tune` 先预热，再按实测筛选吞吐选择线程数、批大小和 GPU 显存预算。
+`find` 默认开启 `--auto-tune`，会先短暂预热，再按实测筛选吞吐自动选择线程数、批大小和 GPU 显存预算。短搜索或需要固定参数复现时，可传入 `--auto-tune=false`（或在 JSON 中设置 `"auto_tune": false`）关闭；关闭自动调参后，单独的 `--warmup` 仍默认关闭。
 
 ```bash
-mcseed-finder find --warmup-seeds 64 --spawn-biome forest --end 1000
-mcseed-finder find --auto-tune --gpu-memory-limit-mb 256 --config examples/cross_dim_26_2_speedrun.json
+mcseed-finder find --auto-tune=false --warmup-seeds 64 --spawn-biome forest --end 1000
+mcseed-finder find --gpu-memory-limit-mb 256 --config examples/cross_dim_26_4_1_speedrun.json
 python3 scripts/autotune.py --backend cpu --spawn-biome plains --end 1000 --run
 python3 scripts/autotune.py --backend rocm --config examples/cross_dim_26_2_speedrun.json \
   --threads-range 2:4 --batch-sizes 2048,8192 --gpu-memory-limits-mb 64,256 \
@@ -233,9 +233,9 @@ python3 scripts/autotune.py --backend rocm --config examples/cross_dim_26_2_spee
 
 | find 参数 | JSON search 字段 | 行为 |
 |---|---|---|
-| `--warmup` | `warmup` | 用独立窗口短暂预热。用 `--warmup=false` 关闭配置中的预热。 |
+| `--warmup` | `warmup` | 关闭自动调参时用独立窗口短暂预热。用 `--warmup=false` 关闭配置中的预热。 |
 | `--warmup-seeds N` | `warmup_seeds` | 指定预热种子数并启用预热。显式关闭预热时忽略数量。 |
-| `--auto-tune` | `auto_tune` | 始终包含预热，可替换手动线程数和批大小。用 `--auto-tune=false` 覆盖配置。 |
+| `--auto-tune` | `auto_tune` | 默认开启。始终包含预热，可替换手动线程数和批大小。用 `--auto-tune=false` 关闭。 |
 | `--gpu-memory-limit-mb N` | `gpu_memory_limit_mb` | 限制所有 GPU 筛选阶段合计分配的显存，单位 MiB。省略时只受可用显存限制。 |
 
 命令行优先。开关接受布尔值，两个数量都接受 1 至 4294967295 的整数。调参最多使用系统报告的可用并行度，按预热速度选择批大小，CPU 上限为 16384，GPU 上限为 65536。每组目标约 150 毫秒，调参开始 3 秒后停止新增试跑。正在执行的批次会完成。程序把预热和胜出参数写入 stderr，正式搜索从原定起点或随机键开始，独立统计检查数、命中和耗时。
@@ -359,7 +359,7 @@ JSON 中也可以启用随机模式。随机模式不能同时设置 `start`/`en
 
 按希望在报告中看到的顺序编写条件即可。你可以任意嵌套 `all`、`any` 和 `not`，无需套用模板或手动按成本排序。`find` 会提取保守的必要条件，自动安排多级 GPU 和 CPU 筛选。例如，如果每个备选分支都要求有村庄，程序就能先检查村庄起点，再生成布局。
 
-搜索期间，CPU 在同一种子的多个条件之间复用气候采样、结构起点和要塞定位结果，并按实测耗时和淘汰率调整 `all` 内的检查顺序。GPU 可以重排独立阶段，暂停收益过低的阶段并定期复测。加上 `--progress` 可查看重排和暂停记录。默认关闭 `--warmup` 和 `--auto-tune` 时，在线反馈仍然生效。命中集合、种子遍历顺序和报告字段的声明顺序保持不变。
+搜索期间，CPU 在同一种子的多个条件之间复用气候采样、结构起点和要塞定位结果，并按实测耗时和淘汰率调整 `all` 内的检查顺序。GPU 可以重排独立阶段，暂停收益过低的阶段并定期复测。加上 `--progress` 可查看重排和暂停记录。即使通过 `--warmup=false` 和 `--auto-tune=false` 关闭预热与自动调参，在线反馈仍然生效。命中集合、种子遍历顺序和报告字段的声明顺序保持不变。
 
 搜索洞穴时，用 `y` 指定单个高度，或用 `y_min` 和 `y_max` 指定包含两端的高度区间。GPU 据此排除不可能命中的网格单元。对符合条件的单群系查询，CPU 会复用粗网格，跳过 GPU 已排除的起始区段。适用范围见 [GPU 加速说明](docs/GPU.zh-CN.md#洞穴网格与采样复用)。
 

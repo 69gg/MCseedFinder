@@ -222,11 +222,11 @@ CLI filter rules:
 
 ## Warmup and automatic tuning
 
-Both features are off by default for `find`. Short searches can keep the defaults. For long searches, `--auto-tune` warms up first and selects threads, batch size and GPU memory budget by measured filter throughput.
+`find` enables `--auto-tune` by default, warming up first and selecting threads, batch size, and GPU memory budget by measured filter throughput. Pass `--auto-tune=false` (or set `"auto_tune": false` in JSON) for short searches or fixed-parameter runs; standalone `--warmup` stays off when `--auto-tune` is disabled.
 
 ```bash
-mcseed-finder find --warmup-seeds 64 --spawn-biome forest --end 1000
-mcseed-finder find --auto-tune --gpu-memory-limit-mb 256 --config examples/cross_dim_26_2_speedrun.json
+mcseed-finder find --auto-tune=false --warmup-seeds 64 --spawn-biome forest --end 1000
+mcseed-finder find --gpu-memory-limit-mb 256 --config examples/cross_dim_26_4_1_speedrun.json
 python3 scripts/autotune.py --backend cpu --spawn-biome plains --end 1000 --run
 python3 scripts/autotune.py --backend rocm --config examples/cross_dim_26_2_speedrun.json \
   --threads-range 2:4 --batch-sizes 2048,8192 --gpu-memory-limits-mb 64,256 \
@@ -235,9 +235,9 @@ python3 scripts/autotune.py --backend rocm --config examples/cross_dim_26_2_spee
 
 | find option | JSON search key | Behavior |
 |---|---|---|
-| `--warmup` | `warmup` | Warm up on a separate window. Use `--warmup=false` to disable configured warmup. |
+| `--warmup` | `warmup` | Warm up on a separate window when `--auto-tune=false`. Use `--warmup=false` to disable configured warmup. |
 | `--warmup-seeds N` | `warmup_seeds` | Set the warmup count and enable warmup unless explicitly disabled. |
-| `--auto-tune` | `auto_tune` | Always warm up. Tuning can replace manual thread and batch settings. Override with `--auto-tune=false`. |
+| `--auto-tune` | `auto_tune` | On by default. Always warms up and can replace manual thread and batch settings. Disable with `--auto-tune=false`. |
 | `--gpu-memory-limit-mb N` | `gpu_memory_limit_mb` | Limit allocations across all GPU stages in MiB. Omit for available device memory. |
 
 CLI values take precedence. Switches accept booleans and both counts accept integers from 1 through 4294967295. The tuner uses up to the available parallelism and sizes batches from the warmup rate, up to 16384 on CPU or 65536 on GPU. Trials target 150 ms each. After three seconds the tuner stops starting trials and lets in-flight batches finish. Warmup and winning settings go to stderr. The timed search starts from the original range or random key with fresh counters and results.
@@ -361,7 +361,7 @@ Supported conditions:
 
 Write nested `all`, `any` and `not` conditions in the order you want to read them in the report. No preset or manual cost ordering is required. `find` derives conservative necessary conditions and builds a sequence of GPU and CPU filters. For example, if every alternative requires a village, the planner can check for a village start before generating any layouts.
 
-During the search, the CPU shares climate samples, structure starts and stronghold locations across conditions for the same seed. It adjusts the order of checks within `all` using measured cost and rejection rate. The GPU can reorder independent stages and periodically retry stages it paused for low yield. Use `--progress` to see order changes and pauses. This feedback runs even with `--warmup` and `--auto-tune` off (the default). Matches, traversal order and the declared order of report fields stay the same.
+During the search, the CPU shares climate samples, structure starts and stronghold locations across conditions for the same seed. It adjusts the order of checks within `all` using measured cost and rejection rate. The GPU can reorder independent stages and periodically retry stages it paused for low yield. Use `--progress` to see order changes and pauses. This feedback runs even with `--warmup=false` and `--auto-tune=false`. Matches, traversal order and the declared order of report fields stay the same.
 
 For cave searches, specify `y` for one height or `y_min` and `y_max` for an inclusive interval. The GPU uses these bounds to rule out impossible cells. For eligible single-biome queries the CPU reuses the coarse grid and skips the prefix already ruled out by the GPU. See the [GPU guide](docs/GPU.md#cave-grids-and-sample-reuse) for limits.
 

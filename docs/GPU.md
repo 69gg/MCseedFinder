@@ -188,7 +188,7 @@ Within a query, prefilter, coarse, and exact stages sort predicates by scan area
 
 Before and after spawn preparation, `find` ranks independent filters within each queue by measured mean time per candidate divided by rejection rate. Spawn dependencies stay fixed. If a stage rejects at most 0.5% of inputs and costs more than the estimated CPU validation it saves for three consecutive batches, the scheduler skips 16 batches before retrying it. A stage exporting a reusable cave grid is exempt because it also reduces validation work for survivors.
 
-Use `--progress` to inspect order changes and pauses. [CPU validation](OPTIMIZATIONS.md#planning-and-online-feedback) also adapts within `all`. Online feedback runs by default, while `--warmup` and `--auto-tune` remain off.
+Use `--progress` to inspect order changes and pauses. [CPU validation](OPTIMIZATIONS.md#planning-and-online-feedback) also adapts within `all`. Online feedback runs even when `--auto-tune=false` and `--warmup=false`; `--auto-tune` is enabled by default for `find`.
 
 `--threads` controls parallelism for survivor spawn refinement and exact CPU validation in GPU mode and can generally stay at the system default. Work is split into more shards than threads and pulled dynamically so idle cores pick up remaining long-tail chunks.
 

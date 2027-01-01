@@ -43,7 +43,7 @@
       warmupSeeds: "预热种子数",
       optional: "可选",
       enableWarmup: "启用搜索前预热 (warmup)",
-      enableAutoTune: "启用自动调参 (auto_tune)",
+      enableAutoTune: "启用自动调参 (auto_tune，默认开启)",
       conditionsHeading: "约束条件",
       conditionsNote: "顶层条件之间为“全部满足 (AND)”，支持嵌套组合与排除。",
       type_spawn_biome: "出生生物群系",
@@ -204,7 +204,7 @@
       warmupSeeds: "Warmup seeds",
       optional: "Optional",
       enableWarmup: "Enable pre-search warmup",
-      enableAutoTune: "Enable automatic tuning (auto_tune)",
+      enableAutoTune: "Enable automatic tuning (auto_tune, on by default)",
       conditionsHeading: "Conditions",
       conditionsNote: "Top-level conditions are combined with logical AND. Nest all, any, and not freely.",
       type_spawn_biome: "Spawn Biome",
@@ -387,7 +387,7 @@
       gpu_memory_limit_mb: "",
       warmup: false,
       warmup_seeds: "",
-      auto_tune: false,
+      auto_tune: true,
     },
     conditions: [],
   };
@@ -712,7 +712,7 @@
       gpu_memory_limit_mb: s.gpu_memory_limit_mb !== undefined && s.gpu_memory_limit_mb !== null ? String(s.gpu_memory_limit_mb) : "",
       warmup: Boolean(s.warmup),
       warmup_seeds: s.warmup_seeds !== undefined && s.warmup_seeds !== null ? String(s.warmup_seeds) : "",
-      auto_tune: Boolean(s.auto_tune),
+      auto_tune: s.auto_tune !== undefined && s.auto_tune !== null ? Boolean(s.auto_tune) : true,
     };
 
     state.conditions = Array.isArray(cfg.conditions)
@@ -913,7 +913,7 @@
       if (v !== null && v >= 0) searchObj.gpu_device = v;
     }
     if (s.warmup) searchObj.warmup = true;
-    if (s.auto_tune) searchObj.auto_tune = true;
+    searchObj.auto_tune = Boolean(s.auto_tune);
 
     const out = { version: state.version };
     if (Object.keys(searchObj).length > 0) {
@@ -1162,7 +1162,7 @@
     if (s.gpu_memory_limit_mb.trim()) parts.push(`--gpu-memory-limit-mb ${s.gpu_memory_limit_mb.trim()}`);
     if (s.warmup_seeds.trim()) parts.push(`--warmup-seeds ${s.warmup_seeds.trim()}`);
     else if (s.warmup) parts.push("--warmup");
-    if (s.auto_tune) parts.push("--auto-tune");
+    if (!s.auto_tune) parts.push("--auto-tune=false");
 
     let expressible = true;
     const ver = getVersionInfo(state.version);

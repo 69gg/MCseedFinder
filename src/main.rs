@@ -51,8 +51,8 @@ fn run(initial_language: i18n::Language) -> Result<bool> {
             let mut settings = search_settings(&arguments, &file)?;
             let filter = Arc::new(filter);
             let mut accelerator = settings.prepare(&filter)?;
-            let tune = arguments.auto_tune.or(file.auto_tune).unwrap_or(false);
-            if tune {
+            let tune = arguments.auto_tune.or(file.auto_tune).unwrap_or(true);
+            if tune && arguments.probe_ms.is_none() {
                 settings.threads = settings.threads.min(default_thread_count());
             }
             let seeds = arguments.warmup_seeds.or(file.warmup_seeds);

@@ -187,6 +187,7 @@ fn checks_known_seed_with_tracked_example_config() {
 fn parallel_search_keeps_numeric_result_order() {
     let common = [
         "find",
+        "--auto-tune=false",
         "--start",
         "0",
         "--end",
@@ -225,6 +226,7 @@ fn parallel_search_keeps_numeric_result_order() {
 fn village_piece_search_is_reproducible_across_threads() {
     let common = [
         "find",
+        "--auto-tune=false",
         "--start",
         "0",
         "--end",
@@ -261,6 +263,7 @@ fn village_piece_search_is_reproducible_across_threads() {
 fn stronghold_eye_search_is_reproducible_across_threads() {
     let common = [
         "find",
+        "--auto-tune=false",
         "--start",
         "0",
         "--end",
@@ -297,6 +300,7 @@ fn stronghold_eye_search_is_reproducible_across_threads() {
 fn random_search_is_reproducible_across_thread_counts() {
     let common = [
         "find",
+        "--auto-tune=false",
         "--random",
         "--random-seed",
         "42",
@@ -335,6 +339,7 @@ fn random_search_is_reproducible_across_thread_counts() {
 fn random_search_honors_requested_count_without_duplicates() {
     let output = run(&[
         "find",
+        "--auto-tune=false",
         "--random",
         "--random-seed",
         "20260725",
@@ -363,6 +368,7 @@ fn random_search_honors_requested_count_without_duplicates() {
 fn gpu_pipeline_matches_cpu_across_batch_thread_and_gateway_anchors_when_available() {
     let probe = run(&[
         "find",
+        "--auto-tune=false",
         "--start",
         "0",
         "--end",
@@ -386,6 +392,7 @@ fn gpu_pipeline_matches_cpu_across_batch_thread_and_gateway_anchors_when_availab
 
     let common = [
         "find",
+        "--auto-tune=false",
         "--start",
         "-16",
         "--end",
@@ -442,6 +449,7 @@ fn gpu_pipeline_matches_cpu_across_batch_thread_and_gateway_anchors_when_availab
 
     let random_common = [
         "find",
+        "--auto-tune=false",
         "--random",
         "--random-seed",
         "20260726",
@@ -488,6 +496,7 @@ fn gpu_pipeline_matches_cpu_across_batch_thread_and_gateway_anchors_when_availab
 
     let gateway_common = [
         "find",
+        "--auto-tune=false",
         "--start",
         "0",
         "--end",
@@ -526,7 +535,7 @@ fn gpu_pipeline_matches_cpu_across_batch_thread_and_gateway_anchors_when_availab
 fn random_search_settings_can_come_from_json_config() {
     let config = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/random_search.json");
     let output = Command::new(env!("CARGO_BIN_EXE_mcseed-finder"))
-        .args(["find", "--config"])
+        .args(["find", "--auto-tune=false", "--config"])
         .arg(config)
         .args(["--count", "1", "--threads", "2", "--format", "jsonl"])
         .output()
@@ -540,7 +549,7 @@ fn random_search_settings_can_come_from_json_config() {
 fn explicit_random_mode_overrides_a_configs_sequential_range() {
     let config = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/village_and_nether.json");
     let output = Command::new(env!("CARGO_BIN_EXE_mcseed-finder"))
-        .args(["find", "--random", "--config"])
+        .args(["find", "--auto-tune=false", "--random", "--config"])
         .arg(config)
         .args([
             "--random-seed",
@@ -595,6 +604,7 @@ fn cpu_accelerator_rejects_a_gpu_device_and_reports_selection() {
 
     let cpu = run(&[
         "find",
+        "--auto-tune=false",
         "--start",
         "0",
         "--end",
@@ -609,6 +619,7 @@ fn cpu_accelerator_rejects_a_gpu_device_and_reports_selection() {
 
     let portable_auto = run(&[
         "find",
+        "--auto-tune=false",
         "--start",
         "0",
         "--end",
@@ -657,6 +668,7 @@ fn compiled_gpu_search_matches_cpu_on_a_small_fixed_range_when_available() {
     };
     let common = [
         "find",
+        "--auto-tune=false",
         "--start",
         "0",
         "--end",
@@ -983,6 +995,7 @@ fn json_version_drives_generation_and_cli_overrides_it_before_validation() {
     );
     let forced = run(&[
         "find",
+        "--auto-tune=false",
         "--mc-version",
         "1.20.6",
         "--config",
@@ -1143,6 +1156,7 @@ fn new_climate_filters_keep_known_matches_on_device() {
                     "--lang",
                     "en",
                     "find",
+                    "--auto-tune=false",
                     "--config",
                     path.to_str().unwrap(),
                     "--start",
@@ -1202,6 +1216,7 @@ fn gpu_and_cpu_search_match_for_all_runtime_versions_when_available() {
             let search = |backend: &str| {
                 run(&[
                     "find",
+                    "--auto-tune=false",
                     "--mc-version",
                     version,
                     "--start",
@@ -1266,19 +1281,19 @@ fn auto_tune_preserves_ordered_stdout_and_formal_window() {
             "129",
         ];
         args.extend(mode);
-        let plain = run(&args);
-        assert!(plain.status.success());
-        assert!(json_lines(&plain).len() > 1);
-        let log = String::from_utf8_lossy(&plain.stderr);
-        assert!(!log.contains("Warmup") && !log.contains("Auto-tune"));
-        args.push("--auto-tune");
         let tuned = run(&args);
-        assert_eq!(plain.status.code(), tuned.status.code());
-        assert_eq!(plain.stdout, tuned.stdout);
+        assert!(tuned.status.success());
+        assert!(json_lines(&tuned).len() > 1);
         let log = String::from_utf8_lossy(&tuned.stderr);
         assert!(log.find("Warmup:").unwrap() < log.find("Auto-tune:").unwrap());
         assert!(log.contains("threads=") && log.contains("gpu_memory_limit_mb="));
         assert_eq!(log.matches("Done: checked 128 seeds").count(), 1);
+        args.push("--auto-tune=false");
+        let plain = run(&args);
+        assert_eq!(plain.status.code(), tuned.status.code());
+        assert_eq!(plain.stdout, tuned.stdout);
+        let log = String::from_utf8_lossy(&plain.stderr);
+        assert!(!log.contains("Warmup") && !log.contains("Auto-tune"));
     }
 }
 
@@ -1326,6 +1341,7 @@ fn tuning_flags_override_json_and_validate_positive_counts() {
 fn tiny_gpu_budget_preserves_results_with_partial_and_disabled_cache() {
     let mut args = vec![
         "find",
+        "--auto-tune=false",
         "--structure-near",
         "village:128",
         "--format",
@@ -1382,6 +1398,7 @@ fn interleaved_flags_keep_declaration_order_across_permutations_and_workers() {
             "--lang",
             "en",
             "find",
+            "--auto-tune=false",
             "--accelerator",
             "cpu",
             "--random",
@@ -1444,6 +1461,7 @@ fn nested_json_and_text_preserve_all_children_even_after_short_circuit() {
             "--lang",
             "en",
             "find",
+            "--auto-tune=false",
             "--accelerator",
             "cpu",
             "--end",
@@ -1504,6 +1522,7 @@ fn redundant_gpu_masks_can_sleep_and_reprobe_without_changing_reports() {
             "--lang",
             "en",
             "find",
+            "--auto-tune=false",
             "-c",
             path.to_str().unwrap(),
             "--accelerator",
@@ -1547,6 +1566,7 @@ fn bypassed_spawn_envelopes_keep_exact_anchors_across_reprobes() {
             "--lang",
             "en",
             "find",
+            "--auto-tune=false",
             "--start",
             "-80",
             "--end",

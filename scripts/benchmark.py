@@ -319,6 +319,7 @@ def run_case(binary: str, args: argparse.Namespace, name: str) -> dict[str, Any]
     ]
     if args.backend != "cpu":
         command.extend(["--gpu-device", str(args.gpu_device)])
+    command.append("--auto-tune=false")
     # 由同一进程完成预热，复用 GPU 上下文。短窗口通常对应高成本条件。
     warmup = (args.warmup_seeds or min(DEFAULT_WARMUP, max(1, attempts // 8))) if args.warmup else 0
     command.extend(["--warmup-seeds", str(warmup)] if warmup else ["--warmup=false"])

@@ -87,7 +87,7 @@ pub struct FindArgs {
     #[arg(long, value_name = "MB")]
     pub gpu_memory_limit_mb: Option<std::num::NonZeroU32>,
 
-    /// Warm up and measure threads, batch size and GPU memory before searching (off by default)
+    /// Warm up and measure threads, batch size and GPU memory before searching (on by default; pass --auto-tune=false to disable)
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     pub auto_tune: Option<bool>,
 
@@ -236,7 +236,7 @@ fn localize_zh(command: ClapCommand) -> ClapCommand {
                         arg.help("CUDA/ROCm 设备索引；默认使用设备 0")
                     })
                     .mut_arg("gpu_memory_limit_mb", |arg| arg.help("限制 GPU 筛选表、批缓冲和缓存的显存总量（MiB），默认使用可用显存"))
-                    .mut_arg("auto_tune", |arg| arg.help("先预热，再实测选择线程数、批大小和显存预算，默认关闭"))
+                    .mut_arg("auto_tune", |arg| arg.help("先预热，再实测选择线程数、批大小和显存预算，默认开启（可用 --auto-tune=false 关闭）"))
                     .mut_arg("warmup", |arg| arg.help("搜索前用独立种子窗口预热，默认关闭"))
                     .mut_arg("warmup_seeds", |arg| arg.help("设置预热种子数并启用预热"))
                     .mut_arg("format", |arg| arg.help("输出格式"))
