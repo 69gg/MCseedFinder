@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""预热后先比较批大小和显存预算，再用最快组合微调线程数。其余 find 参数原样传递。"""
+"""GPU 逐组比较线程数、批大小和显存预算。CPU 先选批大小，再微调线程数。
+
+探测独立设置结果上限，正式搜索保留原始条件、窗口和结果数。
+"""
 
 from __future__ import annotations
 
@@ -28,6 +31,16 @@ def positive_list(value: str) -> list[int]:
     return numbers
 
 
+def memory_limits(value: str) -> list[int | None]:
+    limits: list[int | None] = []
+    for part in value.split(","):
+        part = part.strip().lower()
+        limit = None if part in ("0", "unlimited") else positive_list(part)[0]
+        if limit not in limits:
+            limits.append(limit)
+    return limits
+
+
 def thread_choices(value: str | None, available: int) -> list[int]:
     if value is None:
         return sorted({max(1, available // 2), max(1, available * 3 // 4), available})
@@ -51,7 +64,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--offline", action="store_true", help="离线构建")
     parser.add_argument("--threads-range", help="逗号列表或含两端的 MIN:MAX[:STEP]")
     parser.add_argument("--batch-sizes", type=positive_list, help="逗号分隔的候选批大小")
-    parser.add_argument("--gpu-memory-limits-mb", type=positive_list, help="逗号分隔的候选显存预算")
+    parser.add_argument("--gpu-memory-limits-mb", type=memory_limits,
+                        help="候选 MiB，默认 128,512,1024,2048,unlimited，0 也表示不限")
     parser.add_argument("--gpu-memory-limit-mb", type=int, help="覆盖 JSON 中的显存上限")
     parser.add_argument("--warmup-seeds", type=int, default=benchmark.DEFAULT_WARMUP)
     parser.add_argument("--probe-seconds", type=float, default=0.5, help="每组目标秒数，按批结束")
@@ -98,19 +112,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error(str(error))
     args.flags = flags
     args.batch_sizes = args.batch_sizes or (
-        [2048, 4096, 8192] if args.backend == "cpu" else [4096, 16384, 32768, 65536]
+        [2048, 4096, 8192] if args.backend == "cpu" else [4096, 8192, 16384, 32768, 65536, 131072]
     )
     limits = args.gpu_memory_limits_mb
     if args.backend == "cpu":
         if limits:
             parser.error("CPU 后端无需设置显存候选列表")
         args.limits = [None]
-    elif limits:
-        args.limits = [limit for limit in limits if cap is None or limit <= cap]
+    else:
+        if limits is None:
+            limits = list(dict.fromkeys([128, 512, 1024, 2048, cap]))
+        args.limits = [limit for limit in limits if cap is None or (limit is not None and limit <= cap)]
         if not args.limits:
             parser.error("所有候选显存预算均超过上限")
-    else:
-        args.limits = list(dict.fromkeys([cap, max(1, cap // 2) if cap else 64]))
     args.out_json = (
         args.out_json or benchmark.ROOT / f"docs/benchmarks/autotune_{args.backend}.json"
     )
@@ -120,12 +134,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def command(
-    binary: str, args: argparse.Namespace, threads: int, batch: int, limit: int | None
+    binary: str, args: argparse.Namespace, threads: int, batch: int, limit: int | None,
+    *, probe: bool = False,
 ) -> list[str]:
+    flags = args.flags
+    if probe:
+        # clap 不接受重复的 --count。仅替换试跑参数，保留正式命令的 -n 和 --count。
+        flags = []
+        source = iter(args.flags)
+        for flag in source:
+            if flag in ("--count", "-n"):
+                next(source, None)
+            elif not flag.startswith("--count=") and not re.fullmatch(r"-n=?\d+", flag):
+                flags.append(flag)
+        flags.extend(["--count", "10000000"])
     cmd = [
         binary,
         "find",
-        *args.flags,
+        *flags,
         "--accelerator",
         args.backend,
         "--auto-tune=false",
@@ -142,7 +168,7 @@ def command(
 def measure(
     binary: str, args: argparse.Namespace, stage: str, threads: int, batch: int, limit: int | None
 ) -> dict[str, Any]:
-    cmd = command(binary, args, threads, batch, limit)
+    cmd = command(binary, args, threads, batch, limit, probe=True)
     cmd.extend(
         [
             "--lang",
@@ -184,11 +210,12 @@ def tune(binary: str, args: argparse.Namespace) -> dict[str, Any]:
     coarse = max(rows, key=lambda row: row["seeds_per_second"])
     for n in args.threads:
         if n != threads:
-            rows.append(
-                measure(
-                    binary, args, "threads", n, coarse["batch_size"], coarse["gpu_memory_limit_mb"]
-                )
+            choices = (
+                [(coarse["batch_size"], coarse["gpu_memory_limit_mb"])]
+                if args.backend == "cpu" else product(args.batch_sizes, args.limits)
             )
+            rows.extend(measure(binary, args, "threads", n, batch, limit)
+                        for batch, limit in choices)
     rows.sort(key=lambda row: row["seeds_per_second"], reverse=True)
     best = rows[0]
     search = {
@@ -233,7 +260,8 @@ def main(argv: list[str] | None = None) -> int:
     for row in report["results"]:
         print(
             f"{row['stage']:<8} {row['threads']:>4} {row['batch_size']:>9} "
-            f"{row['gpu_memory_limit_mb'] or '—':>8} {row['checked']:>10} "
+            f"{row['gpu_memory_limit_mb'] or ('—' if args.backend == 'cpu' else 'unlimited'):>8} "
+            f"{row['checked']:>10} "
             f"{row['seeds_per_second']:>11}",
             file=stream,
         )

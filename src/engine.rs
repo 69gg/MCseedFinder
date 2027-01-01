@@ -155,7 +155,7 @@ impl SearchSettings {
 }
 
 impl SearchMode {
-    fn candidate_count(self) -> u128 {
+    pub(crate) fn candidate_count(self) -> u128 {
         match self {
             Self::Sequential { start, end } => u128::try_from(end - start)
                 .expect("validated sequential seed range length must fit in u128"),
@@ -1030,7 +1030,12 @@ fn search_gpu_pipeline(
         // Double buffer in search order. The GPU computes the next outer
         // anchors during surface refinement. Its cache survives the exact
         // placement mask, so the inner pass can overlap CPU validation.
-        let mut prefetched = if current.end < candidate_count && !settings.probe_finished(started) {
+        // A timed GPU probe must exercise both sides of the double buffer.
+        // Explicit warmup windows and formal searches still end at candidate_count.
+        let first_probe_batch = settings.probe_duration.is_some() && current.end == first_end;
+        let mut prefetched = if current.end < candidate_count
+            && (first_probe_batch || !settings.probe_finished(started))
+        {
             let end = min(
                 current.end.saturating_add(settings.batch_size as u128),
                 candidate_count,
