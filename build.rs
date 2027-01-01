@@ -13,13 +13,13 @@ fn collect_c_sources(directory: &Path, sources: &mut Vec<PathBuf>) {
     entries.sort();
 
     for path in entries {
+        let name = path.file_name().and_then(|value| value.to_str());
         if path.is_dir() {
-            let name = path.file_name().and_then(|value| value.to_str());
-            if !matches!(name, Some(".github" | "docs" | "loot")) {
+            if !matches!(name, Some(".github" | "docs" | "loot" | "tests")) {
                 collect_c_sources(&path, sources);
             }
         } else if path.extension().and_then(|value| value.to_str()) == Some("c")
-            && path.file_name().and_then(|value| value.to_str()) != Some("tests.c")
+            && !matches!(name, Some("tests.c" | "xradv.c"))
         {
             sources.push(path);
         }

@@ -29,6 +29,12 @@ int32_t mcseed_default_version_id(void);
 const McSeedVersion *mcseed_version_at(int32_t version_id);
 int32_t mcseed_version_id_from_name(const char *name);
 
+/* Per unit of absolute amplitude, 26.3+ NoiseStack versus double.
+ * The float fade polynomial on [0,1] has error below 5e-6 (including
+ * the coordinate cast). Each of three lerps has endpoint difference
+ * <= 4. Allow 1e-4 for these, the dots, weights and up to 18 additions. */
+#define MCSEED_STACK_ROUNDING 0.0001
+
 enum {
     MCSEED_MAX_STRONGHOLDS = 128,
     MCSEED_STRONGHOLD_LOCATE_MARGIN = 128,

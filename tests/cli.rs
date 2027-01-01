@@ -24,11 +24,16 @@ fn json_lines(output: &Output) -> Vec<Value> {
 }
 
 #[test]
-fn lists_all_26_2_structure_families() {
+fn lists_all_structure_families() {
     let output = run(&["list", "structures", "--json"]);
     assert!(output.status.success());
     let entries: Vec<Value> = serde_json::from_slice(&output.stdout).expect("结构列表 JSON");
-    assert_eq!(entries.len(), 22);
+    assert_eq!(entries.len(), 23);
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["name"] == "abandoned_camp")
+    );
     assert!(entries.iter().any(|entry| entry["name"] == "nether_fossil"));
     assert!(
         entries
@@ -113,7 +118,16 @@ fn checks_end_city_from_the_first_gateway_outer_island_exit() {
 
 #[test]
 fn reports_and_filters_the_eye_located_stronghold_portal() {
-    let output = run(&["check", "0", "--stronghold-eyes", "2", "--format", "jsonl"]);
+    let output = run(&[
+        "--mc-version",
+        "26.2",
+        "check",
+        "0",
+        "--stronghold-eyes",
+        "2",
+        "--format",
+        "jsonl",
+    ]);
     assert!(
         output.status.success(),
         "{}",
@@ -729,6 +743,9 @@ fn build_and_runtime_inputs_do_not_reference_ignored_game_sources() {
         include_str!("../native/gpu/placement.h"),
         include_str!("../native/gpu/reference.c"),
         include_str!("../native/gpu/backend.cu"),
+        include_str!("../native/generated/village_26_4_1.inc"),
+        include_str!("../native/generated/village_26_4.inc"),
+        include_str!("../native/generated/village_26_3.inc"),
         include_str!("../native/generated/village_26_2.inc"),
     ];
     for input in tracked_inputs {
@@ -812,9 +829,9 @@ fn cli_language_defaults_to_english_and_switches_between_en_and_zh() {
     assert!(String::from_utf8_lossy(&zh_error.stderr).contains("错误：未知结构"));
 }
 
-const VERSIONS: [&str; 12] = [
-    "26.2", "1.21.11", "1.21.4", "1.21.1", "1.20.6", "1.20.1", "1.19.4", "1.18.2", "1.16.5",
-    "1.12.2", "1.8.9", "1.7.10",
+const VERSIONS: [&str; 15] = [
+    "26.4.1", "26.4", "26.3", "26.2", "1.21.11", "1.21.4", "1.21.1", "1.20.6", "1.20.1", "1.19.4",
+    "1.18.2", "1.16.5", "1.12.2", "1.8.9", "1.7.10",
 ];
 const JIGSAW_SMITH: &str = "village/plains/houses/plains_weaponsmith_1";
 const LEGACY_SMITH: &str = "village/blacksmith";
@@ -838,7 +855,7 @@ fn version_registry_matches_available_biomes_structures_and_pieces() {
         let version = versions.iter().find(|v| v["name"] == name).unwrap();
         let modern = since("1.18.2");
         let gateway = since("1.12.2");
-        assert_eq!(version["default"], name == "26.2");
+        assert_eq!(version["default"], index == 0);
         assert_eq!(version["y_min"], if modern { -64 } else { 0 });
         assert_eq!(version["y_max"], if modern { 319 } else { 255 });
         assert_eq!(version["stronghold_count"], if gateway { 128 } else { 3 });
@@ -850,7 +867,9 @@ fn version_registry_matches_available_biomes_structures_and_pieces() {
         let biomes = list_json("biomes", name);
         let has_biome = |key: &str| biomes.iter().any(|v| v["name"] == key);
         assert!(has_biome("forest") && has_biome("the_end"));
-        assert_eq!(has_biome("sulfur_caves"), name == "26.2");
+        assert_eq!(has_biome("sulfur_caves"), since("26.2"));
+        assert_eq!(has_biome("dappled_forest"), since("26.3"));
+        assert_eq!(has_biome("ice_caves"), since("26.4"));
         assert_eq!(has_biome("pale_garden"), since("1.21.4"));
         assert_eq!(has_biome("cherry_grove"), since("1.20.1"));
         assert_eq!(has_biome("deep_dark"), since("1.19.4"));
@@ -872,6 +891,7 @@ fn version_registry_matches_available_biomes_structures_and_pieces() {
         assert_eq!(has_structure("trail_ruins"), since("1.20.1"));
         assert_eq!(has_structure("ancient_city"), since("1.19.4"));
         assert_eq!(has_structure("nether_fossil"), since("1.16.5"));
+        assert_eq!(has_structure("abandoned_camp"), since("26.3"));
         assert_eq!(has_structure("end_city"), gateway);
         assert_eq!(has_structure("monument"), name != "1.7.10");
 
@@ -923,11 +943,12 @@ fn json_version_drives_generation_and_cli_overrides_it_before_validation() {
         let report = &json_lines(&output)[0];
         assert_eq!(report["version"], version);
         let (x, y, z, biome, mask) = match version {
-            "1.7.10" => (44, 68, 176, "plains", 0),
-            "1.8.9" => (44, 68, 176, "plains", 16),
-            "1.12.2" => (44, 68, 176, "plains", 1025),
+            "1.7.10" => (44, 67, 176, "plains", 0),
+            "1.8.9" => (44, 67, 176, "plains", 16),
+            "1.12.2" => (44, 67, 176, "plains", 1025),
             "1.16.5" => (16, 67, 32, "forest", 128),
             "1.18.2" => (-32, 65, 0, "forest", 512),
+            "26.3" | "26.4" | "26.4.1" => (-32, 65, 0, "forest", 0),
             _ => (-32, 65, 0, "forest", 48),
         };
         assert_eq!(
@@ -982,20 +1003,20 @@ fn json_version_drives_generation_and_cli_overrides_it_before_validation() {
 fn runtime_version_preserves_defaults_and_rejects_unavailable_targets() {
     for kind in ["biomes", "structures", "pieces"] {
         let default = run(&["list", kind, "--json"]);
-        let explicit = run(&["--mc-version", "26.2", "list", kind, "--json"]);
+        let explicit = run(&["--mc-version", "26.4.1", "list", kind, "--json"]);
         assert_eq!(default.stdout, explicit.stdout);
     }
     let default = run(&["check", "1", "--format", "jsonl"]);
-    let explicit = run(&["check", "1", "--mc-version", "26.2", "--format", "jsonl"]);
+    let explicit = run(&["check", "1", "--mc-version", "26.4.1", "--format", "jsonl"]);
     assert_eq!(default.stdout, explicit.stdout);
-    assert_eq!(json_lines(&default)[0]["version"], "26.2");
+    assert_eq!(json_lines(&default)[0]["version"], "26.4.1");
     let version = run(&["-V"]);
     assert!(version.status.success());
     assert_eq!(version.stdout, run(&["--version"]).stdout);
     for language in ["zh", "en"] {
         let help = run(&["--lang", language, "check", "--help"]);
         let text = String::from_utf8_lossy(&help.stdout);
-        assert!(text.contains("--mc-version <VERSION>") && text.contains("26.2"));
+        assert!(text.contains("--mc-version <VERSION>") && text.contains("26.4.1"));
     }
     for (version, y, valid) in [
         ("1.16.5", "-1", false),
@@ -1102,13 +1123,82 @@ fn legacy_scans_support_fortress_pieces_and_origin_in_the_end() {
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 #[test]
+fn new_climate_filters_keep_known_matches_on_device() {
+    let path = std::env::temp_dir().join(format!("mcseed-26-biomes-{}.json", std::process::id()));
+    for version in ["26.3", "26.4", "26.4.1"] {
+        for (name, seed, x, y, z, radius) in [
+            ("dappled_forest", 1, 402, 64, -1374, 23),
+            ("sulfur_caves", 0, -1374, -16, -2046, 23),
+            ("ice_caves", 6, -1258, -14, 902, 0),
+        ] {
+            if version == "26.3" && name == "ice_caves" {
+                continue;
+            }
+            let config = serde_json::json!({"version":version,"conditions":[{
+                "type":"biome_near","any_of":[name],"anchor":{"x":x,"z":z},"radius":radius,"y":y
+            }]});
+            std::fs::write(&path, config.to_string()).unwrap();
+            let search = |backend: &str| {
+                run(&[
+                    "--lang",
+                    "en",
+                    "find",
+                    "--config",
+                    path.to_str().unwrap(),
+                    "--start",
+                    &seed.to_string(),
+                    "--end",
+                    &(seed + 9).to_string(),
+                    "--batch-size",
+                    "7",
+                    "--count",
+                    "10",
+                    "--format",
+                    "jsonl",
+                    "--accelerator",
+                    backend,
+                ])
+            };
+            let gpu = search(COMPILED_GPU_BACKEND);
+            let cpu = search("cpu");
+            std::fs::remove_file(&path).unwrap();
+            let log = String::from_utf8_lossy(&gpu.stderr);
+            if log.contains("devices detected") || log.contains("detect GPU devices failed") {
+                return;
+            }
+            assert!(
+                cpu.status.success(),
+                "{}",
+                String::from_utf8_lossy(&cpu.stderr)
+            );
+            assert!(gpu.status.success(), "{config} {log}");
+            assert!(
+                log.contains(&format!("Search backend: {COMPILED_GPU_BACKEND}:")),
+                "{log}"
+            );
+            assert!(log.contains("biome climate filter"), "{config} {log}");
+            assert_eq!(json_lines(&cpu)[0]["seed"], seed, "{config}");
+            assert_eq!(cpu.stdout, gpu.stdout, "{config} {log}");
+        }
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
 fn gpu_and_cpu_search_match_for_all_runtime_versions_when_available() {
     for version in VERSIONS {
         for (flag, filter, start, end) in [
             ("--structure-near", "village:512", "-12", "12"),
             // Seed zero has a smith in every version. Keep terrain work small.
             ("--piece-near", "village:blacksmith:1024", "0", "2"),
-        ] {
+        ]
+        .into_iter()
+        .chain(matches!(version, "26.3" | "26.4" | "26.4.1").then_some((
+            "--structure-near",
+            "abandoned_camp:2048",
+            "1443",
+            "1451",
+        ))) {
             let search = |backend: &str| {
                 run(&[
                     "find",

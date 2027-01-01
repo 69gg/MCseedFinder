@@ -4,49 +4,75 @@
 #include <math.h>
 #include <stdio.h>
 
-// grad()
-#if 0
-static double indexedLerp(int idx, double d1, double d2, double d3)
+ATTR(hot, const)
+static inline double indexedLerp(int idx, double d1, double d2, double d3)
 {
-    const double cEdgeX[] = { 1.0,-1.0, 1.0,-1.0, 1.0,-1.0, 1.0,-1.0,
-                              0.0, 0.0, 0.0, 0.0, 1.0, 0.0,-1.0, 0.0 };
-    const double cEdgeY[] = { 1.0, 1.0,-1.0,-1.0, 0.0, 0.0, 0.0, 0.0,
-                              1.0,-1.0, 1.0,-1.0, 1.0,-1.0, 1.0,-1.0 };
-    const double cEdgeZ[] = { 0.0, 0.0, 0.0, 0.0, 1.0, 1.0,-1.0,-1.0,
-                              1.0, 1.0,-1.0,-1.0, 0.0, 1.0, 0.0,-1.0 };
+    static const double cEdgeX[] = {1.0,-1.0, 1.0,-1.0, 1.0,-1.0, 1.0,-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,-1.0, 0.0};
+    static const double cEdgeY[] = {1.0, 1.0,-1.0,-1.0, 0.0, 0.0, 0.0, 0.0, 1.0,-1.0, 1.0,-1.0, 1.0,-1.0, 1.0,-1.0};
+    static const double cEdgeZ[] = {0.0, 0.0, 0.0, 0.0, 1.0, 1.0,-1.0,-1.0, 1.0, 1.0,-1.0,-1.0, 0.0, 1.0, 0.0,-1.0};
 
     idx &= 0xf;
     return cEdgeX[idx] * d1 + cEdgeY[idx] * d2 + cEdgeZ[idx] * d3;
 }
-#else
-ATTR(hot, const)
-static inline double indexedLerp(uint8_t idx, double a, double b, double c)
-{
-   switch (idx & 0xf)
-   {
-   case 0:  return  a + b;
-   case 1:  return -a + b;
-   case 2:  return  a - b;
-   case 3:  return -a - b;
-   case 4:  return  a + c;
-   case 5:  return -a + c;
-   case 6:  return  a - c;
-   case 7:  return -a - c;
-   case 8:  return  b + c;
-   case 9:  return -b + c;
-   case 10: return  b - c;
-   case 11: return -b - c;
-   case 12: return  a + b;
-   case 13: return -b + c;
-   case 14: return -a + b;
-   case 15: return -b - c;
-   }
-   UNREACHABLE();
-   return 0;
-}
-#endif
 
-void perlinInit(PerlinNoise *noise, uint64_t *seed)
+/* 26.3 NoiseStack keeps the octave coordinates in double. The local
+ * coordinates, gradient dots, fade, interpolation and accumulation are float.
+ * A wrap by 2^25 leaves the permutation and fractional part unchanged. */
+static inline float fadeFloat(float x)
+{
+    return x*x*x * (x * (x*6.0f - 15.0f) + 10.0f);
+}
+
+static inline float lerpFloat(float t, float a, float b)
+{
+    return a + t * (b - a);
+}
+
+static inline float perlinFloat(const PerlinNoise *p, double x, double y, double z)
+{
+    x += p->a;
+    y += p->b;
+    z += p->c;
+    double ix = floor(x), iy = floor(y), iz = floor(z);
+    float u = (float)(x-ix), v = (float)(y-iy), w = (float)(z-iz);
+    float tx = fadeFloat(u), ty = fadeFloat(v);
+    const uint8_t *d = p->d;
+    uint8_t hx = (int64_t)ix, hy = (int64_t)iy, hz = (int64_t)iz;
+    uint8_t a = d[hx] + hy, b = d[hx+1] + hy;
+    uint8_t aa = d[a] + hz, ab = d[a+1] + hz, ba = d[b] + hz, bb = d[b+1] + hz;
+    float face[2];
+    for (int i = 0; i < 2; ++i) {
+        float dz = w - i;
+        float lo = lerpFloat(tx, (float)indexedLerp(d[aa+i], u, v, dz),
+                                 (float)indexedLerp(d[ba+i], u-1, v, dz));
+        float hi = lerpFloat(tx, (float)indexedLerp(d[ab+i], u, v-1, dz),
+                                 (float)indexedLerp(d[bb+i], u-1, v-1, dz));
+        face[i] = lerpFloat(ty, lo, hi);
+    }
+    return lerpFloat(fadeFloat(w), face[0], face[1]);
+}
+
+float sampleNoiseStackPair(const DoublePerlinNoise *noise, int i, float sum,
+    double x, double y, double z)
+{
+    const PerlinNoise *a = noise->octA.octaves + i;
+    const PerlinNoise *b = noise->octB.octaves + i;
+    double fa = a->lacunarity, fb = b->lacunarity * (337.0 / 331.0);
+    float amplitude = (float)(a->amplitude * noise->amplitude);
+    sum += amplitude * perlinFloat(a, x*fa, y*fa, z*fa);
+    sum += amplitude * perlinFloat(b, x*fb, y*fb, z*fb);
+    return sum;
+}
+
+double sampleNoiseStack(const DoublePerlinNoise *noise, double x, double y, double z)
+{
+    float sum = 0;
+    for (int i = 0; i < noise->octA.octcnt; ++i)
+        sum = sampleNoiseStackPair(noise, i, sum, x, y, z);
+    return sum;
+}
+
+void perlinInit(PerlinNoise *__restrict noise, uint64_t *__restrict seed)
 {
     int i = 0;
     //memset(noise, 0, sizeof(*noise));
@@ -76,7 +102,7 @@ void perlinInit(PerlinNoise *noise, uint64_t *seed)
     noise->t2 = d2*d2*d2 * (d2 * (d2*6.0-15.0) + 10.0);
 }
 
-void xPerlinInit(PerlinNoise *noise, Xoroshiro *xr)
+void xPerlinInit(PerlinNoise *__restrict noise, Xoroshiro *__restrict xr)
 {
     int i = 0;
     //memset(noise, 0, sizeof(*noise));
@@ -106,8 +132,9 @@ void xPerlinInit(PerlinNoise *noise, Xoroshiro *xr)
     noise->t2 = d2*d2*d2 * (d2 * (d2*6.0-15.0) + 10.0);
 }
 
-double samplePerlin(const PerlinNoise *noise, double d1, double d2, double d3,
-        double yamp, double ymax)
+ATTR(hot, always_inline)
+static inline double samplePerlinInternal(const PerlinNoise *noise, double d1, double d2, double d3,
+        double yamp, double ymax, double yshift)
 {
     uint8_t h1, h2, h3;
     double t1, t2, t3;
@@ -144,7 +171,7 @@ double samplePerlin(const PerlinNoise *noise, double d1, double d2, double d3,
     if (yamp)
     {
         double yclamp = ymax >= 0.0 && ymax < d2 ? ymax : d2;
-        d2 -= floor(yclamp / yamp) * yamp;
+        d2 -= floor(yclamp / yamp + yshift) * yamp;
     }
 
     const uint8_t *idx = noise->d;
@@ -207,6 +234,18 @@ double samplePerlin(const PerlinNoise *noise, double d1, double d2, double d3,
     return lerp(t3, l1, l5);
 }
 
+double samplePerlin(const PerlinNoise *noise, double d1, double d2, double d3,
+        double yamp, double ymax)
+{
+    return samplePerlinInternal(noise, d1, d2, d3, yamp, ymax, 0.0);
+}
+
+double samplePerlin117(const PerlinNoise *noise, double d1, double d2, double d3,
+        double yamp, double ymax)
+{
+    return samplePerlinInternal(noise, d1, d2, d3, yamp, ymax, (double)1.0e-7f);
+}
+
 static
 void samplePerlinBeta17Terrain(const PerlinNoise *noise, double *v,
         double d1, double d3, double yLacAmp)
@@ -258,13 +297,13 @@ void samplePerlinBeta17Terrain(const PerlinNoise *noise, double *v,
         if (yi == 0 || i2 != genFlag)
         {
             genFlag = i2;
-            int a1 = idx[i1]   + i2;
-            int b1 = idx[i1+1] + i2;
+            uint8_t a1 = idx[i1]   + i2;
+            uint8_t b1 = idx[i1+1] + i2;
 
-            int a2 = idx[a1]   + i3;
-            int a3 = idx[a1+1] + i3;
-            int b2 = idx[b1]   + i3;
-            int b3 = idx[b1+1] + i3;
+            uint8_t a2 = idx[a1]   + i3;
+            uint8_t a3 = idx[a1+1] + i3;
+            uint8_t b2 = idx[b1]   + i3;
+            uint8_t b3 = idx[b1+1] + i3;
 
             double m1 = indexedLerp(idx[a2],   d1,   d2,   d3);
             double l2 = indexedLerp(idx[b2],   d1-1, d2,   d3);
@@ -336,7 +375,7 @@ void octaveInit(OctaveNoise *noise, uint64_t *seed, PerlinNoise *octaves,
     int i;
     int end = omin+len-1;
     double persist = 1.0 / ((1LL << len) - 1.0);
-    double lacuna = pow(2.0, end);
+    double lacuna = ldexp(1.0, end);
 
     if (len < 1 || end > 0)
     {
@@ -377,7 +416,7 @@ void xOctaveLegacyInit(OctaveNoise *noise, Xoroshiro *xr, PerlinNoise *octaves, 
     int i;
     int end = omin+len-1;
     double persist = 1.0 / ((1LL << len) - 1.0);
-    double lacuna = pow(2.0, end);
+    double lacuna = ldexp(1.0, end);
 
     if (len < 1 || end > 0)
     {
@@ -527,22 +566,6 @@ double sampleOctave(const OctaveNoise *noise, double x, double y, double z)
     return v;
 }
 
-double sampleOctave2D(const OctaveNoise *noise, double x, double z)
-{
-    double v = 0;
-    int i;
-    for (i = 0; i < noise->octcnt; i++)
-    {
-        PerlinNoise *p = noise->octaves + i;
-        double lf = p->lacunarity;
-        double ax = maintainPrecision(x * lf);
-        double az = maintainPrecision(z * lf);
-        double pv = samplePerlin(p, ax, 0, az, 0, 0);
-        v += p->amplitude * pv;
-    }
-    return v;
-}
-
 double sampleOctaveBeta17Biome(const OctaveNoise *noise, double x, double z)
 {
     double v = 0;
@@ -586,17 +609,6 @@ void doublePerlinInit(DoublePerlinNoise *noise, uint64_t *seed,
     octaveInit(&noise->octB, seed, octavesB, omin, len);
 }
 
-/**
- * Sets up a DoublePerlinNoise generator (MC 1.18+).
- * @noise:      Object to be initialized
- * @xr:         Xoroshiro random object
- * @octaves:    Octaves buffer, size has to be 2x (# non-zeros in amplitudes)
- * @amplitudes: Octave amplitude, needs at least one non-zero
- * @omin:       First octave
- * @len:        Length of amplitudes array
- * @nmax:       Number of octaves available in buffer (can be <=0 to ignore)
- * @return Number of octaves used (see octaves buffer size).
- */
 int xDoublePerlinInit(DoublePerlinNoise *noise, Xoroshiro *xr,
         PerlinNoise *octaves, const double *amplitudes, int omin, int len, int nmax)
 {
@@ -631,13 +643,5 @@ double sampleDoublePerlin(const DoublePerlinNoise *noise,
     v += sampleOctave(&noise->octA, x, y, z);
     v += sampleOctave(&noise->octB, x*f, y*f, z*f);
 
-    return v * noise->amplitude;
-}
-
-double sampleDoublePerlin2D(const DoublePerlinNoise *noise, double x, double z)
-{
-    const double f = 337.0 / 331.0;
-    double v = sampleOctave2D(&noise->octA, x, z);
-    v += sampleOctave2D(&noise->octB, x*f, z*f);
     return v * noise->amplitude;
 }

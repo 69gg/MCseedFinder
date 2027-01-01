@@ -82,6 +82,9 @@ struct McJigsawWorkspace {
 typedef struct McJigsawWorkspace McJigsawEnvironment;
 
 /* The extractor emits shared arrays once, in descending release order. */
+#include "generated/village_26_4_1.inc"
+#include "generated/village_26_4.inc"
+#include "generated/village_26_3.inc"
 #include "generated/village_26_2.inc"
 #include "generated/village_1_21_11.inc"
 #include "generated/village_1_21_4.inc"
@@ -778,6 +781,9 @@ source_connector_done:
 const McJigsawData *mcjigsaw_village_data(const char *version)
 {
     static const McJigsawData *const datasets[] = {
+        &MCJIGSAW_VILLAGE_DATA_26_4_1,
+        &MCJIGSAW_VILLAGE_DATA_26_4,
+        &MCJIGSAW_VILLAGE_DATA_26_3,
         &MCJIGSAW_VILLAGE_DATA_26_2,
         &MCJIGSAW_VILLAGE_DATA_1_21_11,
         &MCJIGSAW_VILLAGE_DATA_1_21_4,

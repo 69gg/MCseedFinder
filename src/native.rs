@@ -170,7 +170,7 @@ unsafe extern "C" {
     fn mcseed_spawn_origin_radius(version_id: c_int, radius: *mut c_uint) -> c_int;
     fn mcseed_first_end_gateway_exit(context: *mut RawContext, exit: *mut RawHit) -> c_int;
     fn mcseed_end_gateway_gpu_margin(version_id: c_int, radius: *mut c_uint) -> c_int;
-    fn mcseed_gpu_spawn_config(version_id: c_int, config: *mut GpuSpawnConfig) -> c_int;
+    fn mcseed_spawn_search_config(version_id: c_int, config: *mut GpuSpawnConfig) -> c_int;
     fn mcseed_gpu_biome_bounds(
         version_id: c_int,
         biome_ids: *const c_int,
@@ -1141,7 +1141,7 @@ pub(crate) fn gpu_biome_bounds(version: Version, targets: &[BiomeInfo]) -> Optio
 
 pub(crate) fn gpu_spawn_config(version: Version) -> Result<Option<GpuSpawnConfig>> {
     let mut config = GpuSpawnConfig::default();
-    match unsafe { mcseed_gpu_spawn_config(version.id, &mut config) } {
+    match unsafe { mcseed_spawn_search_config(version.id, &mut config) } {
         1 => {
             if !matches!(
                 config.algorithm,
@@ -1392,13 +1392,14 @@ mod tests {
     use super::{
         GPU_SPAWN_MAX_PERLINS, GpuCandidate, GpuPairPredicate, GpuPredicate, GpuSpawnConfig,
         GpuSpawnNoise, GpuSpawnPerlin, GpuStructureConfig, NativeContext, PieceAccuracy,
-        biome_by_name, biomes, end_gateway_gpu_margin, gpu_spawn_config, piece_selector, pieces,
-        spawn_origin_radius, spawn_refinement_radius, structure_by_name, structures,
+        biome_by_name, biomes, end_gateway_gpu_margin, gpu_biome_bounds, gpu_spawn_config,
+        gpu_structure_config, piece_selector, pieces, spawn_origin_radius, spawn_refinement_radius,
+        structure_by_name, structures,
     };
     use crate::domain::Dimension;
 
     #[test]
-    fn registries_include_26_2_additions_and_all_structure_families() {
+    fn registries_include_26_4_additions_and_all_structure_families() {
         let sulfur =
             biome_by_name(Version::default(), "minecraft:sulfur-caves").expect("硫磺洞穴应受支持");
         assert_eq!(sulfur.name, "sulfur_caves");
@@ -1407,8 +1408,56 @@ mod tests {
         let fossil =
             structure_by_name(Version::default(), "nether_fossil").expect("下界化石应受支持");
         assert_eq!(fossil.dimension, Dimension::Nether);
-        assert_eq!(structures(Version::default()).expect("结构列表").len(), 22);
+        assert_eq!(structures(Version::default()).expect("结构列表").len(), 23);
         assert!(biomes(Version::default()).expect("生物群系列表").len() > 50);
+    }
+
+    #[test]
+    fn climate_bounds_preserve_cave_advantages_and_open_edges() {
+        for name in ["26.3", "26.4", "26.4.1"] {
+            let version = Version::resolve(name).unwrap();
+            let bounds = |biome| {
+                let target = biome_by_name(version, biome).unwrap();
+                assert_eq!(target.dimension, Dimension::Overworld);
+                gpu_biome_bounds(version, &[target]).expect("GPU 应能预筛该群系")
+            };
+            let forest = bounds("dappled_forest");
+            assert!(forest.min_p[0] <= -4500 && forest.max_p[0] >= -1500);
+            assert_eq!(forest.max_p[4], i32::MAX);
+            let sulfur = bounds("sulfur_caves");
+            assert_eq!(sulfur.min_p[4], i32::MIN);
+            assert!((-3500..0).contains(&sulfur.max_p[4]));
+            if name != "26.3" {
+                let ice = bounds("ice_caves");
+                assert_eq!(ice.max_p[4], i32::MAX);
+                assert!(ice.min_p[4] <= 0 && ice.min_p[4] > i32::MIN);
+                assert!(ice.max_p[0] >= 500 && ice.max_p[0] < 10000);
+            }
+            let dark = bounds("deep_dark");
+            assert!((-3750..10000).contains(&dark.max_p[3]));
+        }
+    }
+
+    #[test]
+    fn camps_use_random_spread_and_biome_validation() {
+        for name in ["26.3", "26.4", "26.4.1"] {
+            let version = Version::resolve(name).unwrap();
+            let camp = structure_by_name(version, "abandoned_camp").unwrap();
+            assert_eq!(camp.dimension, Dimension::Overworld);
+            let config = gpu_structure_config(version, camp.id).unwrap().unwrap();
+            assert_eq!(
+                (config.salt, config.region_size, config.chunk_range),
+                (91231127, 37, 29)
+            );
+            let mut context = NativeContext::new(version).unwrap();
+            context.set_seed(0);
+            let scan = context
+                .find_structure(camp.id, -32, 0, 2048, 1, true)
+                .unwrap();
+            assert_eq!(scan.found, 1);
+            let hit = &scan.hits[0].position;
+            assert_eq!((hit.x, hit.z), (-848, -1728));
+        }
     }
 
     #[test]
@@ -1452,7 +1501,7 @@ mod tests {
                 assert_eq!(biome_by_name(v, &spawn.biome).unwrap().id, spawn.biome_id);
                 if v.gpu_spawn && seed == 1 {
                     let expected = match v.name {
-                        "26.2" | "1.21.11" | "1.21.4" => (160, 160),
+                        "26.4.1" | "26.4" | "26.3" | "26.2" | "1.21.11" | "1.21.4" => (160, 160),
                         _ => (112, 176),
                     };
                     assert_eq!((spawn.position.x, spawn.position.z), expected, "{}", v.name);
@@ -1471,6 +1520,24 @@ mod tests {
         assert_eq!(std::mem::size_of::<GpuSpawnNoise>(), 24);
         assert_eq!(std::mem::size_of::<GpuSpawnPerlin>(), 56);
         assert_eq!(std::mem::size_of::<GpuSpawnConfig>(), 2_984);
+    }
+
+    #[test]
+    fn spawn_target_maxima_become_exclusive_in_26_4() {
+        for (name, expected_x) in [("26.3", -104), ("26.4", 104), ("26.4.1", 104)] {
+            let version = Version::resolve(name).unwrap();
+            let config = gpu_spawn_config(version).unwrap().unwrap();
+            assert_eq!(config.targets[4], [0, 0]);
+            assert_eq!(
+                config.targets[5][1],
+                if name == "26.3" { -1600 } else { -1601 }
+            );
+            let mut context = NativeContext::new(version).unwrap();
+            context.set_seed(1443);
+            let pos = context.estimated_spawn().unwrap();
+            assert_eq!(pos, context.estimated_spawn_reference().unwrap());
+            assert_eq!((pos.x, pos.z), (expected_x, -24), "{name}");
+        }
     }
 
     #[test]
@@ -1668,7 +1735,8 @@ mod tests {
 
     #[test]
     fn seed_zero_matches_known_26_2_regression_values() {
-        let mut context = NativeContext::new(Version::default()).expect("生成器");
+        let version = Version::resolve("26.2").unwrap();
+        let mut context = NativeContext::new(version).expect("生成器");
         context.set_seed(0);
         let spawn = context.spawn().expect("出生点");
         assert_eq!(
@@ -1677,7 +1745,7 @@ mod tests {
         );
         assert_eq!(spawn.biome, "forest");
 
-        let village = structure_by_name(Version::default(), "village").expect("村庄注册项");
+        let village = structure_by_name(version, "village").expect("村庄注册项");
         let village_scan = context
             .find_structure(village.id, -32, 0, 1_024, 1, true)
             .expect("村庄扫描");
@@ -1733,8 +1801,7 @@ mod tests {
         assert_eq!((portal.position.x, portal.position.z), (-196, -1728));
         assert_eq!(portal.eye_mask, Some(0x030));
 
-        let fossil =
-            structure_by_name(Version::default(), "nether_fossil").expect("下界化石注册项");
+        let fossil = structure_by_name(version, "nether_fossil").expect("下界化石注册项");
         let fossil_scan = context
             .find_structure(fossil.id, -4, 0, 512, 1, true)
             .expect("下界化石扫描");

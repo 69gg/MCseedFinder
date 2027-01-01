@@ -3,7 +3,7 @@ r"""Extract village Jigsaw metadata offline. Only run this on trusted official J
 
 To regenerate the checked-in tables with a JDK (17 or newer):
   python3 tools/extract_jigsaw.py --sources /path/to/sources --output native/generated \
-      --version 26.2 1.21.11 1.21.4 1.21.1 1.20.6 1.20.1 1.19.4 1.18.2 1.16.5
+      --version 26.4.1 26.4 26.3 26.2 1.21.11 1.21.4 1.21.1 1.20.6 1.20.1 1.19.4 1.18.2 1.16.5
 
 Each VERSION/.artifacts directory supplies client.jar. For 1.18.2 and 1.16.5
 the extractor also executes server.jar in a temporary directory. The latter
@@ -273,11 +273,15 @@ def read_template(archive: zipfile.ZipFile, location: str, projection: str) -> E
     for palette_index, palette in enumerate(palettes):
         states: dict[int, tuple[str, str]] = {}
         for state_id, raw_state in enumerate(palette):
-            state = require_dict(raw_state, f"{path}.palette[{palette_index}][{state_id}]")
-            if state.get("Name") != "minecraft:jigsaw":
+            context = f"{path}.palette[{palette_index}][{state_id}]"
+            state = require_dict(raw_state, context)
+            # 26.3 renamed both block-state fields. Reject unknown schemas
+            # instead of silently producing a village without connectors.
+            name = require_str(state.get("id", state.get("Name")), f"{context}.id")
+            if name != "minecraft:jigsaw":
                 continue
-            properties = require_dict(state.get("Properties"), f"{path}.palette[{palette_index}][{state_id}].Properties")
-            orientation = require_str(properties.get("orientation"), f"{path}.palette[{palette_index}][{state_id}].orientation")
+            properties = require_dict(state.get("properties", state.get("Properties")), f"{context}.properties")
+            orientation = require_str(properties.get("orientation"), f"{context}.orientation")
             states[state_id] = orientation_parts(orientation, path)
         jigsaw_states.append(states)
     if any(states != jigsaw_states[0] for states in jigsaw_states[1:]):

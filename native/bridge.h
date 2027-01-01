@@ -52,6 +52,8 @@ int32_t mcseed_spawn_from_estimate(
     int32_t *biome_id
 );
 
+/** Shared CPU/device profile, with version-specific inclusive integer targets. */
+int32_t mcseed_spawn_search_config(int32_t version_id, McSeedGpuSpawnConfig *config);
 /** Fast spawn estimate used by the conservative two-stage GPU prefilter. */
 int32_t mcseed_estimated_spawn(McSeedContext *context, McSeedHit *spawn);
 /** Slow reference path used to verify optimized spawn estimation. */

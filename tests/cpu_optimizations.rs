@@ -113,7 +113,7 @@ impl Drop for Context {
 
 fn cases(mut check: impl FnMut(Raw, i32, u64)) {
     let versions = unsafe { mcseed_version_count() };
-    assert_eq!(versions, 12);
+    assert_eq!(versions, 15);
     for version in 0..versions {
         let ctx =
             Context(NonNull::new(unsafe { mcseed_context_create_for_version(version) }).unwrap());
@@ -239,6 +239,8 @@ fn biome_columns_match_get_biome_at() {
             c"pale_garden",
             c"deep_dark",
             c"sulfur_caves",
+            c"dappled_forest",
+            c"ice_caves",
         ]
         .map(|name| unsafe { mcseed_biome_id_from_name(version, name.as_ptr()) });
         let selectors: Vec<_> = ids
@@ -258,7 +260,52 @@ fn biome_columns_match_get_biome_at() {
                     radius: 5,
                     ..area
                 },
-                &[ids.to_vec()],
+                &[ids.into_iter().filter(|&id| id >= 0).collect()],
+            );
+        }
+    });
+}
+
+#[test]
+fn new_forest_and_cave_filters_keep_exact_witnesses() {
+    let versions = [c"26.4.1", c"26.4", c"26.3"];
+    version_cases(&versions, |ctx, version, index| {
+        let ice_cave_cases = [
+            (1, c"ice_caves", -414, -16, -2046),
+            // 26.4 的两处单精度边界样本，来自 xpple/cubiomes#59。
+            (20, c"sulfur_caves", -62, -14, -238),
+            (6, c"ice_caves", -1258, -14, 902),
+        ];
+        for (seed, name, x, y, z) in [
+            (1, c"dappled_forest", 402, 64, -1374),
+            (0, c"sulfur_caves", -1374, -16, -2046),
+        ]
+        .into_iter()
+        .chain(
+            ice_cave_cases
+                .into_iter()
+                .filter(|_| versions[index] != c"26.3"),
+        ) {
+            unsafe { mcseed_context_set_seed(ctx, seed) };
+            let id = unsafe { mcseed_biome_id_from_name(version, name.as_ptr()) };
+            let point = Area {
+                dim: 0,
+                x,
+                z,
+                radius: 0,
+                low: y,
+                high: y,
+            };
+            assert_eq!(scan(ctx, point, &[id], 1, &mut []), 1, "{name:?} {seed}");
+            compare_area(
+                ctx,
+                Area {
+                    radius: 37,
+                    low: y - 8,
+                    high: y + 8,
+                    ..point
+                },
+                &[vec![id]],
             );
         }
     });
@@ -482,7 +529,7 @@ fn surface_planes_cover_every_horizontal_interval() {
             paint(rest, &bounds[1..], &mut cells[i * stride..(i + 1) * stride]);
         }
     }
-    for table in ["18", "192", "19", "20", "21wd", "215", "262"] {
+    for table in ["18", "192", "19", "20", "21wd", "215", "262", "263", "264"] {
         let path = format!(
             "{}/vendor/cubiomes/tables/btree{table}.h",
             env!("CARGO_MANIFEST_DIR")
@@ -516,6 +563,9 @@ fn surface_planes_cover_every_horizontal_interval() {
         let mut edges: [Vec<i32>; 5] = std::array::from_fn(|_| Vec::new());
         for (_, bounds) in &leaves {
             for (axis, &(lo, hi)) in edges.iter_mut().zip(bounds) {
+                if table == "264" {
+                    assert!(lo < hi, "26.4 的水平区间不含右端点");
+                }
                 axis.extend([lo, hi]);
             }
         }
@@ -556,7 +606,8 @@ fn sample_seed(index: usize) -> u64 {
 }
 
 const MODERN: &[&CStr] = &[
-    c"26.2", c"1.21.11", c"1.21.4", c"1.21.1", c"1.20.6", c"1.20.1", c"1.19.4", c"1.18.2",
+    c"26.4.1", c"26.4", c"26.3", c"26.2", c"1.21.11", c"1.21.4", c"1.21.1", c"1.20.6", c"1.20.1",
+    c"1.19.4", c"1.18.2",
 ];
 
 fn check_spawn(ctx: Raw, version: i32, seed: u64) {
@@ -621,6 +672,42 @@ fn gateway_exits_match_linked_gateway_pos() {
             assert_eq!(got, expected, "version={version} seed={seed}");
         }
     });
+}
+
+#[test]
+fn far_end_city_is_available_after_the_overflow_rings_disappear() {
+    version_cases(
+        &[c"26.2", c"26.3", c"26.4", c"26.4.1"],
+        |ctx, version, index| {
+            let (mut city, mut got) = (Hit::default(), Hit::default());
+            let (mut count, mut stopped) = (0, 0);
+            unsafe {
+                mcseed_context_set_seed(ctx, 0);
+                let expected = mcseed_end_city_reference(ctx, 1200, 2, &mut city);
+                assert_eq!(expected, i32::from(index > 0), "version={version}");
+                assert_eq!((city.x, city.z), (384096, 656));
+                assert_eq!(
+                    mcseed_find_structure(
+                        ctx,
+                        city.id,
+                        city.x,
+                        city.z,
+                        0,
+                        1,
+                        &mut got,
+                        1,
+                        &mut count,
+                        &mut stopped
+                    ),
+                    0
+                );
+                assert_eq!(count, expected as u64);
+                if count != 0 {
+                    assert_eq!(city, got);
+                }
+            }
+        },
+    );
 }
 
 #[test]

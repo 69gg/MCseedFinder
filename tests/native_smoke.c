@@ -3,6 +3,8 @@
 #include "gpu/placement.h"
 #include "jigsaw.h"
 #include "tables/btree262.h"
+#include "tables/btree263.h"
+#include "tables/btree264.h"
 #include "version.h"
 
 #include <assert.h>
@@ -24,21 +26,15 @@ typedef struct PlacementCase {
     int32_t cubiomes_type;
 } PlacementCase;
 
-enum {
-    MCSEED_TEST_CUSTOM_PLACEMENT = -1,
-};
-
-static void assert_btree262_indices_are_in_bounds(void)
+static void assert_tree_indices(const uint64_t *nodes, size_t node_count, size_t parameter_count,
+    const uint32_t *steps, size_t step_count, int order)
 {
-    const size_t node_count = sizeof(btree262_nodes) / sizeof(btree262_nodes[0]);
-    const size_t parameter_count = sizeof(btree262_param) / sizeof(btree262_param[0]);
-    size_t node_index;
-    assert(btree262_order == 6);
-    assert(sizeof(btree262_steps) / sizeof(btree262_steps[0]) == 6);
-    assert(btree262_steps[5] == 0);
     assert(parameter_count <= UINT8_MAX);
-    for (node_index = 0; node_index < node_count; node_index++) {
-        uint64_t node = btree262_nodes[node_index];
+    assert(steps[step_count - 1] == 0);
+    for (size_t i = 1; i < step_count; ++i)
+        assert(steps[i-1] == steps[i] * order + 1);
+    for (size_t node_index = 0; node_index < node_count; node_index++) {
+        uint64_t node = nodes[node_index];
         int dimension;
         for (dimension = 0; dimension < 6; dimension++) {
             uint8_t parameter_index = (uint8_t)(node >> (dimension * 8));
@@ -46,6 +42,52 @@ static void assert_btree262_indices_are_in_bounds(void)
         }
         if ((node >> 56) != UINT8_MAX)
             assert((node >> 48) < node_count);
+    }
+}
+
+static void assert_climate_witnesses(int32_t version_id)
+{
+    /* First seven rows reproduce the float-sensitive samples from
+     * xpple/cubiomes#59. The last two also exercise the 26.3 tree. */
+    static const struct {
+        int mc, seed, x, y, z;
+        int32_t biome;
+    } samples[] = {
+        {MC_26_4, 5, -1594, 258, 1682, plains},
+        {MC_26_4, 16, 618, 258, -182, old_growth_birch_forest},
+        {MC_26_4, 17, -474, 258, 498, forest},
+        {MC_26_4, 8, -202, 258, 366, river},
+        {MC_26_4, 9, -18, 258, 1346, stony_shore},
+        {MC_26_4, 20, -62, -14, -238, sulfur_caves},
+        {MC_26_4, 6, -1258, -14, 902, ice_caves},
+        {MC_26_3, 1, 402, 64, -1374, dappled_forest},
+        {MC_26_3, 0, -1374, -16, -2046, sulfur_caves},
+    };
+    static const int axes[] = {
+        NP_TEMPERATURE, NP_HUMIDITY, NP_CONTINENTALNESS, NP_EROSION, NP_WEIRDNESS
+    };
+    Generator g;
+    setupGenerator(&g, mcseed_version_at(version_id)->mc, 0);
+    for (size_t i = 0; i < sizeof(samples) / sizeof(*samples); ++i) {
+        if (g.mc < samples[i].mc)
+            continue;
+        const int x = samples[i].x, y = samples[i].y, z = samples[i].z;
+        const int32_t biome = samples[i].biome;
+        applySeed(&g, DIM_OVERWORLD, samples[i].seed);
+        if (samples[i].mc == MC_26_4)
+            assert(getBiomeAt(&g, 1, x, y, z) == biome);
+        assert(getBiomeAt(&g, 4, x >> 2, y >> 2, z >> 2) == biome);
+        McSeedGpuBiomeBounds bounds;
+        int active = mcseed_gpu_biome_bounds(version_id, &biome, 1, &bounds);
+        if (biome == sulfur_caves || biome == ice_caves || biome == dappled_forest)
+            assert(active);
+        if (active) {
+            int64_t np[NP_MAX];
+            sampleBiomeNoise(&g.bn, np, x >> 2, y >> 2, z >> 2, NULL,
+                SAMPLE_SPAWN_ESTIMATE | SAMPLE_NO_BIOME);
+            for (int j = 0; j < MCSEED_GPU_BIOME_AXES; ++j)
+                assert(bounds.min_p[j] <= np[axes[j]] && np[axes[j]] <= bounds.max_p[j]);
+        }
     }
 }
 
@@ -63,7 +105,7 @@ static void assert_gpu_placements_match_cubiomes(int32_t version_id)
         {"monument", Monument},
         {"ocean_ruin", Ocean_Ruin},
         {"fortress", Fortress},
-        {"nether_fossil", MCSEED_TEST_CUSTOM_PLACEMENT},
+        {"nether_fossil", Nether_Fossil},
         {"end_city", End_City},
         {"buried_treasure", Treasure},
         {"bastion_remnant", Bastion},
@@ -72,6 +114,7 @@ static void assert_gpu_placements_match_cubiomes(int32_t version_id)
         {"ancient_city", Ancient_City},
         {"trail_ruins", Trail_Ruins},
         {"trial_chambers", Trial_Chambers},
+        {"abandoned_camp", Abandoned_Camp},
         {"ruined_portal_nether", Ruined_Portal_N},
     };
     static const uint64_t SEEDS[] = {
@@ -108,7 +151,6 @@ static void assert_gpu_placements_match_cubiomes(int32_t version_id)
     for (case_index = 0; case_index < sizeof(CASES) / sizeof(CASES[0]); case_index++) {
         const PlacementCase *placement_case = &CASES[case_index];
         McSeedGpuStructureConfig gpu_config;
-        StructureConfig feature_config = {0};
         int32_t structure_id = mcseed_structure_id_from_name(version_id, placement_case->name);
         int saw_valid = 0;
         int saw_invalid = 0;
@@ -116,11 +158,12 @@ static void assert_gpu_placements_match_cubiomes(int32_t version_id)
         if (structure_id < 0)
             continue;
         assert(mcseed_structure_gpu_config(version_id, structure_id, &gpu_config) == 1);
+        if (placement_case->cubiomes_type == Abandoned_Camp) {
+            assert(gpu_config.kind == MCSEED_GPU_PLACEMENT_FEATURE);
+            assert(gpu_config.salt == 91231127 && gpu_config.region_size == 37);
+            assert(gpu_config.chunk_range == 29);
+        }
         tested_count++;
-        feature_config.salt = gpu_config.salt;
-        feature_config.regionSize = (int8_t)gpu_config.region_size;
-        feature_config.chunkRange = (int8_t)gpu_config.chunk_range;
-
         for (seed_index = 0; seed_index < sizeof(SEEDS) / sizeof(SEEDS[0]); seed_index++) {
             int32_t region_z;
             for (region_z = -8; region_z <= 8; region_z++) {
@@ -135,25 +178,14 @@ static void assert_gpu_placements_match_cubiomes(int32_t version_id)
                         region_z,
                         &gpu_position
                     );
-                    int cubiomes_valid;
-                    if (placement_case->cubiomes_type == MCSEED_TEST_CUSTOM_PLACEMENT) {
-                        cubiomes_position = getFeaturePos(
-                            feature_config,
-                            SEEDS[seed_index],
-                            region_x,
-                            region_z
-                        );
-                        cubiomes_valid = 1;
-                    } else {
-                        cubiomes_valid = getStructurePos(
-                            placement_case->cubiomes_type,
-                            version->mc,
-                            SEEDS[seed_index],
-                            region_x,
-                            region_z,
-                            &cubiomes_position
-                        );
-                    }
+                    int cubiomes_valid = getStructurePos(
+                        placement_case->cubiomes_type,
+                        version->mc,
+                        SEEDS[seed_index],
+                        region_x,
+                        region_z,
+                        &cubiomes_position
+                    );
                     assert(gpu_valid == cubiomes_valid);
                     assert(gpu_position.x == cubiomes_position.x);
                     assert(gpu_position.z == cubiomes_position.z);
@@ -174,6 +206,46 @@ static void assert_gpu_placements_match_cubiomes(int32_t version_id)
             assert(saw_invalid);
     }
     assert(tested_count == accelerated_count);
+}
+
+static void assert_fossil_and_camp_biomes(Generator *g)
+{
+    for (int seed = 0; seed < 3; seed++) {
+        applySeed(g, DIM_NETHER, seed);
+        for (int z = -5; z <= 5; ++z) {
+            for (int x = -5; x <= 5; ++x) {
+                Pos p;
+                assert(getStructurePos(Nether_Fossil, g->mc, seed, x, z, &p));
+                assert(p.x == x * 32 && p.z == z * 32);
+                /* Reproduce the original MCSeed Finder adapter. */
+                int biome = getBiomeAt(g, 4, x * 8 + 2, 33 >> 2, z * 8 + 2);
+                assert(isViableStructurePos(Nether_Fossil, g, p.x, p.z, 0) ==
+                       (biome == soul_sand_valley));
+            }
+        }
+        if (g->mc < MC_26_3)
+            continue;
+        applySeed(g, DIM_OVERWORLD, seed);
+        for (int z = -5; z <= 5; ++z) {
+            for (int x = -5; x <= 5; ++x) {
+                Pos p;
+                StructureVariant sv;
+                assert(getStructurePos(Abandoned_Camp, g->mc, seed, x, z, &p));
+                assert(getVariant(&sv, Abandoned_Camp, g->mc, seed, p.x, p.z, -1));
+                /* Rotate the far corner of the starting tent around its origin. */
+                int width = sv.start == 3 || sv.start == 8 ? 6 : 8;
+                int dx = width - 1, dz = 7;
+                for (int turn = 0; turn < sv.rotation; ++turn) {
+                    int t = dx;
+                    dx = -dz;
+                    dz = t;
+                }
+                int biome = getBiomeAt(g, 4, (2*p.x + dx) / 2 >> 2, 320 >> 2, (2*p.z + dz) / 2 >> 2);
+                assert(isViableStructurePos(Abandoned_Camp, g, p.x, p.z, 0) ==
+                       isViableFeatureBiome(g->mc, Abandoned_Camp, biome));
+            }
+        }
+    }
 }
 
 static void assert_first_end_gateway_anchor_is_conservative(int32_t version_id)
@@ -208,7 +280,7 @@ static void assert_first_end_gateway_anchor_is_conservative(int32_t version_id)
         int64_t dz;
 
         applySeed(&generator, DIM_END, SEEDS[seed_index]);
-        initSurfaceNoise(&surface_noise, DIM_END, SEEDS[seed_index]);
+        initSurfaceNoise(&surface_noise, DIM_END, SEEDS[seed_index], version->mc);
         getFixedEndGateways(version->mc, SEEDS[seed_index], gateways);
         expected = getLinkedGatewayPos(
             &generator.en,
@@ -252,7 +324,7 @@ static void assert_end_gateway_ray_and_empty_island_regressions(void)
         Pos chunk;
         Pos linked;
         setEndSeed(&end_noise, MC_26_2, seed);
-        initSurfaceNoise(&surface_noise, DIM_END, seed);
+        initSurfaceNoise(&surface_noise, DIM_END, seed, MC_26_2);
         getFixedEndGateways(MC_26_2, seed, gateways);
         assert(gateways[0].x == CASES[case_index].source.x);
         assert(gateways[0].z == CASES[case_index].source.z);
@@ -315,9 +387,10 @@ static uint64_t brute_force_strongholds(
     StrongholdIter iterator;
     uint64_t found = 0;
     int index;
-    setupGenerator(&generator, MC_26_2, 0);
+    const int mc = mcseed_version_at(mcseed_default_version_id())->mc;
+    setupGenerator(&generator, mc, 0);
     applySeed(&generator, DIM_OVERWORLD, seed);
-    initFirstStronghold(&iterator, MC_26_2, seed);
+    initFirstStronghold(&iterator, mc, seed);
     for (index = 0; index < MCSEED_MAX_STRONGHOLDS; index++) {
         if (nextStronghold(&iterator, &generator) <= 0)
             break;
@@ -390,7 +463,7 @@ static void assert_pruned_stronghold_scan_matches_brute_force(int32_t stronghold
     mcseed_context_destroy(context);
 }
 
-static void assert_village_centers_match_cubiomes_variant(void)
+static void assert_village_centers_match_cubiomes_variant(const McSeedVersion *version)
 {
     static const int BIOMES[MCJIGSAW_STYLE_COUNT] = {
         plains,
@@ -399,12 +472,23 @@ static void assert_village_centers_match_cubiomes_variant(void)
         snowy_tundra,
         taiga,
     };
-    const McJigsawData *data = mcjigsaw_village_data("26.2");
+    const McJigsawData *data = mcjigsaw_village_data(version->name);
     McJigsawWorkspace *workspace = mcjigsaw_workspace_create();
     McJigsawPiece pieces[MCJIGSAW_PIECE_CAPACITY];
     int style;
     int sample;
     assert(data != NULL);
+    assert(!strcmp(data->version, version->name));
+    assert(data->connector_count == 1904 && data->element_count == 492);
+    assert(data->pool_count == 63 && data->pool_entry_count == 649);
+    /* The official snowy shepherd connector spelling changed in 26.4. */
+    size_t i = 0;
+    while (i < data->element_count && strcmp(data->elements[i].name,
+            "village/snowy/houses/snowy_shepherds_house_1"))
+        ++i;
+    assert(i < data->element_count);
+    const McJigsawConnectorData *door = data->connectors + data->elements[i].connector_offset;
+    assert(!strcmp(door->name, version->mc >= MC_26_4 ? "building_entrance" : "buidling_entrance"));
     assert(workspace != NULL);
 
     for (style = 0; style < MCJIGSAW_STYLE_COUNT; style++) {
@@ -418,7 +502,7 @@ static void assert_village_centers_match_cubiomes_variant(void)
             assert(getVariant(
                 &variant,
                 Village,
-                MC_26_2,
+                version->mc,
                 seed,
                 x,
                 z,
@@ -540,7 +624,7 @@ static void assert_version_worldgen(int32_t version_id)
 
     assert(context && version && stronghold > 0);
     assert(mcseed_version_id_from_name(version->name) == version_id);
-    assert(mcseed_gpu_spawn_config(version_id, &spawn_config) == (version->mc >= MC_1_18));
+    assert(mcseed_spawn_search_config(version_id, &spawn_config) == (version->mc >= MC_1_18));
     assert(spawn_config.algorithm == (uint32_t)version->gpu_spawn_algorithm);
     assert(mcseed_spawn_refinement_radius(version_id, &radius) == (version->mc >= MC_1_13));
     assert(mcseed_spawn_origin_radius(version_id, &radius) == (version->mc >= MC_1_13));
@@ -550,8 +634,17 @@ static void assert_version_worldgen(int32_t version_id)
            (version->mc >= MC_1_16_1));
     assert((mcseed_structure_id_from_name(version_id, "minecraft:ocean_monument") > 0) ==
            (version->mc >= MC_1_8));
+    if (version->mc >= MC_26_2) {
+        assert_climate_witnesses(version_id);
+        assert_village_centers_match_cubiomes_variant(version);
+        const int *limits = getBiomeParaLimits(version->mc, sulfur_caves);
+        assert(limits && limits[4] == -1900 && limits[5] == 5500);
+        assert(limits[6] == 4500 && limits[11] == -8500);
+    }
     assert_village_provider(context, version_id);
     setupGenerator(&generator, version->mc, 0);
+    if (generator.mc >= MC_1_16_1)
+        assert_fossil_and_camp_biomes(&generator);
     for (int seed = -1; seed <= 1; seed++) {
         mcseed_context_set_seed(context, seed);
         applySeed(&generator, DIM_OVERWORLD, seed);
@@ -619,9 +712,15 @@ int main(void)
     uint32_t spawn_refinement_radius;
     uint32_t spawn_origin_radius;
 
-    assert_btree262_indices_are_in_bounds();
-    assert(mcseed_version_count() == 12);
-    assert(strcmp(mcseed_version_at(version_id)->name, "26.2") == 0);
+#define CHECK_TREE(tree) assert_tree_indices(tree##_nodes, \
+    sizeof(tree##_nodes) / sizeof(*tree##_nodes), sizeof(tree##_param) / sizeof(*tree##_param), \
+    tree##_steps, sizeof(tree##_steps) / sizeof(*tree##_steps), tree##_order)
+    CHECK_TREE(btree262);
+    CHECK_TREE(btree263);
+    CHECK_TREE(btree264);
+#undef CHECK_TREE
+    assert(mcseed_version_count() == 15);
+    assert(strcmp(mcseed_version_at(version_id)->name, "26.4.1") == 0);
     int32_t early = mcseed_version_id_from_name("1.20.1");
     int32_t late = mcseed_version_id_from_name("1.20.6");
     assert(early != late);
@@ -638,9 +737,8 @@ int main(void)
             assert_first_end_gateway_anchor_is_conservative(id);
     }
     assert_end_gateway_ray_and_empty_island_regressions();
-    assert_village_centers_match_cubiomes_variant();
     assert(mcseed_biome_count(version_id) > 50);
-    assert(mcseed_structure_count(version_id) == 22);
+    assert(mcseed_structure_count(version_id) == 23);
     assert(mcseed_piece_count(version_id) > 500);
     assert(mcseed_biome_id_from_name(version_id, "sulfur_caves") >= 0);
     forest_id = mcseed_biome_id_from_name(version_id, "forest");
@@ -756,7 +854,7 @@ int main(void)
         assert(strcmp(portal.name, "stronghold/portal_room") == 0);
         assert(portal.parent_x == -204 && portal.parent_z == -1692);
         assert(portal.x == -196 && portal.y == INT32_MIN && portal.z == -1728);
-        assert(portal.eye_mask == 0x030);
+        assert(portal.eye_mask == 0);
     }
 
     {
@@ -831,3 +929,17 @@ int main(void)
     puts("native ASan/UBSan smoke test passed");
     return 0;
 }
+
+/* The standalone Clang sanitizer driver still lists the pre-split source
+ * files. Supply the new dependencies of finders.c in its test unit. */
+#if defined(__clang__)
+#if __has_feature(address_sanitizer)
+#include "xrms.c"
+#include "sin.c"
+#include "features/abandoned_camp.c"
+#include "features/end_city.c"
+#include "features/fortress.c"
+#include "features/mineshaft.c"
+#include "features/ocean_ruin.c"
+#endif
+#endif

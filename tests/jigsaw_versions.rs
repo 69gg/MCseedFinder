@@ -3,8 +3,9 @@ use std::process::{Command, Output};
 
 use serde_json::{Value, json};
 
-const VERSIONS: [&str; 9] = [
+const VERSIONS: [&str; 12] = [
     "1.16.5", "1.18.2", "1.19.4", "1.20.1", "1.20.6", "1.21.1", "1.21.4", "1.21.11", "26.2",
+    "26.3", "26.4", "26.4.1",
 ];
 const CAMEL: &str = "village/desert/camel_spawn";
 const PROFESSIONS: [(&str, &str); 13] = [
