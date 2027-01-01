@@ -571,15 +571,26 @@ fn append_grouped_cross_dimension_pairs(
     else {
         return;
     };
-    let start = pairs.len();
-    pairs.extend(
-        eligible
-            .into_iter()
-            .filter(|right| right.config_offset != pivot.config_offset)
-            .map(|right| make_pair(pivot, right))
-            .filter(|pair| pair_is_selective(configs, pair)),
-    );
-    pairs[start..].sort_by_key(|pair| pair_density_score(configs, pair));
+    let mut grouped = eligible
+        .into_iter()
+        .filter(|right| right.config_offset != pivot.config_offset)
+        .map(|right| make_pair(pivot, right))
+        .filter(|pair| pair_is_selective(configs, pair))
+        .collect::<Vec<_>>();
+    // Sharing one pivot for every right side implies each individual
+    // same-anchor pair, including those whose cheaper scan was reversed.
+    // Offsets uniquely identify the predicates in this plan.
+    pairs.retain(|pair| {
+        !grouped.iter().any(|group| {
+            let left = pair.left_config_offset;
+            let right = pair.right_config_offset;
+            group.left_coordinate_shift & GPU_PAIR_SHIFT_MASK == 0
+                && ((left == group.left_config_offset && right == group.right_config_offset)
+                    || (right == group.left_config_offset && left == group.right_config_offset))
+        })
+    });
+    grouped.sort_by_key(|pair| pair_density_score(configs, pair));
+    pairs.extend(grouped);
 }
 
 fn config_density(configs: &[GpuStructureConfig], offset: u32, count: u32) -> u128 {
@@ -946,59 +957,46 @@ impl SearchAccelerator {
         }
     }
 
-    pub fn estimate_spawns(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<GpuCandidate>> {
-        match self {
-            Self::Gpu { backend, .. } => backend.estimate_spawns(candidates),
-            Self::Cpu(_) => bail!(
+    /// Keep estimates resident until the matching coarse kernel has consumed them.
+    /// No indices requests an outer scan. Inner indices refer to the last outer batch.
+    pub fn spawn_filter(
+        &mut self,
+        candidates: &mut [GpuCandidate],
+        indices: Option<&[u32]>,
+        matches: &mut Vec<u8>,
+    ) -> Result<()> {
+        let Self::Gpu {
+            backend,
+            outer_coarse_backend: Some(outer),
+            coarse_backend: Some(inner),
+            ..
+        } = self
+        else {
+            bail!(
                 "{}",
                 tr(
-                    "internal error: CPU search invoked GPU spawn estimator",
-                    "内部错误：CPU 搜索调用了 GPU 出生点估算",
+                    "GPU spawn pipeline is unavailable",
+                    "GPU 出生点流水线不可用"
                 )
-            ),
-        }
+            );
+        };
+        let plan = if indices.is_some() { inner } else { outer };
+        backend.spawn_filter(plan, candidates, indices, matches)
     }
 
-    pub fn estimate_spawn_outer(
+    pub fn filter_pre_spawn(
         &mut self,
         candidates: &[GpuCandidate],
-    ) -> Result<Vec<GpuCandidate>> {
+        matches: &mut Vec<u8>,
+    ) -> Result<()> {
         match self {
-            Self::Gpu { backend, .. } => backend.estimate_spawn_outer(candidates),
-            Self::Cpu(_) => bail!(
-                "{}",
-                tr(
-                    "internal error: CPU search invoked GPU outer spawn estimator",
-                    "内部错误：CPU 搜索调用了 GPU 外层出生点估算",
-                )
-            ),
-        }
-    }
-
-    pub fn refine_spawn_estimates(
-        &mut self,
-        candidates: &[GpuCandidate],
-        state_indices: &[u32],
-    ) -> Result<Vec<GpuCandidate>> {
-        match self {
-            Self::Gpu { backend, .. } => backend.refine_spawn_estimates(candidates, state_indices),
-            Self::Cpu(_) => bail!(
-                "{}",
-                tr(
-                    "internal error: CPU search invoked GPU inner spawn refiner",
-                    "内部错误：CPU 搜索调用了 GPU 内层出生点细化",
-                )
-            ),
-        }
-    }
-
-    pub fn filter_pre_spawn(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<u8>> {
-        match self {
-            Self::Gpu { backend, plan, .. } if !plan.needs_spawn() => backend.filter(candidates),
+            Self::Gpu { backend, plan, .. } if !plan.needs_spawn() => {
+                backend.filter_into(candidates, matches)
+            }
             Self::Gpu {
                 pre_spawn_backend: Some(backend),
                 ..
-            } => backend.filter(candidates),
+            } => backend.filter_into(candidates, matches),
             Self::Gpu { .. } => bail!(
                 "{}",
                 tr(
@@ -1016,12 +1014,16 @@ impl SearchAccelerator {
         }
     }
 
-    pub fn filter_coarse(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<u8>> {
+    pub fn filter_coarse(
+        &mut self,
+        candidates: &[GpuCandidate],
+        matches: &mut Vec<u8>,
+    ) -> Result<()> {
         match self {
             Self::Gpu {
                 coarse_backend: Some(backend),
                 ..
-            } => backend.filter(candidates),
+            } => backend.filter_into(candidates, matches),
             Self::Gpu { .. } => bail!(
                 "{}",
                 tr(
@@ -1039,32 +1041,9 @@ impl SearchAccelerator {
         }
     }
 
-    pub fn filter_outer_coarse(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<u8>> {
+    pub fn filter(&mut self, candidates: &[GpuCandidate], matches: &mut Vec<u8>) -> Result<()> {
         match self {
-            Self::Gpu {
-                outer_coarse_backend: Some(backend),
-                ..
-            } => backend.filter(candidates),
-            Self::Gpu { .. } => bail!(
-                "{}",
-                tr(
-                    "internal error: current GPU plan has no outer spawn coarse filter stage",
-                    "内部错误：当前 GPU 计划没有外层出生点粗筛阶段",
-                )
-            ),
-            Self::Cpu(_) => bail!(
-                "{}",
-                tr(
-                    "internal error: CPU search invoked GPU outer spawn coarse filter",
-                    "内部错误：CPU 搜索调用了 GPU 外层出生点粗筛",
-                )
-            ),
-        }
-    }
-
-    pub fn filter(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<u8>> {
-        match self {
-            Self::Gpu { backend, .. } => backend.filter(candidates),
+            Self::Gpu { backend, .. } => backend.filter_into(candidates, matches),
             Self::Cpu(_) => bail!(
                 "{}",
                 tr(
@@ -1130,6 +1109,17 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> c_int;
+    fn mcseed_gpu_spawn_filter(
+        context: *mut RawBackendContext,
+        plan: *const RawBackendContext,
+        candidates: *mut GpuCandidate,
+        state_indices: *const u32,
+        candidate_count: usize,
+        matches: *mut u8,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> c_int;
+    #[cfg(test)]
     fn mcseed_gpu_estimate_spawns(
         context: *mut RawBackendContext,
         candidates: *const GpuCandidate,
@@ -1138,6 +1128,7 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> c_int;
+    #[cfg(test)]
     fn mcseed_gpu_estimate_spawn_outer(
         context: *mut RawBackendContext,
         candidates: *const GpuCandidate,
@@ -1146,6 +1137,7 @@ unsafe extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> c_int;
+    #[cfg(test)]
     fn mcseed_gpu_refine_cached_spawn_estimates(
         context: *mut RawBackendContext,
         candidates: *const GpuCandidate,
@@ -1265,8 +1257,8 @@ impl BackendContext {
         self.spawn_estimator
     }
 
-    fn filter(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<u8>> {
-        let mut matches = vec![0; candidates.len()];
+    fn filter_into(&mut self, candidates: &[GpuCandidate], matches: &mut Vec<u8>) -> Result<()> {
+        matches.resize(candidates.len(), 0);
         let mut error = error_buffer();
         let status = unsafe {
             mcseed_gpu_filter(
@@ -1279,6 +1271,50 @@ impl BackendContext {
             )
         };
         ensure_backend_status(status, &error, tr("run GPU prefilter", "执行 GPU 预筛选"))?;
+        Self::validate_mask(matches)
+    }
+
+    fn spawn_filter(
+        &mut self,
+        plan: &Self,
+        candidates: &mut [GpuCandidate],
+        indices: Option<&[u32]>,
+        matches: &mut Vec<u8>,
+    ) -> Result<()> {
+        if indices.is_some_and(|slots| slots.len() != candidates.len()) {
+            bail!(
+                "{}",
+                tr(
+                    "GPU spawn state index count mismatch",
+                    "GPU 出生点状态索引数量不一致"
+                )
+            );
+        }
+        matches.resize(candidates.len(), 0);
+        let mut error = error_buffer();
+        // Both contexts are created on the same device. All copies and kernels
+        // finish before the FFI call returns, including the pageable fallback.
+        let status = unsafe {
+            mcseed_gpu_spawn_filter(
+                self.raw.as_ptr(),
+                plan.raw.as_ptr(),
+                candidates.as_mut_ptr(),
+                indices.map_or(std::ptr::null(), <[u32]>::as_ptr),
+                candidates.len(),
+                matches.as_mut_ptr(),
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        ensure_backend_status(
+            status,
+            &error,
+            tr("run GPU spawn filter", "执行 GPU 出生点筛选"),
+        )?;
+        Self::validate_mask(matches)
+    }
+
+    fn validate_mask(matches: &[u8]) -> Result<()> {
         if matches.iter().any(|value| *value > 1) {
             bail!(
                 "{}",
@@ -1288,6 +1324,15 @@ impl BackendContext {
                 )
             );
         }
+        Ok(())
+    }
+}
+
+#[cfg(all(test, any(feature = "cuda", feature = "rocm")))]
+impl BackendContext {
+    fn filter(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<u8>> {
+        let mut matches = Vec::new();
+        self.filter_into(candidates, &mut matches)?;
         Ok(matches)
     }
 
@@ -1471,46 +1516,28 @@ impl BackendContext {
         false
     }
 
-    fn filter(&mut self, _candidates: &[GpuCandidate]) -> Result<Vec<u8>> {
+    fn filter_into(&mut self, _candidates: &[GpuCandidate], _matches: &mut Vec<u8>) -> Result<()> {
         bail!(
             "{}",
             tr(
                 "this binary does not include a GPU backend",
-                "当前二进制未包含 GPU 后端",
+                "当前二进制未包含 GPU 后端"
             )
         )
     }
 
-    fn estimate_spawns(&mut self, _candidates: &[GpuCandidate]) -> Result<Vec<GpuCandidate>> {
-        bail!(
-            "{}",
-            tr(
-                "this binary does not include a GPU backend",
-                "当前二进制未包含 GPU 后端",
-            )
-        )
-    }
-
-    fn estimate_spawn_outer(&mut self, _candidates: &[GpuCandidate]) -> Result<Vec<GpuCandidate>> {
-        bail!(
-            "{}",
-            tr(
-                "this binary does not include a GPU backend",
-                "当前二进制未包含 GPU 后端",
-            )
-        )
-    }
-
-    fn refine_spawn_estimates(
+    fn spawn_filter(
         &mut self,
-        _candidates: &[GpuCandidate],
-        _state_indices: &[u32],
-    ) -> Result<Vec<GpuCandidate>> {
+        _plan: &Self,
+        _candidates: &mut [GpuCandidate],
+        _indices: Option<&[u32]>,
+        _matches: &mut Vec<u8>,
+    ) -> Result<()> {
         bail!(
             "{}",
             tr(
                 "this binary does not include a GPU backend",
-                "当前二进制未包含 GPU 后端",
+                "当前二进制未包含 GPU 后端"
             )
         )
     }
@@ -1853,7 +1880,7 @@ mod tests {
             .collect::<Vec<_>>();
         outer_radii.sort_unstable();
         assert_eq!(outer_radii, [284, 284, 749, 749, 1_149]);
-        assert_eq!(plan.outer_pair_predicates.len(), 8);
+        assert_eq!(plan.outer_pair_predicates.len(), 6);
         assert!(plan.outer_pair_predicates.iter().all(|predicate| {
             predicate.left_coordinate_shift & (GPU_PAIR_ANCHOR_SPAWN | GPU_PAIR_ANCHOR_NETHER_SPAWN)
                 != 0
@@ -1873,14 +1900,14 @@ mod tests {
         pre_spawn_radii.sort_unstable();
         assert_eq!(pre_spawn_radii, [540, 540, 2_797, 2_797, 3_197]);
         assert!(plan.has_pre_spawn_stage());
-        assert_eq!(plan.pair_predicates.len(), 8);
+        assert_eq!(plan.pair_predicates.len(), 6);
         let pair_scores = plan
             .pair_predicates
             .iter()
             .map(|predicate| pair_density_score(&plan.configs, predicate))
             .collect::<Vec<_>>();
         assert!(
-            pair_scores[..4]
+            pair_scores[..2]
                 .windows(2)
                 .all(|window| window[0] <= window[1])
         );
@@ -1890,10 +1917,7 @@ mod tests {
             .map(|predicate| predicate.anchor_radius)
             .collect::<Vec<_>>();
         anchor_radii.sort_unstable();
-        assert_eq!(
-            anchor_radii,
-            [340, 2_697, 2_697, 2_697, 2_697, 2_697, 2_697, 2_697,]
-        );
+        assert_eq!(anchor_radii, [340, 2_697, 2_697, 2_697, 2_697, 2_697]);
         assert_eq!(
             plan.pair_predicates
                 .iter()
@@ -1981,9 +2005,9 @@ mod tests {
         let filter = CompiledFilter::compile(Version::default(), specifications)
             .expect("跨维共址条件应可编译");
         let plan = GpuPlan::compile(&filter).expect("跨维共址 GPU 计划");
-        assert_eq!(plan.pair_predicates.len(), 8);
+        assert_eq!(plan.pair_predicates.len(), 6);
         assert!(
-            plan.pair_predicates[4..]
+            plan.pair_predicates[2..]
                 .iter()
                 .all(|predicate| predicate.left_coordinate_shift & GPU_PAIR_GROUPED != 0)
         );
@@ -2034,7 +2058,7 @@ mod tests {
         let filter = CompiledFilter::compile(Version::default(), specifications)
             .expect("外层共锚条件应可编译");
         let plan = GpuPlan::compile(&filter).expect("外层共锚 GPU 计划");
-        assert_eq!(plan.outer_pair_predicates.len(), 5);
+        assert_eq!(plan.outer_pair_predicates.len(), 4);
 
         let mut native = NativeContext::new(Version::default()).expect("原生上下文");
         let mut exact_candidates = Vec::new();
@@ -2412,13 +2436,60 @@ mod tests {
     }
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
-    fn assert_gpu_spawn_estimator_matches_cpu(version: Version, start: i64, end: i64) {
-        let Ok(device_count) = BackendContext::device_count() else {
-            return;
-        };
-        if device_count == 0 {
+    #[test]
+    fn compiled_gpu_fused_filters_preserve_slots_and_partial_batches() {
+        if !matches!(BackendContext::device_count(), Ok(1..)) {
             return;
         }
+        let filter = filter_from_structure("village:128");
+        let plan = GpuPlan::compile(&filter).unwrap();
+        let config = gpu_spawn_config(filter.version).unwrap().unwrap();
+        let mut backend = BackendContext::create_with_spawn(
+            0,
+            &plan.configs,
+            &plan.predicates,
+            &[],
+            Some(&config),
+        )
+        .unwrap();
+        // Exercise the global plan path and an uneven split between streams.
+        let many = vec![plan.predicates[0]; 129];
+        let large = BackendContext::create(0, &plan.configs, &many, &[]).unwrap();
+        let coarse = plan.coarse_predicates.as_ref().unwrap();
+        let small = BackendContext::create(0, &plan.configs, coarse, &[]).unwrap();
+        let mut mask = Vec::new();
+        for count in [5, 8193, 257, 0] {
+            let mut batch: Vec<_> = (0..count)
+                .map(|i| GpuCandidate {
+                    seed: (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+                    ..Default::default()
+                })
+                .collect();
+            backend
+                .spawn_filter(&large, &mut batch, None, &mut mask)
+                .unwrap();
+            assert_eq!(
+                mask,
+                gpu_reference_filter(&batch, &plan.configs, &plan.predicates)
+            );
+            let mut slots: Vec<u32> = (0..count).rev().step_by(3).collect();
+            let mut compact: Vec<_> = slots.iter().map(|i| batch[*i as usize]).collect();
+            // Missing and stale entries must regenerate the correct seed.
+            if slots.len() >= 2 {
+                slots[0] = u32::MAX;
+                slots[1] += 1;
+            }
+            let full = backend.estimate_spawns(&compact).unwrap();
+            backend
+                .spawn_filter(&small, &mut compact, Some(&slots), &mut mask)
+                .unwrap();
+            assert_eq!(compact, full);
+            assert_eq!(mask, gpu_reference_filter(&full, &plan.configs, coarse));
+        }
+    }
+
+    #[cfg(any(feature = "cuda", feature = "rocm"))]
+    fn assert_gpu_spawn_estimator_matches_cpu(version: Version, start: i64, end: i64) {
         let specs = conditions_from_flags(&[], &[], &["village:128".into()], &[], &[]).unwrap();
         let filter = CompiledFilter::compile(version, specs).unwrap();
         let plan = GpuPlan::compile(&filter).expect("GPU 计划");
@@ -2471,6 +2542,14 @@ mod tests {
         for ((candidate, outer), estimate) in candidates.iter().zip(outer).zip(actual) {
             native.set_seed(candidate.seed as i64);
             let expected = native.estimated_spawn().expect("CPU 出生点估算");
+            let reference = native
+                .estimated_spawn_reference()
+                .expect("CPU 原始出生点估算");
+            assert_eq!(
+                expected, reference,
+                "{} seed {} 的 CPU 优化估算与参考算法不一致",
+                version.name, candidate.seed as i64
+            );
             assert_eq!(
                 (estimate.spawn_x, estimate.spawn_z),
                 (expected.x, expected.z),
@@ -2499,6 +2578,9 @@ mod tests {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn compiled_gpu_spawn_estimator_matches_cpu_when_available() {
+        if !matches!(BackendContext::device_count(), Ok(1..)) {
+            return;
+        }
         for version in Version::all().into_iter().filter(|v| v.gpu_spawn) {
             assert_gpu_spawn_estimator_matches_cpu(version, -128, 128);
         }

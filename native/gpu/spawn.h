@@ -5,6 +5,7 @@
 
 #include <math.h>
 #include <stdint.h>
+#include <string.h>
 
 #if !defined(__CUDACC__) && !defined(__HIPCC__)
 #error "GPU spawn estimation must be compiled by CUDA or HIP"
@@ -31,7 +32,6 @@ typedef struct McSeedGpuPerlinNoise {
     uint8_t permutation[257];
     uint8_t y_section;
     double x_offset;
-    double y_offset;
     double z_offset;
     double amplitude;
     double lacunarity;
@@ -39,7 +39,16 @@ typedef struct McSeedGpuPerlinNoise {
     double y_smooth;
 } McSeedGpuPerlinNoise;
 
-static_assert(sizeof(McSeedGpuPerlinNoise) == 320, "GPU Perlin layout changed");
+// A stride of 78 rather than 80 words spreads parallel permutation
+// initialization across 16 banks instead of two on 32-bank hardware.
+static_assert(sizeof(McSeedGpuPerlinNoise) == 312, "GPU Perlin layout changed");
+static_assert((int)MCSEED_GPU_SPAWN_MAX_PERLINS <= MCSEED_GPU_SPAWN_OUTER_THREADS,
+    "each Perlin must have an initialization lane");
+
+typedef struct McSeedGpuSpawnWinner {
+    McSeedGpuCandidate candidate;
+    uint64_t fitness;
+} McSeedGpuSpawnWinner;
 
 MCSEED_GPU_DEVICE_INLINE uint64_t mcseed_gpu_rotate_left_u64(
     uint64_t value,
@@ -136,7 +145,7 @@ MCSEED_GPU_DEVICE_INLINE void mcseed_gpu_initialize_perlin(
     perlin_random.hi = perlin_hi ^ specification->octave_seed_xor_hi;
 
     noise->x_offset = mcseed_gpu_xoroshiro_next_double(&perlin_random) * 256.0;
-    noise->y_offset = mcseed_gpu_xoroshiro_next_double(&perlin_random) * 256.0;
+    const double y_offset = mcseed_gpu_xoroshiro_next_double(&perlin_random) * 256.0;
     noise->z_offset = mcseed_gpu_xoroshiro_next_double(&perlin_random) * 256.0;
     noise->amplitude = specification->amplitude;
     noise->lacunarity = specification->lacunarity;
@@ -151,8 +160,8 @@ MCSEED_GPU_DEVICE_INLINE void mcseed_gpu_initialize_perlin(
     }
     noise->permutation[256] = noise->permutation[0];
     {
-        const double section = floor(noise->y_offset);
-        const double fraction = noise->y_offset - section;
+        const double section = floor(y_offset);
+        const double fraction = y_offset - section;
         noise->y_section = (uint8_t)(int32_t)section;
         noise->y_fraction = fraction;
         noise->y_smooth = fraction * fraction * fraction *
@@ -167,24 +176,12 @@ MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_gradient(
     double z
 )
 {
-    switch (index & 15) {
-    case 0: return x + y;
-    case 1: return -x + y;
-    case 2: return x - y;
-    case 3: return -x - y;
-    case 4: return x + z;
-    case 5: return -x + z;
-    case 6: return x - z;
-    case 7: return -x - z;
-    case 8: return y + z;
-    case 9: return -y + z;
-    case 10: return y - z;
-    case 11: return -y - z;
-    case 12: return x + y;
-    case 13: return -y + z;
-    case 14: return -x + y;
-    default: return -y - z;
-    }
+    // The two repeated XY gradients are 12 -> 0 and 14 -> 1.
+    const unsigned h = index & 15U;
+    const unsigned g = (h & 13U) == 12U ? (h >> 1) & 1U : h;
+    const double u = g < 8 ? x : y;
+    const double v = g < 4 ? y : z;
+    return ((g & 1U) ? -u : u) + ((g & 2U) ? -v : v);
 }
 
 MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_lerp(
@@ -196,18 +193,14 @@ MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_lerp(
     return from + part * (to - from);
 }
 
-MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_sample_perlin(
+MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_perlin_lattice(
     const McSeedGpuPerlinNoise *noise,
-    double x,
-    double y,
-    double z
+    double x, double y, double z, uint8_t y_section, double y_smooth
 )
 {
     uint8_t x_section;
-    uint8_t y_section;
     uint8_t z_section;
     double x_smooth;
-    double y_smooth;
     double z_smooth;
     const uint8_t *permutation = noise->permutation;
     uint8_t x0;
@@ -224,17 +217,6 @@ MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_sample_perlin(
     double l6;
     double l7;
     double l8;
-
-    if (y == 0.0) {
-        y = noise->y_fraction;
-        y_section = noise->y_section;
-        y_smooth = noise->y_smooth;
-    } else {
-        const double section = floor(y + noise->y_offset);
-        y = y + noise->y_offset - section;
-        y_section = (uint8_t)(int32_t)section;
-        y_smooth = y * y * y * (y * (y * 6.0 - 15.0) + 10.0);
-    }
 
     x += noise->x_offset;
     z += noise->z_offset;
@@ -287,6 +269,29 @@ MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_sample_perlin(
     return mcseed_gpu_lerp(z_smooth, l1, l5);
 }
 
+MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_sample_perlin_y0(
+    const McSeedGpuPerlinNoise *noise, double x, double z
+)
+{
+    return mcseed_gpu_perlin_lattice(
+        noise, x, noise->y_fraction, z, noise->y_section, noise->y_smooth
+    );
+}
+
+MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_sample_perlin(
+    const McSeedGpuPerlinNoise *noise, double x, double y, double z
+)
+{
+    // Only shift_z uses this path. The original offset in [0, 256)
+    // is exactly representable as its integer section plus its fraction.
+    const double offset = (double)noise->y_section + noise->y_fraction;
+    const double section = floor(y + offset);
+    y = y + offset - section;
+    const double smooth = y * y * y * (y * (y * 6.0 - 15.0) + 10.0);
+    return mcseed_gpu_perlin_lattice(noise, x, y, z, (uint8_t)(int32_t)section, smooth);
+}
+
+template<bool YZero>
 MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_sample_octaves(
     const McSeedGpuPerlinNoise *perlins,
     uint32_t offset,
@@ -301,17 +306,15 @@ MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_sample_octaves(
     for (index = 0; index < count; index++) {
         const McSeedGpuPerlinNoise *perlin = &perlins[offset + index];
         const double lacunarity = perlin->lacunarity;
-        const double sampled = mcseed_gpu_sample_perlin(
-            perlin,
-            x * lacunarity,
-            y * lacunarity,
-            z * lacunarity
-        );
+        const double sampled = YZero
+            ? mcseed_gpu_sample_perlin_y0(perlin, x * lacunarity, z * lacunarity)
+            : mcseed_gpu_sample_perlin(perlin, x * lacunarity, y * lacunarity, z * lacunarity);
         value += perlin->amplitude * sampled;
     }
     return value;
 }
 
+template<bool YZero>
 MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_sample_double_perlin(
     const McSeedGpuSpawnNoise *noise,
     const McSeedGpuPerlinNoise *perlins,
@@ -321,7 +324,7 @@ MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_sample_double_perlin(
 )
 {
     const double second_scale = 337.0 / 331.0;
-    double value = mcseed_gpu_sample_octaves(
+    double value = mcseed_gpu_sample_octaves<YZero>(
         perlins,
         noise->octave_a_offset,
         noise->octave_a_count,
@@ -329,7 +332,7 @@ MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_sample_double_perlin(
         y,
         z
     );
-    value += mcseed_gpu_sample_octaves(
+    value += mcseed_gpu_sample_octaves<YZero>(
         perlins,
         noise->octave_b_offset,
         noise->octave_b_count,
@@ -385,9 +388,9 @@ MCSEED_GPU_DEVICE_INLINE void mcseed_gpu_sample_spawn_shift(
 {
     const McSeedGpuSpawnNoise *shift = &config->noises[0];
     sample->shifted_x = quart_x +
-        mcseed_gpu_sample_double_perlin(shift, perlins, quart_x, 0.0, quart_z) * 4.0;
+        mcseed_gpu_sample_double_perlin<true>(shift, perlins, quart_x, 0.0, quart_z) * 4.0;
     sample->shifted_z = quart_z +
-        mcseed_gpu_sample_double_perlin(shift, perlins, quart_z, quart_x, 0.0) * 4.0;
+        mcseed_gpu_sample_double_perlin<false>(shift, perlins, quart_z, quart_x, 0.0) * 4.0;
 }
 
 MCSEED_GPU_DEVICE_INLINE int64_t mcseed_gpu_scaled_spawn_noise(
@@ -397,7 +400,7 @@ MCSEED_GPU_DEVICE_INLINE int64_t mcseed_gpu_scaled_spawn_noise(
     double z
 )
 {
-    const float value = (float)mcseed_gpu_sample_double_perlin(
+    const float value = (float)mcseed_gpu_sample_double_perlin<true>(
         noise, perlins, x, 0.0, z
     );
     return (int64_t)(10000.0F * value);
@@ -417,38 +420,6 @@ MCSEED_GPU_DEVICE_INLINE uint64_t mcseed_gpu_spawn_weirdness_distance(
     first *= first;
     second *= second;
     return first < second ? first : second;
-}
-
-MCSEED_GPU_DEVICE_INLINE uint64_t mcseed_gpu_spawn_fitness_from_sample(
-    const McSeedGpuSpawnConfig *config,
-    const McSeedGpuPerlinNoise *perlins,
-    int32_t x,
-    int32_t z,
-    const McSeedGpuSpawnSample *sample
-)
-{
-    int64_t parameters[5];
-    uint64_t distance = 0;
-    uint32_t index;
-    parameters[0] = mcseed_gpu_scaled_spawn_noise(
-        &config->noises[1], perlins, sample->shifted_x, sample->shifted_z
-    );
-    parameters[1] = mcseed_gpu_scaled_spawn_noise(
-        &config->noises[2], perlins, sample->shifted_x, sample->shifted_z
-    );
-    parameters[2] = sample->continentalness;
-    parameters[3] = mcseed_gpu_scaled_spawn_noise(
-        &config->noises[4], perlins, sample->shifted_x, sample->shifted_z
-    );
-    parameters[4] = 0;
-    for (index = 0; index < 5; index++) {
-        const uint64_t delta = mcseed_gpu_spawn_parameter_distance(
-            parameters[index], config->targets[index]
-        );
-        distance += delta * delta;
-    }
-    distance += mcseed_gpu_spawn_weirdness_distance(config, sample->weirdness);
-    return mcseed_gpu_spawn_origin_bias(config, distance, x, z);
 }
 
 MCSEED_GPU_DEVICE_INLINE uint64_t mcseed_gpu_spawn_fitness(
@@ -485,7 +456,18 @@ MCSEED_GPU_DEVICE_INLINE uint64_t mcseed_gpu_spawn_fitness(
     lower_bound = mcseed_gpu_spawn_origin_bias(config, distance, x, z);
     if (lower_bound >= threshold)
         return UINT64_MAX;
-    return mcseed_gpu_spawn_fitness_from_sample(config, perlins, x, z, &sample);
+    // Both lower-bound contributions are already exact integer distances.
+    for (uint32_t i = 0; i < 4; i++) {
+        if (i == 2)
+            continue;
+        const int64_t value = mcseed_gpu_scaled_spawn_noise(
+            &config->noises[i + 1], perlins, sample.shifted_x, sample.shifted_z
+        );
+        delta = mcseed_gpu_spawn_parameter_distance(value, config->targets[i]);
+        distance += delta * delta;
+    }
+    delta = mcseed_gpu_spawn_parameter_distance(0, config->targets[4]);
+    return mcseed_gpu_spawn_origin_bias(config, distance + delta * delta, x, z);
 }
 
 MCSEED_GPU_DEVICE_INLINE int mcseed_gpu_spawn_result_is_better(
@@ -499,57 +481,74 @@ MCSEED_GPU_DEVICE_INLINE int mcseed_gpu_spawn_result_is_better(
         (candidate_fitness == current_fitness && candidate_rank < current_rank);
 }
 
-MCSEED_GPU_DEVICE_INLINE void mcseed_gpu_search_spawn_offsets(
+struct McSeedGpuBest {
+    unsigned long long fitness;
+    uint32_t rank;
+};
+
+// All lanes participate, including lanes without an offset in a partial tile.
+// Rank zero is the centre, and ties always keep the earliest CPU scan index.
+MCSEED_GPU_DEVICE_INLINE McSeedGpuBest mcseed_gpu_warp_best(McSeedGpuBest best, unsigned stride)
+{
+    for (; stride; stride >>= 1) {
+#if defined(MCSEED_GPU_CUDA)
+        const auto fitness = __shfl_down_sync(0xffffffffu, best.fitness, stride);
+        const auto rank = __shfl_down_sync(0xffffffffu, best.rank, stride);
+#else
+        const auto fitness = __shfl_down(best.fitness, stride);
+        const auto rank = __shfl_down(best.rank, stride);
+#endif
+        if (mcseed_gpu_spawn_result_is_better(fitness, rank, best.fitness, best.rank))
+            best = {fitness, rank};
+    }
+    return best;
+}
+
+MCSEED_GPU_DEVICE_INLINE McSeedGpuBest mcseed_gpu_search_spawn_offsets(
     const McSeedGpuSpawnConfig *config,
     const McSeedGpuPerlinNoise *perlins,
     const McSeedGpuSpawnOffset *offsets,
     uint32_t offset_count,
     int32_t origin_x,
     int32_t origin_z,
-    uint64_t base_fitness,
-    uint64_t *fitness_by_thread,
-    uint32_t *rank_by_thread
+    uint64_t base_fitness
 )
 {
-    const uint32_t thread = threadIdx.x;
-    uint64_t best_fitness = base_fitness;
-    uint32_t best_rank = 0;
-    uint32_t tile;
-    for (tile = 0; tile < offset_count; tile += blockDim.x) {
-        const uint32_t index = tile + thread;
+    // 32 is the minimum supported warp width, not the device's actual width.
+    __shared__ McSeedGpuBest leaders[MCSEED_GPU_SPAWN_BLOCK_THREADS / 32];
+    __shared__ McSeedGpuBest winner;
+    const unsigned width = warpSize;
+    const unsigned lane = threadIdx.x % width;
+    const unsigned warp = threadIdx.x / width;
+    const unsigned warps = blockDim.x / width;
+    McSeedGpuBest best = {base_fitness, 0};
+    for (uint32_t tile = 0; tile < offset_count && best.fitness != 0; tile += blockDim.x) {
+        const uint32_t index = tile + threadIdx.x;
         if (index < offset_count) {
             const int32_t x = origin_x + offsets[index].x;
             const int32_t z = origin_z + offsets[index].z;
             const uint64_t fitness = mcseed_gpu_spawn_fitness(
-                config, perlins, x, z, best_fitness
+                config, perlins, x, z, best.fitness
             );
-            const uint32_t rank = index + 1;
-            if (mcseed_gpu_spawn_result_is_better(
-                    fitness, rank, best_fitness, best_rank
-                )) {
-                best_fitness = fitness;
-                best_rank = rank;
-            }
+            if (fitness < best.fitness)
+                best = {fitness, index + 1};
         }
-        fitness_by_thread[thread] = best_fitness;
-        rank_by_thread[thread] = best_rank;
+        best = mcseed_gpu_warp_best(best, width / 2);
+        if (lane == 0)
+            leaders[warp] = best;
         __syncthreads();
-        for (uint32_t stride = blockDim.x >> 1; stride != 0; stride >>= 1) {
-            if (thread < stride && mcseed_gpu_spawn_result_is_better(
-                    fitness_by_thread[thread + stride],
-                    rank_by_thread[thread + stride],
-                    fitness_by_thread[thread],
-                    rank_by_thread[thread]
-                )) {
-                fitness_by_thread[thread] = fitness_by_thread[thread + stride];
-                rank_by_thread[thread] = rank_by_thread[thread + stride];
-            }
-            __syncthreads();
+        if (warp == 0) {
+            best = lane < warps ? leaders[lane] : McSeedGpuBest{UINT64_MAX, UINT32_MAX};
+            best = mcseed_gpu_warp_best(best, warps / 2);
+            if (lane == 0)
+                winner = best;
         }
-        best_fitness = fitness_by_thread[0];
-        best_rank = rank_by_thread[0];
         __syncthreads();
+        // Separate storage lets the next tile write leaders while slower
+        // waves are still reading the previous winner.
+        best = winner;
     }
+    return best;
 }
 
 enum {
@@ -558,7 +557,21 @@ enum {
     MCSEED_GPU_SPAWN_STAGE_INNER = 2,
 };
 
+MCSEED_GPU_DEVICE_INLINE void mcseed_gpu_copy_perlins(
+    McSeedGpuPerlinNoise *dst, const McSeedGpuPerlinNoise *src, uint32_t count
+)
+{
+    const size_t bytes = count * sizeof(*src);
+    for (size_t i = threadIdx.x * sizeof(uint64_t); i < bytes; i += blockDim.x * sizeof(uint64_t))
+        memcpy((uint8_t *)dst + i, (const uint8_t *)src + i, sizeof(uint64_t));
+}
+
+#if defined(MCSEED_GPU_CUDA)
+// Target three 256-thread blocks per SM without forcing a 64-register limit.
+__global__ static __launch_bounds__(MCSEED_GPU_SPAWN_BLOCK_THREADS, 3)
+#else
 __global__ static __launch_bounds__(MCSEED_GPU_SPAWN_BLOCK_THREADS)
+#endif
 void mcseed_gpu_estimate_spawn_kernel(
     McSeedGpuCandidate *candidates,
     size_t candidate_count,
@@ -574,123 +587,64 @@ void mcseed_gpu_estimate_spawn_kernel(
 )
 {
     __shared__ McSeedGpuPerlinNoise perlins[MCSEED_GPU_SPAWN_MAX_PERLINS];
-    __shared__ uint64_t fitness_by_thread[MCSEED_GPU_SPAWN_BLOCK_THREADS];
-    __shared__ uint32_t rank_by_thread[MCSEED_GPU_SPAWN_BLOCK_THREADS];
-    __shared__ uint64_t best_fitness;
-    __shared__ int32_t origin_x;
-    __shared__ int32_t origin_z;
-    __shared__ uint32_t cached_state;
+    __shared__ uint64_t base_fitness;
     const size_t candidate_index = blockIdx.x;
     const uint32_t thread = threadIdx.x;
-    McSeedGpuCandidate *candidate;
-
     if (candidate_index >= candidate_count)
         return;
-    candidate = &candidates[candidate_index];
-    if (thread == 0) {
-        cached_state = stage == MCSEED_GPU_SPAWN_STAGE_INNER &&
-            state_indices && spawn_states &&
-            state_indices[candidate_index] < spawn_state_count;
-    }
-    __syncthreads();
-    if (cached_state) {
-        const uint32_t state_index = state_indices[candidate_index];
-        const uint64_t *source = (const uint64_t *)(
-            spawn_states + (size_t)state_index * config->perlin_count
+    McSeedGpuCandidate *candidate = &candidates[candidate_index];
+    const bool inner = stage == MCSEED_GPU_SPAWN_STAGE_INNER;
+    int32_t x = inner ? candidate->spawn_x : 0;
+    int32_t z = inner ? candidate->spawn_z : 0;
+    const size_t slot = inner && state_indices ? state_indices[candidate_index] : spawn_state_count;
+    const McSeedGpuSpawnWinner *cached = NULL;
+    if (slot < spawn_state_count) {
+        const auto *winners = (const McSeedGpuSpawnWinner *)(
+            spawn_states + spawn_state_count * config->perlin_count
         );
-        uint64_t *destination = (uint64_t *)perlins;
-        const size_t words =
-            (size_t)config->perlin_count * sizeof(*perlins) / sizeof(*source);
-        size_t index;
-        for (index = thread; index < words; index += blockDim.x)
-            destination[index] = source[index];
-    } else {
-        uint32_t index;
-        for (index = thread; index < config->perlin_count; index += blockDim.x) {
-            mcseed_gpu_initialize_perlin(
-                &perlins[index], &config->perlins[index], candidate->seed
+        if (winners[slot].candidate.seed == candidate->seed &&
+            winners[slot].candidate.spawn_x == x && winners[slot].candidate.spawn_z == z)
+            cached = &winners[slot];
+    }
+    if (cached) {
+        if (cached->fitness != 0)
+            mcseed_gpu_copy_perlins(
+                perlins, spawn_states + slot * config->perlin_count, config->perlin_count
             );
-        }
+        if (thread == 0)
+            base_fitness = cached->fitness;
+    } else {
+        if (thread < config->perlin_count)
+            mcseed_gpu_initialize_perlin(
+                &perlins[thread], &config->perlins[thread], candidate->seed
+            );
+        __syncthreads();
+        if (thread == 0)
+            base_fitness = mcseed_gpu_spawn_fitness(config, perlins, x, z, UINT64_MAX);
     }
     __syncthreads();
 
+    uint64_t fitness = base_fitness;
+    if (!inner) {
+        const auto outer = mcseed_gpu_search_spawn_offsets(
+            config, perlins, outer_offsets, outer_count, x, z, fitness
+        );
+        if (outer.rank != 0) {
+            x = outer_offsets[outer.rank - 1].x;
+            z = outer_offsets[outer.rank - 1].z;
+        }
+        fitness = outer.fitness;
+    }
+    const auto result = mcseed_gpu_search_spawn_offsets(
+        config, perlins, inner_offsets, inner_count, x, z, fitness
+    );
     if (thread == 0) {
-        if (stage == MCSEED_GPU_SPAWN_STAGE_INNER) {
-            origin_x = candidate->spawn_x;
-            origin_z = candidate->spawn_z;
-        } else {
-            origin_x = 0;
-            origin_z = 0;
+        if (result.rank != 0) {
+            x += inner_offsets[result.rank - 1].x;
+            z += inner_offsets[result.rank - 1].z;
         }
-        best_fitness = mcseed_gpu_spawn_fitness(
-            config, perlins, origin_x, origin_z, UINT64_MAX
-        );
-    }
-    __syncthreads();
-
-    if (stage != MCSEED_GPU_SPAWN_STAGE_INNER) {
-        mcseed_gpu_search_spawn_offsets(
-            config,
-            perlins,
-            outer_offsets,
-            outer_count,
-            origin_x,
-            origin_z,
-            best_fitness,
-            fitness_by_thread,
-            rank_by_thread
-        );
-        if (thread == 0) {
-            const uint32_t rank = rank_by_thread[0];
-            best_fitness = fitness_by_thread[0];
-            if (rank != 0) {
-                origin_x = outer_offsets[rank - 1].x;
-                origin_z = outer_offsets[rank - 1].z;
-            }
-        }
-        __syncthreads();
-    }
-
-    if (stage == MCSEED_GPU_SPAWN_STAGE_OUTER && spawn_states &&
-        candidate_index < spawn_state_count) {
-        const uint64_t *source = (const uint64_t *)perlins;
-        uint64_t *destination = (uint64_t *)(
-            spawn_states + candidate_index * config->perlin_count
-        );
-        const size_t words =
-            (size_t)config->perlin_count * sizeof(*perlins) / sizeof(*source);
-        size_t index;
-        for (index = thread; index < words; index += blockDim.x)
-            destination[index] = source[index];
-        __syncthreads();
-    }
-
-    if (stage != MCSEED_GPU_SPAWN_STAGE_OUTER) {
-        mcseed_gpu_search_spawn_offsets(
-            config,
-            perlins,
-            inner_offsets,
-            inner_count,
-            origin_x,
-            origin_z,
-            best_fitness,
-            fitness_by_thread,
-            rank_by_thread
-        );
-        if (thread == 0) {
-            const uint32_t rank = rank_by_thread[0];
-            if (rank != 0) {
-                origin_x += inner_offsets[rank - 1].x;
-                origin_z += inner_offsets[rank - 1].z;
-            }
-            candidate->spawn_x = (origin_x & ~15) + 8;
-            candidate->spawn_z = (origin_z & ~15) + 8;
-        }
-    } else if (thread == 0) {
-        /* Preserve the exact outer winner so the inner stage can resume without
-         * repeating the outer scan. It is also a valid conservative anchor. */
-        candidate->spawn_x = origin_x;
-        candidate->spawn_z = origin_z;
+        candidate->spawn_x = (x & ~15) + 8;
+        candidate->spawn_z = (z & ~15) + 8;
     }
 }
 
@@ -702,72 +656,46 @@ void mcseed_gpu_estimate_spawn_outer_kernel(
     const McSeedGpuSpawnOffset *outer_offsets,
     uint32_t outer_count,
     McSeedGpuPerlinNoise *spawn_states,
-    size_t spawn_state_count
+    size_t spawn_state_count,
+    size_t state_offset
 )
 {
     __shared__ McSeedGpuPerlinNoise perlins[MCSEED_GPU_SPAWN_MAX_PERLINS];
-    __shared__ uint64_t fitness_by_thread[MCSEED_GPU_SPAWN_OUTER_THREADS];
-    __shared__ uint32_t rank_by_thread[MCSEED_GPU_SPAWN_OUTER_THREADS];
-    __shared__ uint64_t best_fitness;
-    __shared__ int32_t origin_x;
-    __shared__ int32_t origin_z;
+    __shared__ uint64_t base_fitness;
     const size_t candidate_index = blockIdx.x;
     const uint32_t thread = threadIdx.x;
-    McSeedGpuCandidate *candidate;
-    uint32_t index;
-
     if (candidate_index >= candidate_count)
         return;
-    candidate = &candidates[candidate_index];
-    for (index = thread; index < config->perlin_count; index += blockDim.x) {
+    McSeedGpuCandidate *candidate = &candidates[candidate_index];
+    if (thread < config->perlin_count)
         mcseed_gpu_initialize_perlin(
-            &perlins[index], &config->perlins[index], candidate->seed
+            &perlins[thread], &config->perlins[thread], candidate->seed
         );
-    }
     __syncthreads();
-
-    if (thread == 0) {
-        origin_x = 0;
-        origin_z = 0;
-        best_fitness = mcseed_gpu_spawn_fitness(
-            config, perlins, 0, 0, UINT64_MAX
-        );
-    }
+    if (thread == 0)
+        base_fitness = mcseed_gpu_spawn_fitness(config, perlins, 0, 0, UINT64_MAX);
     __syncthreads();
-    mcseed_gpu_search_spawn_offsets(
-        config,
-        perlins,
-        outer_offsets,
-        outer_count,
-        origin_x,
-        origin_z,
-        best_fitness,
-        fitness_by_thread,
-        rank_by_thread
+    const auto best = mcseed_gpu_search_spawn_offsets(
+        config, perlins, outer_offsets, outer_count, 0, 0, base_fitness
     );
     if (thread == 0) {
-        const uint32_t rank = rank_by_thread[0];
-        if (rank != 0) {
-            origin_x = outer_offsets[rank - 1].x;
-            origin_z = outer_offsets[rank - 1].z;
-        }
+        candidate->spawn_x = best.rank ? outer_offsets[best.rank - 1].x : 0;
+        candidate->spawn_z = best.rank ? outer_offsets[best.rank - 1].z : 0;
     }
-    __syncthreads();
 
-    if (spawn_states && candidate_index < spawn_state_count) {
-        const uint64_t *source = (const uint64_t *)perlins;
-        uint64_t *destination = (uint64_t *)(
-            spawn_states + candidate_index * config->perlin_count
-        );
-        const size_t words =
-            (size_t)config->perlin_count * sizeof(*perlins) / sizeof(*source);
-        size_t word;
-        for (word = thread; word < words; word += blockDim.x)
-            destination[word] = source[word];
-    }
-    if (thread == 0) {
-        candidate->spawn_x = origin_x;
-        candidate->spawn_z = origin_z;
+    const size_t slot = state_offset + candidate_index;
+    if (spawn_states && slot < spawn_state_count) {
+        // Zero is globally optimal. Only the winner record is needed then.
+        if (best.fitness != 0)
+            mcseed_gpu_copy_perlins(
+                spawn_states + slot * config->perlin_count, perlins, config->perlin_count
+            );
+        if (thread == 0) {
+            auto *winners = (McSeedGpuSpawnWinner *)(
+                spawn_states + spawn_state_count * config->perlin_count
+            );
+            winners[slot] = {*candidate, best.fitness};
+        }
     }
 }
 

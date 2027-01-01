@@ -612,7 +612,7 @@ impl NativeContext {
     }
 
     #[cfg(test)]
-    fn estimated_spawn_reference(&mut self) -> Result<Position> {
+    pub(crate) fn estimated_spawn_reference(&mut self) -> Result<Position> {
         let mut raw_hit = RawHit::default();
         let status = unsafe { mcseed_estimated_spawn_reference(self.raw.as_ptr(), &mut raw_hit) };
         ensure_status(

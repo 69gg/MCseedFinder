@@ -19,7 +19,10 @@ typedef hipStream_t McSeedGpuStream;
 #define mcseed_gpu_set_device hipSetDevice
 #define mcseed_gpu_malloc hipMalloc
 #define mcseed_gpu_free hipFree
+#define mcseed_gpu_host_alloc hipHostMalloc
+#define mcseed_gpu_host_free hipHostFree
 #define mcseed_gpu_memcpy_async hipMemcpyAsync
+#define mcseed_gpu_memcpy hipMemcpy
 #define mcseed_gpu_stream_create hipStreamCreate
 #define mcseed_gpu_stream_destroy hipStreamDestroy
 #define mcseed_gpu_stream_synchronize hipStreamSynchronize
@@ -38,7 +41,10 @@ typedef cudaStream_t McSeedGpuStream;
 #define mcseed_gpu_set_device cudaSetDevice
 #define mcseed_gpu_malloc cudaMalloc
 #define mcseed_gpu_free cudaFree
+#define mcseed_gpu_host_alloc cudaHostAlloc
+#define mcseed_gpu_host_free cudaFreeHost
 #define mcseed_gpu_memcpy_async cudaMemcpyAsync
+#define mcseed_gpu_memcpy cudaMemcpy
 #define mcseed_gpu_stream_create cudaStreamCreate
 #define mcseed_gpu_stream_destroy cudaStreamDestroy
 #define mcseed_gpu_stream_synchronize cudaStreamSynchronize
@@ -54,9 +60,21 @@ typedef cudaStream_t McSeedGpuStream;
 #include "placement.h"
 #include "spawn.h"
 
+enum {
+    MCSEED_GPU_FILTER_THREADS = 256,
+    MCSEED_GPU_PLAN_CACHE_BYTES = 4096,
+    // Two launches only amortize their cost on sizable PCIe transfers.
+    MCSEED_GPU_MIN_TRANSFER_BYTES = 64 * 1024,
+};
+
 typedef struct McSeedGpuContext {
     int32_t device;
     McSeedGpuStream stream;
+    McSeedGpuStream transfer_stream;
+    McSeedGpuCandidate *pinned_candidates;
+    McSeedGpuCandidate *pinned_estimates;
+    uint32_t *pinned_indices;
+    uint8_t *pinned_matches;
     McSeedGpuStructureConfig *configs;
     McSeedGpuPredicate *predicates;
     McSeedGpuPairPredicate *pair_predicates;
@@ -109,10 +127,12 @@ static int mcseed_gpu_check(
     return 0;
 }
 
-__global__ static void mcseed_gpu_prefilter_kernel(
+__global__ static __launch_bounds__(MCSEED_GPU_FILTER_THREADS)
+void mcseed_gpu_prefilter_kernel(
     const McSeedGpuCandidate *candidates,
     size_t candidate_count,
     const McSeedGpuStructureConfig *configs,
+    size_t cached_config_count,
     const McSeedGpuPredicate *predicates,
     size_t predicate_count,
     const McSeedGpuPairPredicate *pair_predicates,
@@ -120,6 +140,23 @@ __global__ static void mcseed_gpu_prefilter_kernel(
     uint8_t *matches
 )
 {
+    // The ABI sizes are multiples of eight, including the config table.
+    extern __shared__ uint64_t plan_storage[];
+    if (cached_config_count) {
+        auto *local_configs = (McSeedGpuStructureConfig *)plan_storage;
+        auto *local_predicates = (McSeedGpuPredicate *)(local_configs + cached_config_count);
+        auto *local_pairs = (McSeedGpuPairPredicate *)(local_predicates + predicate_count);
+        for (size_t i = threadIdx.x; i < cached_config_count; i += blockDim.x)
+            local_configs[i] = configs[i];
+        for (size_t i = threadIdx.x; i < predicate_count; i += blockDim.x)
+            local_predicates[i] = predicates[i];
+        for (size_t i = threadIdx.x; i < pair_predicate_count; i += blockDim.x)
+            local_pairs[i] = pair_predicates[i];
+        __syncthreads();
+        configs = local_configs;
+        predicates = local_predicates;
+        pair_predicates = local_pairs;
+    }
     size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= candidate_count)
         return;
@@ -191,6 +228,12 @@ static void mcseed_gpu_context_cleanup(McSeedGpuContext *context)
     (void)mcseed_gpu_set_device(context->device);
     if (context->stream)
         (void)mcseed_gpu_stream_synchronize(context->stream);
+    if (context->transfer_stream) {
+        (void)mcseed_gpu_stream_synchronize(context->transfer_stream);
+        (void)mcseed_gpu_stream_destroy(context->transfer_stream);
+    }
+    if (context->pinned_candidates)
+        (void)mcseed_gpu_host_free(context->pinned_candidates);
     if (context->candidates)
         (void)mcseed_gpu_free(context->candidates);
     if (context->matches)
@@ -310,36 +353,33 @@ static int mcseed_gpu_prepare_spawn_estimator(
             "allocate GPU inner spawn offsets"
         ) ||
         !mcseed_gpu_check(
-            mcseed_gpu_memcpy_async(
+            mcseed_gpu_memcpy(
                 context->spawn_config,
                 spawn_config,
                 sizeof(*spawn_config),
-                MCSEED_GPU_COPY_HOST_TO_DEVICE,
-                context->stream
+                MCSEED_GPU_COPY_HOST_TO_DEVICE
             ),
             error,
             error_capacity,
             "upload GPU spawn configuration"
         ) ||
         !mcseed_gpu_check(
-            mcseed_gpu_memcpy_async(
+            mcseed_gpu_memcpy(
                 context->outer_spawn_offsets,
                 outer_offsets,
                 outer_count * sizeof(*outer_offsets),
-                MCSEED_GPU_COPY_HOST_TO_DEVICE,
-                context->stream
+                MCSEED_GPU_COPY_HOST_TO_DEVICE
             ),
             error,
             error_capacity,
             "upload GPU outer spawn offsets"
         ) ||
         !mcseed_gpu_check(
-            mcseed_gpu_memcpy_async(
+            mcseed_gpu_memcpy(
                 context->inner_spawn_offsets,
                 inner_offsets,
                 inner_count * sizeof(*inner_offsets),
-                MCSEED_GPU_COPY_HOST_TO_DEVICE,
-                context->stream
+                MCSEED_GPU_COPY_HOST_TO_DEVICE
             ),
             error,
             error_capacity,
@@ -393,6 +433,12 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
             error,
             error_capacity,
             "create GPU stream"
+        ) ||
+        !mcseed_gpu_check(
+            mcseed_gpu_stream_create(&context->transfer_stream),
+            error,
+            error_capacity,
+            "create GPU transfer stream"
         ) ||
         !mcseed_gpu_check(
             mcseed_gpu_malloc((void **)&context->configs, config_count * sizeof(*configs)),
@@ -510,6 +556,10 @@ static int mcseed_gpu_reserve_candidates(
         }
         capacity *= 2;
     }
+    const size_t host_stride = sizeof(*new_candidates) + sizeof(*new_matches) +
+        (context->spawn_config ? sizeof(*new_candidates) + sizeof(*new_state_indices) : 0);
+    if (capacity > SIZE_MAX / host_stride)
+        return 0;
     if (!mcseed_gpu_check(
             mcseed_gpu_malloc((void **)&new_candidates, capacity * sizeof(*new_candidates)),
             error,
@@ -526,7 +576,7 @@ static int mcseed_gpu_reserve_candidates(
         (void)mcseed_gpu_free(new_candidates);
         return 0;
     }
-    if (!mcseed_gpu_check(
+    if (context->spawn_config && !mcseed_gpu_check(
             mcseed_gpu_malloc(
                 (void **)&new_state_indices,
                 capacity * sizeof(*new_state_indices)
@@ -545,6 +595,27 @@ static int mcseed_gpu_reserve_candidates(
         (void)mcseed_gpu_free(context->matches);
     if (context->spawn_state_indices)
         (void)mcseed_gpu_free(context->spawn_state_indices);
+    // All DMA lanes share one allocation but use disjoint slices. A pinning
+    // failure leaves the caller's pageable buffers valid until both streams drain.
+    if (context->pinned_candidates)
+        (void)mcseed_gpu_host_free(context->pinned_candidates);
+    context->pinned_candidates = NULL;
+    context->pinned_estimates = NULL;
+    context->pinned_indices = NULL;
+    context->pinned_matches = NULL;
+    void *host = NULL;
+    if (mcseed_gpu_host_alloc(&host, capacity * host_stride, 0) == MCSEED_GPU_SUCCESS) {
+        context->pinned_candidates = (McSeedGpuCandidate *)host;
+        uint8_t *next = (uint8_t *)(context->pinned_candidates + capacity);
+        if (context->spawn_config) {
+            context->pinned_estimates = (McSeedGpuCandidate *)next;
+            context->pinned_indices = (uint32_t *)(context->pinned_estimates + capacity);
+            next = (uint8_t *)(context->pinned_indices + capacity);
+        }
+        context->pinned_matches = next;
+    } else {
+        (void)mcseed_gpu_get_last_error();
+    }
     context->candidates = new_candidates;
     context->matches = new_matches;
     context->spawn_state_indices = new_state_indices;
@@ -558,18 +629,18 @@ static void mcseed_gpu_try_reserve_spawn_states(
 )
 {
     McSeedGpuPerlinNoise *states = NULL;
-    size_t state_count;
-    size_t bytes;
-    size_t capacity = context->candidate_capacity;
-    if (!context->spawn_perlin_count || capacity < candidate_count ||
-        candidate_count <= context->spawn_state_capacity)
+    const size_t bytes_per_seed = context->spawn_perlin_count * sizeof(*states)
+        + sizeof(McSeedGpuSpawnWinner);
+    if (!context->spawn_perlin_count || candidate_count <= context->spawn_state_capacity)
         return;
-    if (capacity > SIZE_MAX / context->spawn_perlin_count)
+    // A permutation set is much larger than the input. Tiny tail batches
+    // should not require the minimum staging allocation's worth of states.
+    size_t capacity = 1;
+    while (capacity < candidate_count)
+        capacity *= 2;
+    if (capacity > SIZE_MAX / bytes_per_seed)
         return;
-    state_count = capacity * context->spawn_perlin_count;
-    if (state_count > SIZE_MAX / sizeof(*states))
-        return;
-    bytes = state_count * sizeof(*states);
+    const size_t bytes = capacity * bytes_per_seed;
     if (mcseed_gpu_malloc((void **)&states, bytes) != MCSEED_GPU_SUCCESS) {
         (void)mcseed_gpu_get_last_error();
         return;
@@ -580,263 +651,206 @@ static void mcseed_gpu_try_reserve_spawn_states(
     context->spawn_state_capacity = capacity;
 }
 
-extern "C" int32_t mcseed_gpu_filter(
-    McSeedGpuContext *context,
-    const McSeedGpuCandidate *candidates,
-    size_t candidate_count,
-    uint8_t *matches,
-    char *error,
-    size_t error_capacity
+static void mcseed_gpu_launch_filter(
+    const McSeedGpuContext *plan, McSeedGpuStream stream,
+    McSeedGpuCandidate *candidates, size_t count, uint8_t *matches
 )
 {
-    const uint32_t threads = MCSEED_GPU_SPAWN_BLOCK_THREADS;
-    uint32_t blocks;
-    if (!context || (!candidates && candidate_count) || (!matches && candidate_count))
-        return -1;
-    if (candidate_count == 0)
-        return 0;
-    if (candidate_count > (size_t)UINT32_MAX * threads) {
-        if (error && error_capacity)
-            snprintf(error, error_capacity, "GPU batch candidate count is too large");
-        return -2;
-    }
-    if (!mcseed_gpu_check(
-            mcseed_gpu_set_device(context->device), error, error_capacity, "select GPU device"
-        ) ||
-        !mcseed_gpu_reserve_candidates(context, candidate_count, error, error_capacity) ||
-        !mcseed_gpu_check(
-            mcseed_gpu_memcpy_async(
-                context->candidates,
-                candidates,
-                candidate_count * sizeof(*candidates),
-                MCSEED_GPU_COPY_HOST_TO_DEVICE,
-                context->stream
-            ),
-            error,
-            error_capacity,
-            "upload GPU candidate seeds"
-        ))
-        return -3;
-
-    blocks = (uint32_t)((candidate_count + threads - 1) / threads);
-#if defined(MCSEED_GPU_HIP)
-    hipLaunchKernelGGL(
-        mcseed_gpu_prefilter_kernel,
-        dim3(blocks),
-        dim3(threads),
-        0,
-        context->stream,
-        context->candidates,
-        candidate_count,
-        context->configs,
-        context->predicates,
-        context->predicate_count,
-        context->pair_predicates,
-        context->pair_predicate_count,
-        context->matches
+    const size_t bytes = plan->config_count * sizeof(*plan->configs)
+        + plan->predicate_count * sizeof(*plan->predicates)
+        + plan->pair_predicate_count * sizeof(*plan->pair_predicates);
+    const size_t shared = bytes <= MCSEED_GPU_PLAN_CACHE_BYTES ? bytes : 0;
+    const uint32_t threads = MCSEED_GPU_FILTER_THREADS;
+    const uint32_t blocks = (uint32_t)((count + threads - 1) / threads);
+    mcseed_gpu_prefilter_kernel<<<blocks, threads, shared, stream>>>(
+        candidates, count, plan->configs, shared ? plan->config_count : 0,
+        plan->predicates, plan->predicate_count,
+        plan->pair_predicates, plan->pair_predicate_count, matches
     );
-#else
-    mcseed_gpu_prefilter_kernel<<<blocks, threads, 0, context->stream>>>(
-        context->candidates,
-        candidate_count,
-        context->configs,
-        context->predicates,
-        context->predicate_count,
-        context->pair_predicates,
-        context->pair_predicate_count,
-        context->matches
-    );
-#endif
-    if (!mcseed_gpu_check(
-            mcseed_gpu_get_last_error(), error, error_capacity, "launch GPU prefilter kernel"
-        ) ||
-        !mcseed_gpu_check(
-            mcseed_gpu_memcpy_async(
-                matches,
-                context->matches,
-                candidate_count * sizeof(*matches),
-                MCSEED_GPU_COPY_DEVICE_TO_HOST,
-                context->stream
-            ),
-            error,
-            error_capacity,
-            "download GPU prefilter results"
-        ) ||
-        !mcseed_gpu_check(
-            mcseed_gpu_stream_synchronize(context->stream),
-            error,
-            error_capacity,
-            "synchronize GPU prefilter"
-        ))
-        return -4;
-    return 0;
 }
 
-static int32_t mcseed_gpu_run_spawn_stage(
+// Pageable fallback uses the default stream for both copies and kernels.
+static McSeedGpuError mcseed_gpu_copy(
+    void *dst, const void *src, size_t bytes,
+    decltype(MCSEED_GPU_COPY_HOST_TO_DEVICE) kind, McSeedGpuStream stream
+)
+{
+    return stream ? mcseed_gpu_memcpy_async(dst, src, bytes, kind, stream)
+                  : mcseed_gpu_memcpy(dst, src, bytes, kind);
+}
+
+// Both hipcc and nvcc support triple-chevron launches. The optional filter
+// reads the estimator's output on the same stream before any host round trip.
+static int mcseed_gpu_enqueue(
+    McSeedGpuContext *context, const McSeedGpuContext *plan, McSeedGpuStream stream,
+    const McSeedGpuCandidate *input, const uint32_t *indices, McSeedGpuCandidate *output,
+    uint8_t *matches, size_t offset, size_t count, uint32_t stage,
+    char *error, size_t error_capacity
+)
+{
+    auto *device = context->candidates + offset;
+    auto *mask = context->matches + offset;
+    auto *slots = indices ? context->spawn_state_indices + offset : NULL;
+    if (!mcseed_gpu_check(mcseed_gpu_copy(
+            device, input + offset, count * sizeof(*device),
+            MCSEED_GPU_COPY_HOST_TO_DEVICE, stream
+        ), error, error_capacity, "upload GPU candidate seeds"))
+        return 0;
+    if (indices && !mcseed_gpu_check(mcseed_gpu_copy(
+            slots, indices + offset, count * sizeof(*slots),
+            MCSEED_GPU_COPY_HOST_TO_DEVICE, stream
+        ), error, error_capacity, "upload GPU spawn state indices"))
+        return 0;
+
+    if (output) {
+        const uint32_t blocks = (uint32_t)count;
+        const size_t cached = context->spawn_state_generation_count;
+        if (stage == MCSEED_GPU_SPAWN_STAGE_OUTER) {
+            mcseed_gpu_estimate_spawn_outer_kernel<<<
+                blocks, MCSEED_GPU_SPAWN_OUTER_THREADS, 0, stream
+            >>>(
+                device, count, context->spawn_config, context->outer_spawn_offsets,
+                context->outer_spawn_offset_count, context->spawn_states, cached, offset
+            );
+        } else {
+            mcseed_gpu_estimate_spawn_kernel<<<
+                blocks, MCSEED_GPU_SPAWN_BLOCK_THREADS, 0, stream
+            >>>(
+                device, count, context->spawn_config, context->outer_spawn_offsets,
+                context->outer_spawn_offset_count, context->inner_spawn_offsets,
+                context->inner_spawn_offset_count, stage, slots, context->spawn_states, cached
+            );
+        }
+        if (!mcseed_gpu_check(mcseed_gpu_get_last_error(), error, error_capacity,
+                "launch GPU spawn estimation kernel"))
+            return 0;
+    }
+    if (plan) {
+        mcseed_gpu_launch_filter(plan, stream, device, count, mask);
+        if (!mcseed_gpu_check(mcseed_gpu_get_last_error(), error, error_capacity,
+                "launch GPU prefilter kernel") ||
+            !mcseed_gpu_check(mcseed_gpu_copy(
+                matches + offset, mask, count, MCSEED_GPU_COPY_DEVICE_TO_HOST, stream
+            ), error, error_capacity, "download GPU prefilter results"))
+            return 0;
+    }
+    return !output || mcseed_gpu_check(mcseed_gpu_copy(
+        output + offset, device, count * sizeof(*device),
+        MCSEED_GPU_COPY_DEVICE_TO_HOST, stream
+    ), error, error_capacity, "download GPU spawn estimation results");
+}
+
+static int32_t mcseed_gpu_run_batch(
     McSeedGpuContext *context,
     const McSeedGpuCandidate *candidates,
     const uint32_t *state_indices,
     size_t candidate_count,
     McSeedGpuCandidate *estimates,
     uint32_t stage,
+    const McSeedGpuContext *plan,
+    uint8_t *matches,
     char *error,
     size_t error_capacity
 )
 {
-    const uint32_t threads = stage == MCSEED_GPU_SPAWN_STAGE_OUTER
-        ? MCSEED_GPU_SPAWN_OUTER_THREADS
-        : MCSEED_GPU_SPAWN_BLOCK_THREADS;
-    uint32_t blocks;
-    const uint32_t *device_state_indices = NULL;
-    McSeedGpuPerlinNoise *spawn_states = NULL;
-    size_t spawn_state_count = 0;
-    if (!context || (!candidates && candidate_count) || (!estimates && candidate_count))
+    if (!context || (plan && context->device != plan->device))
         return -1;
-    if (!context->spawn_config) {
+    if (stage == MCSEED_GPU_SPAWN_STAGE_OUTER)
+        context->spawn_state_generation_count = 0;
+    if (candidate_count == 0)
+        return 0;
+    if (!candidates || (plan && !matches) || (!plan && !estimates))
+        return -1;
+    if (estimates && !context->spawn_config) {
         if (error && error_capacity)
             snprintf(error, error_capacity, "GPU spawn estimation is not enabled for this context");
         return -2;
     }
-    if (candidate_count == 0)
-        return 0;
-    if (candidate_count > UINT32_MAX) {
+    if (candidate_count > (estimates ? (size_t)INT32_MAX :
+            (size_t)INT32_MAX * MCSEED_GPU_FILTER_THREADS)) {
         if (error && error_capacity)
-            snprintf(error, error_capacity, "GPU spawn batch candidate count is too large");
+            snprintf(error, error_capacity, "GPU batch candidate count is too large");
         return -3;
     }
     if (!mcseed_gpu_check(
             mcseed_gpu_set_device(context->device), error, error_capacity, "select GPU device"
-        ) ||
-        !mcseed_gpu_reserve_candidates(context, candidate_count, error, error_capacity) ||
-        !mcseed_gpu_check(
-            mcseed_gpu_memcpy_async(
-                context->candidates,
-                candidates,
-                candidate_count * sizeof(*candidates),
-                MCSEED_GPU_COPY_HOST_TO_DEVICE,
-                context->stream
-            ),
-            error,
-            error_capacity,
-            "upload GPU spawn candidate seeds"
-        ))
+        ) || !mcseed_gpu_reserve_candidates(context, candidate_count, error, error_capacity))
         return -4;
 
-    if (state_indices) {
-        if (!mcseed_gpu_check(
-                mcseed_gpu_memcpy_async(
-                    context->spawn_state_indices,
-                    state_indices,
-                    candidate_count * sizeof(*state_indices),
-                    MCSEED_GPU_COPY_HOST_TO_DEVICE,
-                    context->stream
-                ),
-                error,
-                error_capacity,
-                "upload GPU spawn state indices"
-            ))
-            return -4;
-        device_state_indices = context->spawn_state_indices;
-        spawn_states = context->spawn_states;
-        spawn_state_count = context->spawn_state_generation_count;
-    } else if (stage == MCSEED_GPU_SPAWN_STAGE_OUTER) {
+    if (stage == MCSEED_GPU_SPAWN_STAGE_OUTER) {
         mcseed_gpu_try_reserve_spawn_states(context, candidate_count);
-        if (context->spawn_state_capacity >= candidate_count) {
-            spawn_states = context->spawn_states;
-            spawn_state_count = candidate_count;
-        }
-        context->spawn_state_generation_count = 0;
+        if (context->spawn_state_capacity >= candidate_count)
+            context->spawn_state_generation_count = candidate_count;
     }
+    if (!context->spawn_state_generation_count)
+        state_indices = NULL;
 
-    blocks = (uint32_t)candidate_count;
-#if defined(MCSEED_GPU_HIP)
-    if (stage == MCSEED_GPU_SPAWN_STAGE_OUTER) {
-        hipLaunchKernelGGL(
-            mcseed_gpu_estimate_spawn_outer_kernel,
-            dim3(blocks),
-            dim3(threads),
-            0,
-            context->stream,
-            context->candidates,
-            candidate_count,
-            context->spawn_config,
-            context->outer_spawn_offsets,
-            context->outer_spawn_offset_count,
-            spawn_states,
-            spawn_state_count
+    const bool pinned = context->pinned_candidates != NULL;
+    const size_t bytes = candidate_count * sizeof(*candidates);
+    const McSeedGpuStream primary = pinned ? context->stream : NULL;
+    const bool split = pinned && bytes >= 2 * MCSEED_GPU_MIN_TRANSFER_BYTES;
+    const size_t first = split ? (candidate_count + 1) / 2 : candidate_count;
+    bool ok = true;
+    for (unsigned lane = 0; lane < (split ? 2u : 1u); lane++) {
+        const size_t offset = lane ? first : 0;
+        const size_t count = lane ? candidate_count - first : first;
+        if (pinned) {
+            memcpy(context->pinned_candidates + offset, candidates + offset, count * sizeof(*candidates));
+            if (state_indices)
+                memcpy(context->pinned_indices + offset, state_indices + offset, count * sizeof(*state_indices));
+        }
+        ok = mcseed_gpu_enqueue(
+            context, plan, lane ? context->transfer_stream : primary,
+            pinned ? context->pinned_candidates : candidates,
+            pinned && state_indices ? context->pinned_indices : state_indices,
+            pinned && estimates ? context->pinned_estimates : estimates,
+            pinned && matches ? context->pinned_matches : matches,
+            offset, count, stage, error, error_capacity
         );
-    } else {
-        hipLaunchKernelGGL(
-            mcseed_gpu_estimate_spawn_kernel,
-            dim3(blocks),
-            dim3(threads),
-            0,
-            context->stream,
-            context->candidates,
-            candidate_count,
-            context->spawn_config,
-            context->outer_spawn_offsets,
-            context->outer_spawn_offset_count,
-            context->inner_spawn_offsets,
-            context->inner_spawn_offset_count,
-            stage,
-            device_state_indices,
-            spawn_states,
-            spawn_state_count
-        );
+        if (!ok)
+            break;
     }
-#else
-    if (stage == MCSEED_GPU_SPAWN_STAGE_OUTER) {
-        mcseed_gpu_estimate_spawn_outer_kernel<<<blocks, threads, 0, context->stream>>>(
-            context->candidates,
-            candidate_count,
-            context->spawn_config,
-            context->outer_spawn_offsets,
-            context->outer_spawn_offset_count,
-            spawn_states,
-            spawn_state_count
-        );
-    } else {
-        mcseed_gpu_estimate_spawn_kernel<<<blocks, threads, 0, context->stream>>>(
-            context->candidates,
-            candidate_count,
-            context->spawn_config,
-            context->outer_spawn_offsets,
-            context->outer_spawn_offset_count,
-            context->inner_spawn_offsets,
-            context->inner_spawn_offset_count,
-            stage,
-            device_state_indices,
-            spawn_states,
-            spawn_state_count
-        );
-    }
-#endif
-    if (!mcseed_gpu_check(
-            mcseed_gpu_get_last_error(), error, error_capacity, "launch GPU spawn estimation kernel"
-        ) ||
-        !mcseed_gpu_check(
-            mcseed_gpu_memcpy_async(
-                estimates,
-                context->candidates,
-                candidate_count * sizeof(*estimates),
-                MCSEED_GPU_COPY_DEVICE_TO_HOST,
-                context->stream
-            ),
-            error,
-            error_capacity,
-            "download GPU spawn estimation results"
-        ) ||
-        !mcseed_gpu_check(
-            mcseed_gpu_stream_synchronize(context->stream),
-            error,
-            error_capacity,
-            "synchronize GPU spawn estimation"
-        ))
+    // Drain even a partially submitted batch before releasing Rust borrows
+    // or overwriting staging memory. Preserve the first failure.
+    const auto status = mcseed_gpu_stream_synchronize(primary);
+    const auto other = split ? mcseed_gpu_stream_synchronize(context->transfer_stream)
+                             : MCSEED_GPU_SUCCESS;
+    if (!ok || !mcseed_gpu_check(status, error, error_capacity, "synchronize GPU batch") ||
+        !mcseed_gpu_check(other, error, error_capacity, "synchronize GPU transfer")) {
+        context->spawn_state_generation_count = 0;
         return -5;
-    if (stage == MCSEED_GPU_SPAWN_STAGE_OUTER && spawn_states)
-        context->spawn_state_generation_count = candidate_count;
+    }
+    if (pinned && matches)
+        memcpy(matches, context->pinned_matches, candidate_count);
+    if (pinned && estimates)
+        memcpy(estimates, context->pinned_estimates, bytes);
     return 0;
+}
+
+extern "C" int32_t mcseed_gpu_filter(
+    McSeedGpuContext *context, const McSeedGpuCandidate *candidates,
+    size_t candidate_count, uint8_t *matches, char *error, size_t error_capacity
+)
+{
+    return mcseed_gpu_run_batch(
+        context, candidates, NULL, candidate_count, NULL, MCSEED_GPU_SPAWN_STAGE_FULL,
+        context, matches, error, error_capacity
+    );
+}
+
+extern "C" int32_t mcseed_gpu_spawn_filter(
+    McSeedGpuContext *context, const McSeedGpuContext *plan,
+    McSeedGpuCandidate *candidates, const uint32_t *state_indices,
+    size_t candidate_count, uint8_t *matches, char *error, size_t error_capacity
+)
+{
+    if (!plan || (!candidates && candidate_count))
+        return -1;
+    return mcseed_gpu_run_batch(
+        context, candidates, state_indices, candidate_count, candidates,
+        state_indices ? MCSEED_GPU_SPAWN_STAGE_INNER : MCSEED_GPU_SPAWN_STAGE_OUTER,
+        plan, matches, error, error_capacity
+    );
 }
 
 extern "C" int32_t mcseed_gpu_estimate_spawns(
@@ -848,13 +862,15 @@ extern "C" int32_t mcseed_gpu_estimate_spawns(
     size_t error_capacity
 )
 {
-    return mcseed_gpu_run_spawn_stage(
+    return mcseed_gpu_run_batch(
         context,
         candidates,
         NULL,
         candidate_count,
         estimates,
         MCSEED_GPU_SPAWN_STAGE_FULL,
+        NULL,
+        NULL,
         error,
         error_capacity
     );
@@ -869,13 +885,15 @@ extern "C" int32_t mcseed_gpu_estimate_spawn_outer(
     size_t error_capacity
 )
 {
-    return mcseed_gpu_run_spawn_stage(
+    return mcseed_gpu_run_batch(
         context,
         candidates,
         NULL,
         candidate_count,
         estimates,
         MCSEED_GPU_SPAWN_STAGE_OUTER,
+        NULL,
+        NULL,
         error,
         error_capacity
     );
@@ -893,13 +911,15 @@ extern "C" int32_t mcseed_gpu_refine_cached_spawn_estimates(
 {
     if (!state_indices && candidate_count)
         return -1;
-    return mcseed_gpu_run_spawn_stage(
+    return mcseed_gpu_run_batch(
         context,
         candidates,
         state_indices,
         candidate_count,
         estimates,
         MCSEED_GPU_SPAWN_STAGE_INNER,
+        NULL,
+        NULL,
         error,
         error_capacity
     );

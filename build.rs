@@ -64,6 +64,22 @@ fn rocm_root(hipcc: &Path) -> Option<PathBuf> {
         .filter(|path| path.is_dir())
 }
 
+// CUDAARCHS=75;80;86;89 and AMDGPU_TARGETS=gfx1030;gfx1031 produce fat binaries.
+// Accept the comma/space separated forms used by SDK tools as well.
+fn gpu_targets(variable: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    for target in env::var(variable)
+        .unwrap_or_default()
+        .split([';', ','])
+        .flat_map(str::split_whitespace)
+    {
+        if !targets.iter().any(|value| value == target) {
+            targets.push(target.to_owned());
+        }
+    }
+    targets
+}
+
 fn compile_gpu_backend(target_os: &str, target_arch: &str) {
     let cuda = env::var_os("CARGO_FEATURE_CUDA").is_some();
     let rocm = env::var_os("CARGO_FEATURE_ROCM").is_some();
@@ -88,11 +104,20 @@ fn compile_gpu_backend(target_os: &str, target_arch: &str) {
             .file("native/gpu/backend.cu")
             .include("native/gpu")
             .define("MCSEED_GPU_CUDA", None)
-            .std("c++17")
+            .flag("--std=c++17")
             .warnings(false)
-            .flag_if_supported("-O3")
-            .flag("--fmad=false")
-            .compile("mcseed_gpu_backend");
+            .flag("-O3")
+            .flag("--fmad=false");
+        let targets = gpu_targets("CUDAARCHS");
+        if targets.is_empty() {
+            // Prefer the visible device on local builds. Set CUDAARCHS when cross-compiling.
+            build.flag("--gpu-architecture=native");
+        }
+        for target in targets {
+            let arch = target.strip_prefix("sm_").unwrap_or(&target);
+            build.flag(format!("-gencode=arch=compute_{arch},code=sm_{arch}"));
+        }
+        build.compile("mcseed_gpu_backend");
     }
 
     if rocm {
@@ -109,9 +134,12 @@ fn compile_gpu_backend(target_os: &str, target_arch: &str) {
             .define("MCSEED_GPU_HIP", None)
             .std("c++17")
             .warnings(false)
-            .flag_if_supported("-O3")
-            .flag_if_supported("-ffp-contract=off")
-            .compile("mcseed_gpu_backend");
+            .flag("-O3")
+            .flag("-ffp-contract=off");
+        for target in gpu_targets("AMDGPU_TARGETS") {
+            build.flag(format!("--offload-arch={target}"));
+        }
+        build.compile("mcseed_gpu_backend");
 
         if let Some(root) = rocm_root(&hipcc) {
             for directory in [root.join("lib"), root.join("lib64")] {
@@ -137,6 +165,7 @@ fn main() {
         .std("c11")
         // Cubiomes legacy biome layers require Java-style wrapping arithmetic.
         .flag_if_supported("-fwrapv")
+        .flag_if_supported("-ffp-contract=off")
         .warnings(false)
         .flag_if_supported("-ffunction-sections")
         .flag_if_supported("-fdata-sections")
