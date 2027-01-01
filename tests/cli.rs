@@ -1153,3 +1153,127 @@ fn gpu_and_cpu_search_match_for_all_runtime_versions_when_available() {
         }
     }
 }
+
+#[test]
+fn auto_tune_preserves_ordered_stdout_and_formal_window() {
+    for mode in [
+        vec!["--start", "-32", "--end", "96"],
+        vec!["--random", "--random-seed", "42", "--max-attempts", "128"],
+    ] {
+        let mut args = vec![
+            "find",
+            "--accelerator",
+            "cpu",
+            "--format",
+            "jsonl",
+            "--spawn-biome",
+            "forest,plains",
+            "--threads",
+            "2",
+            "--batch-size",
+            "7",
+            "--count",
+            "129",
+        ];
+        args.extend(mode);
+        let plain = run(&args);
+        assert!(plain.status.success());
+        assert!(json_lines(&plain).len() > 1);
+        let log = String::from_utf8_lossy(&plain.stderr);
+        assert!(!log.contains("Warmup") && !log.contains("Auto-tune"));
+        args.push("--auto-tune");
+        let tuned = run(&args);
+        assert_eq!(plain.status.code(), tuned.status.code());
+        assert_eq!(plain.stdout, tuned.stdout);
+        let log = String::from_utf8_lossy(&tuned.stderr);
+        assert!(log.find("Warmup:").unwrap() < log.find("Auto-tune:").unwrap());
+        assert!(log.contains("threads=") && log.contains("gpu_memory_limit_mb="));
+        assert_eq!(log.matches("Done: checked 128 seeds").count(), 1);
+    }
+}
+
+#[test]
+fn tuning_flags_override_json_and_validate_positive_counts() {
+    for flag in ["--gpu-memory-limit-mb", "--warmup-seeds"] {
+        for invalid in ["0", "-1", "4294967296"] {
+            assert_eq!(run(&["find", flag, invalid]).status.code(), Some(2));
+        }
+    }
+    let path = std::env::temp_dir().join(format!("mcseed-tuning-{}.json", std::process::id()));
+    std::fs::write(&path, r#"{"search":{"auto_tune":true,"warmup":true,"warmup_seeds":12,"gpu_memory_limit_mb":4,"end":4,"results":4}}"#).unwrap();
+    let common = [
+        "find",
+        "-c",
+        path.to_str().unwrap(),
+        "--accelerator",
+        "cpu",
+        "--gpu-memory-limit-mb",
+        "1",
+        "--auto-tune=false",
+    ];
+    let mut args = common.to_vec();
+    args.push("--warmup=false");
+    let plain = run(&args);
+    let mut args = common.to_vec();
+    args.extend(["--warmup-seeds", "3", "--lang", "zh"]);
+    let warm = run(&args);
+    let mut args = common.to_vec();
+    args.pop();
+    let tuned = run(&args);
+    std::fs::remove_file(path).unwrap();
+    assert!(plain.status.success() && warm.status.success() && tuned.status.success());
+    let log = String::from_utf8_lossy(&plain.stderr);
+    assert!(!log.contains("Auto-tune") && !log.contains("Warmup"));
+    let log = String::from_utf8_lossy(&warm.stderr);
+    assert!(log.contains("预热完成：检查 3 个种子") && !log.contains("自动调参"));
+    let log = String::from_utf8_lossy(&tuned.stderr);
+    assert!(log.contains("Warmup: checked 12 seeds") && log.contains("gpu_memory_limit_mb=1 "));
+    assert_eq!(plain.stdout, tuned.stdout);
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn tiny_gpu_budget_preserves_results_with_partial_and_disabled_cache() {
+    let mut args = vec![
+        "find",
+        "--structure-near",
+        "village:128",
+        "--format",
+        "jsonl",
+        "--end",
+        "256",
+        "--count",
+        "257",
+        "--accelerator",
+        COMPILED_GPU_BACKEND,
+    ];
+    let plain = run(&args);
+    let log = String::from_utf8_lossy(&plain.stderr);
+    if log.contains("devices detected") || log.contains("detect GPU devices failed") {
+        return;
+    }
+    assert!(plain.status.success(), "{log}");
+    args.extend(["--gpu-memory-limit-mb", "1", "--batch-size", "256"]);
+    for batch in ["256", "65536"] {
+        *args.last_mut().unwrap() = batch;
+        let limited = run(&args);
+        assert!(
+            limited.status.success(),
+            "{}",
+            String::from_utf8_lossy(&limited.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&limited.stderr);
+        let capacity: usize = stderr
+            .lines()
+            .find_map(|line| line.strip_prefix("GPU memory limit: 1 MiB, batch_size="))
+            .unwrap()
+            .parse()
+            .unwrap();
+        if batch == "65536" {
+            assert!((1..65536).contains(&capacity));
+        } else {
+            assert_eq!(capacity, 256);
+        }
+        assert_eq!(limited.stdout, plain.stdout);
+    }
+}

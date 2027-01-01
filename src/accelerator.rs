@@ -12,7 +12,8 @@ use crate::config::{Anchor, CompiledCondition, CompiledFilter};
 use crate::i18n::tr_gpu_backend_message;
 use crate::i18n::{is_zh, tr};
 use crate::native::{
-    self, GpuCandidate, GpuPairPredicate, GpuPredicate, GpuSpawnConfig, GpuStructureConfig,
+    self, GpuBudget, GpuCandidate, GpuPairPredicate, GpuPredicate, GpuSpawnConfig,
+    GpuStructureConfig,
 };
 
 #[cfg(all(feature = "cuda", feature = "rocm"))]
@@ -699,6 +700,7 @@ pub enum SearchAccelerator {
     Gpu {
         info: AcceleratorInfo,
         plan: Box<GpuPlan>,
+        cache_stride: usize,
         backend: BackendContext,
         coarse_backend: Option<BackendContext>,
         outer_coarse_backend: Option<BackendContext>,
@@ -711,6 +713,8 @@ impl SearchAccelerator {
         requested: AcceleratorKind,
         requested_device: Option<u32>,
         filter: &CompiledFilter,
+        limit_mb: Option<std::num::NonZeroU32>,
+        batch_size: &mut usize,
     ) -> Result<Self> {
         if requested == AcceleratorKind::Cpu {
             if requested_device.is_some() {
@@ -834,45 +838,77 @@ impl SearchAccelerator {
             } else {
                 plan.predicates.clone()
             };
+            let mut budget = GpuBudget::new(limit_mb);
             let backend = BackendContext::create_with_spawn(
                 device,
                 &plan.configs,
                 &exact,
                 &[],
                 spawn_config.as_ref(),
+                &mut budget,
             )?;
+            let mut create = |predicates: &[GpuPredicate], pairs: &[GpuPairPredicate]| {
+                BackendContext::create_with_spawn(
+                    device,
+                    &plan.configs,
+                    predicates,
+                    pairs,
+                    None,
+                    &mut budget,
+                )
+            };
             let coarse_backend = plan
                 .coarse_predicates
                 .as_ref()
-                .map(|predicates| BackendContext::create(device, &plan.configs, predicates, &[]))
+                .map(|predicates| create(predicates, &[]))
                 .transpose()?;
             let outer_coarse_backend = plan
                 .outer_coarse_predicates
                 .as_ref()
-                .map(|predicates| {
-                    BackendContext::create(
-                        device,
-                        &plan.configs,
-                        predicates,
-                        &plan.outer_pair_predicates,
-                    )
-                })
+                .map(|predicates| create(predicates, &plan.outer_pair_predicates))
                 .transpose()?;
             let pre_spawn_backend = (plan.needs_spawn() && plan.has_pre_spawn_stage())
-                .then(|| {
-                    BackendContext::create(
-                        device,
-                        &plan.configs,
-                        &plan.pre_spawn_predicates,
-                        &plan.pair_predicates,
-                    )
-                })
+                .then(|| create(&plan.pre_spawn_predicates, &plan.pair_predicates))
                 .transpose()?;
+            #[cfg(any(feature = "cuda", feature = "rocm"))]
+            {
+                let mut contexts = [
+                    Some(&backend),
+                    coarse_backend.as_ref(),
+                    outer_coarse_backend.as_ref(),
+                    pre_spawn_backend.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .map(|ctx| ctx.raw.as_ptr())
+                .collect::<Vec<_>>();
+                let capacity = unsafe {
+                    mcseed_gpu_configure_memory(
+                        contexts.as_mut_ptr(),
+                        contexts.len(),
+                        budget,
+                        *batch_size,
+                    )
+                };
+                if capacity == 0 {
+                    bail!(
+                        "{}",
+                        tr(
+                            "GPU memory budget too small for batch buffers",
+                            "GPU 显存预算不足以分配批缓冲区"
+                        )
+                    );
+                }
+                *batch_size = capacity;
+            }
+            #[cfg(not(any(feature = "cuda", feature = "rocm")))]
+            let _ = batch_size;
             Ok((
                 backend,
                 coarse_backend,
                 outer_coarse_backend,
                 pre_spawn_backend,
+                budget.cache_stride,
             ))
         })() {
             Ok(backends) => backends,
@@ -899,6 +935,7 @@ impl SearchAccelerator {
             coarse_backend: backends.1,
             outer_coarse_backend: backends.2,
             pre_spawn_backend: backends.3,
+            cache_stride: backends.4,
         })
     }
 
@@ -915,6 +952,13 @@ impl SearchAccelerator {
     pub const fn info(&self) -> &AcceleratorInfo {
         match self {
             Self::Cpu(info) | Self::Gpu { info, .. } => info,
+        }
+    }
+
+    pub const fn gpu_cache_stride(&self) -> Option<usize> {
+        match self {
+            Self::Gpu { cache_stride, .. } => Some(*cache_stride),
+            Self::Cpu(_) => None,
         }
     }
 
@@ -1097,9 +1141,16 @@ unsafe extern "C" {
         pair_predicates: *const GpuPairPredicate,
         pair_predicate_count: usize,
         spawn_config: *const GpuSpawnConfig,
+        budget: *mut GpuBudget,
         error: *mut c_char,
         error_capacity: usize,
     ) -> *mut RawBackendContext;
+    fn mcseed_gpu_configure_memory(
+        contexts: *mut *mut RawBackendContext,
+        count: usize,
+        budget: GpuBudget,
+        requested: usize,
+    ) -> usize;
     fn mcseed_gpu_context_destroy(context: *mut RawBackendContext);
     fn mcseed_gpu_filter(
         context: *mut RawBackendContext,
@@ -1196,13 +1247,21 @@ impl BackendContext {
             .into_owned())
     }
 
+    #[cfg(test)]
     fn create(
         device: u32,
         configs: &[GpuStructureConfig],
         predicates: &[GpuPredicate],
         pair_predicates: &[GpuPairPredicate],
     ) -> Result<Self> {
-        Self::create_with_spawn(device, configs, predicates, pair_predicates, None)
+        Self::create_with_spawn(
+            device,
+            configs,
+            predicates,
+            pair_predicates,
+            None,
+            &mut GpuBudget::new(None),
+        )
     }
 
     fn create_with_spawn(
@@ -1211,6 +1270,7 @@ impl BackendContext {
         predicates: &[GpuPredicate],
         pair_predicates: &[GpuPairPredicate],
         spawn_config: Option<&GpuSpawnConfig>,
+        budget: &mut GpuBudget,
     ) -> Result<Self> {
         let device = c_int::try_from(device)
             .context(tr("GPU device index exceeds i32", "GPU 设备索引超出 i32"))?;
@@ -1236,6 +1296,7 @@ impl BackendContext {
                 pair_predicates_pointer,
                 pair_predicates.len(),
                 spawn_config_pointer,
+                budget,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -1481,27 +1542,13 @@ impl BackendContext {
         )
     }
 
-    fn create(
-        _device: u32,
-        _configs: &[GpuStructureConfig],
-        _predicates: &[GpuPredicate],
-        _pair_predicates: &[GpuPairPredicate],
-    ) -> Result<Self> {
-        bail!(
-            "{}",
-            tr(
-                "this binary does not include a GPU backend",
-                "当前二进制未包含 GPU 后端",
-            )
-        )
-    }
-
     fn create_with_spawn(
         _device: u32,
         _configs: &[GpuStructureConfig],
         _predicates: &[GpuPredicate],
         _pair_predicates: &[GpuPairPredicate],
         _spawn_config: Option<&GpuSpawnConfig>,
+        _budget: &mut GpuBudget,
     ) -> Result<Self> {
         bail!(
             "{}",
@@ -2450,6 +2497,7 @@ mod tests {
             &plan.predicates,
             &[],
             Some(&config),
+            &mut super::GpuBudget::new(None),
         )
         .unwrap();
         // Exercise the global plan path and an uneven split between streams.
@@ -2515,6 +2563,7 @@ mod tests {
             &plan.predicates,
             &[],
             Some(&spawn_config),
+            &mut super::GpuBudget::new(None),
         )
         .expect("创建 GPU 出生点上下文");
         let gpu_started = std::time::Instant::now();
@@ -2598,9 +2647,10 @@ mod tests {
     #[test]
     fn cpu_selection_rejects_a_gpu_device_index() {
         let filter = filter_from_structure("village:1024");
-        let error = SearchAccelerator::prepare(AcceleratorKind::Cpu, Some(0), &filter)
-            .err()
-            .expect("CPU 模式应拒绝 GPU 索引");
+        let error =
+            SearchAccelerator::prepare(AcceleratorKind::Cpu, Some(0), &filter, None, &mut 1)
+                .err()
+                .expect("CPU 模式应拒绝 GPU 索引");
         assert!(error.to_string().contains("gpu-device"));
     }
 }

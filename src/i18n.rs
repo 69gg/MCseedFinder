@@ -152,6 +152,11 @@ pub fn tr_gpu_backend_message(message: &str) -> String {
             "GPU 预筛选计划不能为空",
         ),
         ("failed to allocate GPU context", "无法分配 GPU 上下文"),
+        (
+            "GPU memory budget too small for filter plan",
+            "GPU 显存预算不足以加载筛选条件",
+        ),
+        ("GPU batch exceeds memory budget", "GPU 批次超出显存预算"),
         ("GPU candidate batch size overflow", "GPU 候选批大小溢出"),
         (
             "GPU batch candidate count is too large",

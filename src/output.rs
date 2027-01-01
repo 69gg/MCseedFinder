@@ -44,6 +44,12 @@ pub fn write_search_start(settings: &SearchSettings, accelerator: &AcceleratorIn
     } else {
         eprintln!("Search backend: {}", accelerator.description());
     }
+    if let Some(mb) = settings.gpu_memory_limit_mb
+        && accelerator.device.is_some()
+    {
+        let label = tr("GPU memory limit: ", "GPU 显存上限：");
+        eprintln!("{label}{mb} MiB, batch_size={}", settings.batch_size);
+    }
     if let SearchMode::Random {
         random_seed,
         max_attempts,
@@ -296,4 +302,38 @@ fn write_condition(output: &mut impl Write, report: &ConditionReport, depth: usi
         write_condition(output, child, depth + 1)?;
     }
     Ok(())
+}
+
+pub fn write_probe_start(settings: &SearchSettings, accelerator: &AcceleratorInfo) {
+    let label = tr("Search backend: ", "搜索后端：");
+    eprintln!("{label}{}", accelerator.description());
+    eprintln!("{} batch_size={}", tr("Probe", "试跑"), settings.batch_size);
+}
+
+pub fn write_warmup(outcome: &SearchOutcome) {
+    let count = outcome.checked;
+    let seconds = outcome.elapsed.as_secs_f64();
+    if is_zh() {
+        eprintln!("预热完成：检查 {count} 个种子，用时 {seconds:.6}s");
+    } else {
+        eprintln!("Warmup: checked {count} seeds in {seconds:.6}s");
+    }
+}
+
+pub fn write_tuning(settings: &SearchSettings, trials: usize, rate: f64) {
+    let budget = settings.gpu_memory_limit_mb.map_or_else(
+        || tr("unlimited", "不额外限制").to_owned(),
+        |mb| mb.to_string(),
+    );
+    let threads = settings.threads;
+    let batch = settings.batch_size;
+    if is_zh() {
+        eprintln!(
+            "自动调参：实测 {trials} 组，最快 threads={threads}, batch_size={batch}, gpu_memory_limit_mb={budget}（{rate:.0} seeds/s）"
+        );
+    } else {
+        eprintln!(
+            "Auto-tune: best of {trials} trials: threads={threads}, batch_size={batch}, gpu_memory_limit_mb={budget} ({rate:.0} seeds/s)"
+        );
+    }
 }

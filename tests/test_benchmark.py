@@ -12,6 +12,43 @@ from scripts import benchmark
 
 
 class BenchmarkTests(unittest.TestCase):
+    def archive(self, name: str) -> Path:
+        path = benchmark.ROOT / "docs/benchmarks" / name
+        if not path.is_file():
+            self.skipTest(f"缺少本地归档 {name}")
+        return path
+
+    def test_warmup_excluded_from_fixed_window(self) -> None:
+        name = "26.2_biome_near_heavy"
+        attempts, _ = benchmark.SCENARIOS[name]
+        for flags, count in [
+            ([], attempts // 8),
+            (["--warmup-seeds", "9"], 9),
+            (["--no-warmup"], 0),
+        ]:
+            args = benchmark.parse_args(flags)
+            stderr = (
+                (f"Warmup: checked {count} seeds in 0.250000s\n" if count else "")
+                + "Search backend: cpu\n"
+                + f"Random search: random_seed=20270101, target 100000 matches, max {attempts} unique seeds\n"
+                + f"Done: checked {attempts} seeds, found 0 matches in 1.000s ({attempts} seeds/s)\n"
+            )
+            proc = subprocess.CompletedProcess(["finder"], 1, "", stderr)
+            with (
+                patch.object(benchmark.subprocess, "run", return_value=proc),
+                patch.object(benchmark.time, "monotonic", side_effect=[0.0, 1.5]),
+            ):
+                row = benchmark.run_case("finder", args, name)
+            self.assertIn(f"--warmup-seeds {count}" if count else "--warmup=false", row["command"])
+            self.assertEqual(row["warmup_seeds"], count)
+            self.assertEqual(row["wall_s"], 1.25 if count else 1.5)
+            self.assertEqual(row["checked"], attempts)
+            self.assertEqual(row["elapsed_s"], 1.0)
+        with self.assertRaises(ValueError):
+            benchmark.parse_warmup(stderr, 1)
+        with patch("sys.stderr"), self.assertRaises(SystemExit):
+            benchmark.parse_args(["--warmup-seeds", "0"])
+
     def test_suite_selection(self) -> None:
         self.assertEqual(benchmark.parse_args([]).suite, "core")
         combined: list[str] = []
@@ -75,10 +112,43 @@ class BenchmarkTests(unittest.TestCase):
                 self.assertEqual(len(conditions), n)
                 self.assertGreaterEqual(len({c["anchor"] for c in conditions}), 2)
 
+    @staticmethod
+    def sample_report(tag: str, backend: str = "rocm") -> dict[str, Any]:
+        row = {
+            "name": "village",
+            "actual_backend": backend,
+            "checked": 100,
+            "found": 1,
+            "elapsed_s": 0.02,
+            "seeds_per_second": 5089 if tag == "baseline" else 9115,
+            "timings_s": {"CPU exact validation": 0.008, "overhead": 0.001},
+            "gpu_retention": {"prefilter": {"percent": 10.0}},
+        }
+        fallback = {
+            **row,
+            "name": "26.2_biome_near_heavy",
+            "actual_backend": "cpu",
+            "timings_s": {},
+            "gpu_retention": {},
+        }
+        return {
+            "suite": "mcseed-finder",
+            "tag": tag,
+            "backend": backend,
+            "threads": 2,
+            "batch_size": 256,
+            "random_seed": benchmark.SEED,
+            "count": benchmark.COUNT,
+            "results": [row, fallback],
+        }
+
     def test_bottlenecks_and_matched_baseline(self) -> None:
-        directory = benchmark.ROOT / "docs/benchmarks"
-        rates = benchmark.baseline_rates(directory)
-        report = json.loads((directory / "opt1_crossdim_rocm.json").read_text(encoding="utf-8"))
+        baseline = self.sample_report("baseline")
+        report = self.sample_report("opt1_crossdim")
+        rates = {
+            benchmark.comparison_key(baseline, r): r["seeds_per_second"]
+            for r in baseline["results"]
+        }
         analysis = benchmark.analyze(report, rates)
         self.assertIsNone(analysis["order_comparison"])
         row = report["results"][0]
@@ -100,8 +170,7 @@ class BenchmarkTests(unittest.TestCase):
         self.assertIsNone(benchmark.analyze(report, rates)["bottlenecks"][row["name"]]["speedup"])
 
     def test_local_baseline_priorities_and_fixed_window(self) -> None:
-        source = benchmark.ROOT / "docs/benchmarks/baseline_cpu.json"
-        report = json.loads(source.read_text(encoding="utf-8"))
+        report = self.sample_report("baseline", "cpu")
         row = report["results"][0]
         key = benchmark.comparison_key(report, row)
         with tempfile.TemporaryDirectory() as directory:
@@ -110,7 +179,7 @@ class BenchmarkTests(unittest.TestCase):
             (output / "baseline_cpu_all.json").write_text(json.dumps(report), encoding="utf-8")
             self.assertEqual(benchmark.baseline_rates(output)[key], 100)
             row["seeds_per_second"] = 200
-            (output / source.name).write_text(json.dumps(report), encoding="utf-8")
+            (output / "baseline_cpu.json").write_text(json.dumps(report), encoding="utf-8")
             rates = benchmark.baseline_rates(output)
             self.assertEqual(rates[key], 200)
             row["checked"] -= 1
@@ -122,7 +191,10 @@ class BenchmarkTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
             path = output / "opt1_crossdim_rocm.json"
-            original = (benchmark.ROOT / "docs/benchmarks" / path.name).read_bytes()
+            (output / "baseline_rocm.json").write_text(
+                json.dumps(self.sample_report("baseline")), encoding="utf-8"
+            )
+            original = json.dumps(self.sample_report("opt1_crossdim")).encode()
             path.write_bytes(original)
             readme = output / "README.md"
             readme.write_text("# 保留说明\n<!-- benchmark.py -->\n旧表", encoding="utf-8")
@@ -208,6 +280,8 @@ class BenchmarkTests(unittest.TestCase):
             report = json.loads((output / "run_cpu_mixed.json").read_text(encoding="utf-8"))
             self.assertEqual(report["suite"], "mcseed-finder")
             self.assertEqual(report["scenario_suite"], "mixed")
+            self.assertTrue(report["warmup"])
+            self.assertEqual(report["warmup_seeds"], benchmark.DEFAULT_WARMUP)
             order = report["analysis"]["order_comparison"]
             self.assertFalse(order["seeds_match"])
             self.assertFalse(order["times_close"])
@@ -231,7 +305,6 @@ class BenchmarkTests(unittest.TestCase):
             self.assertIsNone(order["times_close"])
 
     def test_archived_windows_match_phase_one(self) -> None:
-        directory = benchmark.ROOT / "docs/benchmarks"
         windows: dict[str, tuple[int, int, str]] = {}
         configurations: tuple[tuple[str, int, str], ...] = (
             ("cpu", 4096, ""),
@@ -239,7 +312,7 @@ class BenchmarkTests(unittest.TestCase):
             ("rocm", 32768, "_32768"),
         )
         for tag, (backend, batch, suffix) in product(("baseline", "opt1_crossdim"), configurations):
-            path = directory / f"{tag}_{backend}{suffix}.json"
+            path = self.archive(f"{tag}_{backend}{suffix}.json")
             report = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual((report["tag"], report["threads"]), (tag, 12))
             self.assertEqual((report["backend"], report["batch_size"]), (backend, batch))
@@ -257,9 +330,12 @@ class BenchmarkTests(unittest.TestCase):
                     self.assertEqual(hits, windows.setdefault(name, hits))
 
     def test_cross_dimension_report_parity(self) -> None:
-        directory = benchmark.ROOT / "docs/benchmarks/supplemental"
-        reference = json.loads((directory / "phase1_replay.json").read_text(encoding="utf-8"))
-        current = json.loads((directory / "report_parity.json").read_text(encoding="utf-8"))
+        reference = json.loads(
+            self.archive("supplemental/phase1_replay.json").read_text(encoding="utf-8")
+        )
+        current = json.loads(
+            self.archive("supplemental/report_parity.json").read_text(encoding="utf-8")
+        )
         self.assertEqual(len(reference), 3)
         self.assertEqual([row["name"] for row in current["results"]], list(benchmark.SCENARIOS))
         for replay in reference:
@@ -271,9 +347,12 @@ class BenchmarkTests(unittest.TestCase):
                     self.assertEqual(old["jsonl_sha256"], new["jsonl_sha256"])
 
     def test_legacy_supplemental_runs(self) -> None:
-        directory = benchmark.ROOT / "docs/benchmarks/supplemental"
-        classic = json.loads((directory / "legacy_1_8_9.json").read_text(encoding="utf-8"))
-        origin = json.loads((directory / "legacy_origin_results.json").read_text(encoding="utf-8"))
+        classic = json.loads(
+            self.archive("supplemental/legacy_1_8_9.json").read_text(encoding="utf-8")
+        )
+        origin = json.loads(
+            self.archive("supplemental/legacy_origin_results.json").read_text(encoding="utf-8")
+        )
         self.assertEqual(len(classic), 6)
         groups = [classic]
         for version in ("1.7.10", "1.8.9"):
@@ -311,7 +390,9 @@ GPU pipeline timings: candidate prep 0.010s, pre-spawn filter 0.090s, outer spaw
             benchmark.parse_stats(stderr.split("GPU pipeline timings")[0])
 
     def test_fixed_window_and_fallback(self) -> None:
-        args = argparse.Namespace(backend="rocm", threads=2, batch_size=4096, gpu_device=1)
+        args = argparse.Namespace(
+            backend="rocm", threads=2, batch_size=4096, gpu_device=1, warmup=False
+        )
         name = "26.2_biome_near_heavy"
         attempts, _ = benchmark.SCENARIOS[name]
         stderr = (
@@ -341,7 +422,9 @@ GPU pipeline timings: candidate prep 0.010s, pre-spawn filter 0.090s, outer spaw
             f"Done: checked {attempts} seeds, found 1 matches in 5.000s (6554 seeds/s)\n"
         )
         proc = subprocess.CompletedProcess(["finder"], 0, '{"seed": 42}\n', stderr)
-        args = argparse.Namespace(backend="cpu", threads=4, batch_size=32768, gpu_device=1)
+        args = argparse.Namespace(
+            backend="cpu", threads=4, batch_size=32768, gpu_device=1, warmup=False
+        )
         with patch("scripts.benchmark.subprocess.run", return_value=proc) as run:
             row = benchmark.run_case("finder", args, name)
             self.assertNotIn("--gpu-device", row["command"])

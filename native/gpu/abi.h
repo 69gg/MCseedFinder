@@ -158,6 +158,14 @@ _Static_assert(sizeof(McSeedGpuSpawnConfig) == 2984, "GPU spawn config ABI chang
 /** Return 1 and fill config when the selected version supports GPU spawn estimation. */
 int32_t mcseed_gpu_spawn_config(int32_t version_id, McSeedGpuSpawnConfig *config);
 
+/** Shared allocation budget during setup. Each plan debits its fixed tables.
+ * The host then reserves staging space for all plans before enabling caching. */
+typedef struct McSeedGpuBudget {
+    size_t remaining;
+    size_t batch_stride;
+    size_t cache_stride;
+} McSeedGpuBudget;
+
 /** CPU implementation of the exact same conservative placement prefilter. */
 void mcseed_gpu_reference_filter(
     const McSeedGpuCandidate *candidates,

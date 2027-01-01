@@ -6,6 +6,7 @@ mod engine;
 mod i18n;
 mod native;
 mod output;
+mod tuning;
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -14,7 +15,7 @@ use anyhow::{Result, bail};
 use clap::FromArgMatches;
 use serde_json::json;
 
-use crate::accelerator::{AcceleratorKind, SearchAccelerator};
+use crate::accelerator::AcceleratorKind;
 use crate::cli::{Cli, Command, FilterArgs, ListKind};
 use crate::config::{CompiledFilter, SearchFileConfig, conditions_from_flags, load_file};
 use crate::engine::{
@@ -47,11 +48,33 @@ fn run(initial_language: i18n::Language) -> Result<bool> {
     match cli.command {
         Command::Find(arguments) => {
             let (file, filter) = load_filter(&arguments.filters, cli.mc_version.as_deref())?;
-            let settings = search_settings(&arguments, &file)?;
-            let accelerator =
-                SearchAccelerator::prepare(settings.accelerator, settings.gpu_device, &filter)?;
+            let mut settings = search_settings(&arguments, &file)?;
+            let filter = Arc::new(filter);
+            let mut accelerator = settings.prepare(&filter)?;
+            let tune = arguments.auto_tune.or(file.auto_tune).unwrap_or(false);
+            if tune {
+                settings.threads = settings.threads.min(default_thread_count());
+            }
+            let seeds = arguments.warmup_seeds.or(file.warmup_seeds);
+            let warmup = arguments.warmup.unwrap_or_else(|| {
+                arguments.warmup_seeds.is_some() || file.warmup.unwrap_or(seeds.is_some())
+            });
+            if warmup || tune || arguments.probe_ms.is_some() {
+                let rate = tuning::warmup(&filter, &settings, &mut accelerator, seeds)?;
+                if let Some(ms) = arguments.probe_ms {
+                    let duration = std::time::Duration::from_millis(ms.get().into());
+                    output::write_probe_start(&settings, accelerator.info());
+                    let outcome =
+                        tuning::measure(&filter, &settings, &mut accelerator, duration, rate)?;
+                    output::write_search_summary(&outcome);
+                    return Ok(true);
+                }
+                if tune {
+                    accelerator = tuning::tune(&filter, &mut settings, accelerator, rate)?;
+                }
+            }
             output::write_search_start(&settings, accelerator.info());
-            let outcome = search(Arc::new(filter), &settings, accelerator)?;
+            let outcome = search(filter, &settings, &mut accelerator)?;
             for report in &outcome.reports {
                 output::write_seed(report, arguments.format)?;
             }
@@ -161,6 +184,8 @@ fn search_settings(
             .or(file.accelerator)
             .unwrap_or(AcceleratorKind::Auto),
         gpu_device: arguments.gpu_device.or(file.gpu_device),
+        gpu_memory_limit_mb: arguments.gpu_memory_limit_mb.or(file.gpu_memory_limit_mb),
+        probe_duration: None,
         progress: arguments.progress,
     };
     settings.validate()?;

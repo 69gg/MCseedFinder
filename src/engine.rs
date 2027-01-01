@@ -46,10 +46,36 @@ pub struct SearchSettings {
     pub batch_size: usize,
     pub accelerator: AcceleratorKind,
     pub gpu_device: Option<u32>,
+    pub gpu_memory_limit_mb: Option<std::num::NonZeroU32>,
+    /// Probe workers evaluate the filter but never collect or publish reports.
+    pub probe_duration: Option<Duration>,
     pub progress: bool,
 }
 
 impl SearchSettings {
+    pub fn prepare(&mut self, filter: &CompiledFilter) -> Result<SearchAccelerator> {
+        SearchAccelerator::prepare(
+            self.accelerator,
+            self.gpu_device,
+            filter,
+            self.gpu_memory_limit_mb,
+            &mut self.batch_size,
+        )
+    }
+
+    fn probe_finished(&self, started: Instant) -> bool {
+        self.probe_duration
+            .is_some_and(|duration| started.elapsed() >= duration)
+    }
+
+    fn result_limit(&self, found: usize) -> usize {
+        if self.probe_duration.is_some() {
+            0
+        } else {
+            self.results - found
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
         match self.mode {
             SearchMode::Sequential { start, end } => {
@@ -489,7 +515,7 @@ fn plan_gpu_validation(filter: &mut CompiledFilter) {
 pub fn search(
     mut filter: Arc<CompiledFilter>,
     settings: &SearchSettings,
-    mut accelerator: SearchAccelerator,
+    accelerator: &mut SearchAccelerator,
 ) -> Result<SearchOutcome> {
     settings.validate()?;
     let started = Instant::now();
@@ -586,7 +612,7 @@ pub fn search(
             if accelerator.is_gpu() {
                 return search_gpu_pipeline(
                     settings,
-                    &mut accelerator,
+                    accelerator,
                     &task_senders,
                     &reply_receivers,
                     candidate_count,
@@ -605,7 +631,7 @@ pub fn search(
                 );
                 let batch_length = batch_end - cursor;
                 let active_workers = min(worker_count, batch_length as usize);
-                let remaining = settings.results - reports.len();
+                let remaining = settings.result_limit(reports.len());
 
                 for (worker, sender) in task_senders.iter().take(active_workers).enumerate() {
                     let start = cursor + batch_length * worker as u128 / active_workers as u128;
@@ -628,6 +654,9 @@ pub fn search(
                 checked +=
                     collect_reports(&reply_receivers[..active_workers], &mut reports, remaining)?;
                 cursor = batch_end;
+                if settings.probe_finished(started) {
+                    break;
+                }
 
                 if settings.progress {
                     let rate = checked as f64 / started.elapsed().as_secs_f64().max(0.001);
@@ -1001,7 +1030,7 @@ fn search_gpu_pipeline(
         // Double buffer in search order. The GPU computes the next outer
         // anchors during surface refinement. Its cache survives the exact
         // placement mask, so the inner pass can overlap CPU validation.
-        let mut prefetched = if current.end < candidate_count {
+        let mut prefetched = if current.end < candidate_count && !settings.probe_finished(started) {
             let end = min(
                 current.end.saturating_add(settings.batch_size as u128),
                 candidate_count,
@@ -1029,7 +1058,7 @@ fn search_gpu_pipeline(
             current.timings.exact_filter += start.elapsed();
         }
 
-        let remaining = settings.results - reports.len();
+        let remaining = settings.result_limit(reports.len());
         let survivor_count = current.candidates.len();
         current.active_workers = min(current.active_workers, survivor_count);
         checked += (current.candidate_count - survivor_count) as u128;
@@ -1157,7 +1186,7 @@ fn search_index_range(
         native.set_seed(seed);
         let mut evaluation = Evaluation::new(native);
         let matched = evaluation.evaluate(&filter.search_root, false)?.matched;
-        if matched {
+        if matched && work.result_limit > 0 {
             reports.push(IndexedReport {
                 index,
                 report: evaluation.report(seed, filter)?,
@@ -1212,7 +1241,7 @@ fn evaluate_prepared_range(
                 native.set_spawn_anchor(anchor);
             }
             let mut evaluation = Evaluation::new(native);
-            if evaluation.evaluate(&filter.search_root, false)?.matched {
+            if evaluation.evaluate(&filter.search_root, false)?.matched && result_limit > 0 {
                 reports.push(IndexedReport {
                     index: candidate.index,
                     report: evaluation.report(candidate.seed, filter)?,
@@ -1917,7 +1946,6 @@ mod tests {
 
     #[test]
     fn mixed_anchors_match_unfiltered_reports_across_legacy_batches() {
-        use crate::accelerator::SearchAccelerator;
         use crate::config::CompiledFilter;
         use crate::native::Version;
 
@@ -1941,7 +1969,7 @@ mod tests {
                 .collect::<Vec<_>>();
             assert!(!expected.is_empty() && expected.len() < 64);
             for accelerator in [AcceleratorKind::Cpu, AcceleratorKind::Auto] {
-                let settings = SearchSettings {
+                let mut settings = SearchSettings {
                     mode: SearchMode::Sequential {
                         start: -32,
                         end: 32,
@@ -1951,11 +1979,13 @@ mod tests {
                     batch_size: 11,
                     accelerator,
                     gpu_device: None,
+                    gpu_memory_limit_mb: None,
+                    probe_duration: None,
                     progress: false,
                 };
-                let backend = SearchAccelerator::prepare(accelerator, None, &filter).unwrap();
+                let mut backend = settings.prepare(&filter).unwrap();
                 let gpu = backend.is_gpu();
-                let result = super::search(Arc::clone(&filter), &settings, backend).unwrap();
+                let result = super::search(Arc::clone(&filter), &settings, &mut backend).unwrap();
                 assert_eq!(result.checked, 64);
                 assert_eq!(
                     serde_json::to_vec(&result.reports).unwrap(),
@@ -1992,6 +2022,8 @@ mod tests {
             batch_size: 1,
             accelerator: AcceleratorKind::Cpu,
             gpu_device: None,
+            gpu_memory_limit_mb: None,
+            probe_duration: None,
             progress: false,
         };
         settings.validate().expect("范围应有效");
@@ -2009,6 +2041,8 @@ mod tests {
             batch_size: 1,
             accelerator: AcceleratorKind::Cpu,
             gpu_device: None,
+            gpu_memory_limit_mb: None,
+            probe_duration: None,
             progress: false,
         };
         settings.validate().expect("完整 64 位随机空间应有效");

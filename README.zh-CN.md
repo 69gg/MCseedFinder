@@ -192,6 +192,30 @@ mcseed-finder find --structure-near end_city:500
 - `--gpu-device INDEX` 选择 GPU，默认是 0；它不能和 `--accelerator cpu` 一起使用。`native/version.c` 声明各版本的 GPU 出生点能力。不支持的版本由 CPU 计算出生点。
 - `--format jsonl` 适合交给其他程序继续处理。匹配失败时 `check` 和没有结果的 `find` 返回退出码 1，参数或运行错误返回 2。
 
+## 预热和自动调参
+
+`find` 默认关闭预热和调参。短搜索可以保留默认值。长搜索可以用 `--auto-tune` 先预热，再按实测筛选吞吐选择线程数、批大小和 GPU 显存预算。
+
+```bash
+mcseed-finder find --warmup-seeds 64 --spawn-biome forest --end 1000
+mcseed-finder find --auto-tune --gpu-memory-limit-mb 256 --config examples/cross_dim_26_2_speedrun.json
+python3 scripts/autotune.py --backend cpu --spawn-biome plains --end 1000 --run
+python3 scripts/autotune.py --backend rocm --config examples/cross_dim_26_2_speedrun.json \
+  --threads-range 2:4 --batch-sizes 2048,8192 --gpu-memory-limits-mb 64,256 \
+  --warmup-seeds 64 --probe-seconds 0.5 --out-json docs/benchmarks/tune.json
+```
+
+| find 参数 | JSON search 字段 | 行为 |
+|---|---|---|
+| `--warmup` | `warmup` | 用独立窗口短暂预热。用 `--warmup=false` 关闭配置中的预热。 |
+| `--warmup-seeds N` | `warmup_seeds` | 指定预热种子数并启用预热。显式关闭预热时忽略数量。 |
+| `--auto-tune` | `auto_tune` | 始终包含预热，可替换手动线程数和批大小。用 `--auto-tune=false` 覆盖配置。 |
+| `--gpu-memory-limit-mb N` | `gpu_memory_limit_mb` | 限制所有 GPU 筛选阶段合计分配的显存，单位 MiB。省略时只受可用显存限制。 |
+
+命令行优先。开关接受布尔值，两个数量都接受 1 至 4294967295 的整数。调参最多使用系统报告的可用并行度，按预热速度选择批大小，CPU 上限为 16384，GPU 上限为 65536。每组目标约 150 毫秒，调参开始 3 秒后停止新增试跑。正在执行的批次会完成。程序把预热和胜出参数写入 stderr，正式搜索从原定起点或随机键开始，独立统计检查数、命中和耗时。
+
+独立脚本只依赖 Python 标准库。它默认构建 release，可用 `--binary PATH` 复用当前版本的程序。脚本在每组试跑前预热，先比较批大小和显存预算，再用最快组合比较线程数。`--threads-range` 接受逗号列表或含两端的 `起点:终点[:步长]`。显存候选受配置或命令行上限约束。脚本按吞吐降序打印结果、最佳命令和可合入配置的 `search` 片段，默认把报告写入 `docs/benchmarks/autotune_<backend>.json`。加上 `--run` 会按最佳参数正式搜索，调参信息转到 stderr。
+
 ## JSON 配置
 
 复杂条件使用 JSON。命令行条件会追加到配置中的 `conditions`：
@@ -356,12 +380,12 @@ JSON 中也可以启用随机模式。随机模式不能同时设置 `start`/`en
 
 ## 测试
 
-运行 `python3 scripts/benchmark.py --backend cpu --tag local` 可自动构建 release 并测试上述七份模板和纯生物群系场景。将后端换成 `rocm` 或 `cuda` 即可使用对应的 GPU 构建。详见[阶段一基线、跨维度优化实测和复现步骤](docs/benchmarks/README.md)。
+运行 `python3 scripts/benchmark.py --backend cpu --tag local` 可自动构建 release 并测试上述七份模板和纯生物群系场景。将后端换成 `rocm` 或 `cuda` 即可使用对应的 GPU 构建。每个计时场景都先在同一进程预热，默认检查场景窗口的八分之一，至少 1 个、最多 64 个。用 `--warmup-seeds N` 固定数量，或用 `--no-warmup` 关闭。JSON 记录预热开关、默认上限或指定数量，以及各轮实际的 `warmup_seeds` 和 `warmup_s`。搜索摘要排除预热，`wall_s` 也扣除预热耗时。
 
 ```bash
 cargo test --offline
 cargo clippy --all-targets --offline -- -D warnings
-python3 -m unittest discover -s tests -p 'test_benchmark.py'
+python3 -m unittest tests/test_autotune.py tests/test_benchmark.py
 sh scripts/test-native-sanitizer.sh
 
 # 安装对应 SDK 后额外验证 GPU 变体

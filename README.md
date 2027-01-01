@@ -194,6 +194,30 @@ CLI filter rules:
 - `--gpu-device INDEX` selects the GPU device (default `0`); it cannot be combined with `--accelerator cpu`. The active version declares GPU spawn capability via `native/version.c`, so unsupported future profiles safely fall back to CPU without hardcoding version strings in Rust.
 - `--format jsonl` produces newline-delimited JSON for downstream tools. `check` on mismatch and `find` with zero matches exit with code `1`; argument or runtime errors exit with code `2`.
 
+## Warmup and automatic tuning
+
+Both features are off by default for `find`. Short searches can keep the defaults. For long searches, `--auto-tune` warms up first and selects threads, batch size and GPU memory budget by measured filter throughput.
+
+```bash
+mcseed-finder find --warmup-seeds 64 --spawn-biome forest --end 1000
+mcseed-finder find --auto-tune --gpu-memory-limit-mb 256 --config examples/cross_dim_26_2_speedrun.json
+python3 scripts/autotune.py --backend cpu --spawn-biome plains --end 1000 --run
+python3 scripts/autotune.py --backend rocm --config examples/cross_dim_26_2_speedrun.json \
+  --threads-range 2:4 --batch-sizes 2048,8192 --gpu-memory-limits-mb 64,256 \
+  --warmup-seeds 64 --probe-seconds 0.5 --out-json docs/benchmarks/tune.json
+```
+
+| find option | JSON search key | Behavior |
+|---|---|---|
+| `--warmup` | `warmup` | Warm up on a separate window. Use `--warmup=false` to disable configured warmup. |
+| `--warmup-seeds N` | `warmup_seeds` | Set the warmup count and enable warmup unless explicitly disabled. |
+| `--auto-tune` | `auto_tune` | Always warm up. Tuning can replace manual thread and batch settings. Override with `--auto-tune=false`. |
+| `--gpu-memory-limit-mb N` | `gpu_memory_limit_mb` | Limit allocations across all GPU stages in MiB. Omit for available device memory. |
+
+CLI values take precedence. Switches accept booleans and both counts accept integers from 1 through 4294967295. The tuner uses up to the available parallelism and sizes batches from the warmup rate, up to 16384 on CPU or 65536 on GPU. Trials target 150 ms each. After three seconds the tuner stops starting trials and lets in-flight batches finish. Warmup and winning settings go to stderr. The timed search starts from the original range or random key with fresh counters and results.
+
+The standalone script uses the Python standard library. It builds a release binary by default or accepts a matching build via `--binary PATH`. Each trial warms up in process. The script compares batch sizes and memory budgets first, then varies threads for the winning pair. Use a comma list or inclusive `MIN:MAX[:STEP]` for `--threads-range`. The configured or CLI memory cap bounds the candidate list. The script prints a throughput ranking, a reusable command and a JSON `search` fragment. The default report path is `docs/benchmarks/autotune_<backend>.json`. With `--run` it executes the winner and sends tuning output to stderr.
+
 ## JSON Configuration
 
 Use JSON for complex condition trees. CLI filter flags are appended to `conditions` from the config file:
@@ -358,12 +382,12 @@ For long-term playthrough seeds, save witness coordinates with `check` and do on
 
 ## Testing
 
-Run `python3 scripts/benchmark.py --backend cpu --tag local` to build in release mode and benchmark the seven presets plus a biome-only search. Use `rocm` or `cuda` for the corresponding GPU build. See the [Phase 1 baseline, cross-dimension results and reproduction steps](docs/benchmarks/README.md).
+Run `python3 scripts/benchmark.py --backend cpu --tag local` to build in release mode and benchmark the seven presets plus a biome-only search. Use `rocm` or `cuda` for the corresponding GPU build. Each timed run warms up in the same process on one eighth of its window size, bounded to 1–64 seeds. Use `--warmup-seeds N` for a fixed count or `--no-warmup` to disable it. JSON records the switch, default cap or override and the actual `warmup_seeds` and `warmup_s` per run. Search timings exclude warmup and `wall_s` subtracts the warmup time.
 
 ```bash
 cargo test --offline
 cargo clippy --all-targets --offline -- -D warnings
-python3 -m unittest discover -s tests -p 'test_benchmark.py'
+python3 -m unittest tests/test_autotune.py tests/test_benchmark.py
 sh scripts/test-native-sanitizer.sh
 
 # Additional GPU variant verification when the corresponding SDK is installed

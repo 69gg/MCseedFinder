@@ -11,6 +11,13 @@ use crate::domain::Dimension;
 use crate::i18n::{is_zh, tr};
 use crate::native::{self, BiomeInfo, StructureInfo, Version};
 
+// These options may be omitted. Explicit null is not a boolean or a count.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 pub const MAX_RADIUS: u32 = 30_000_000;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -26,6 +33,14 @@ pub struct SearchFileConfig {
     pub batch_size: Option<usize>,
     pub accelerator: Option<AcceleratorKind>,
     pub gpu_device: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
+    pub gpu_memory_limit_mb: Option<std::num::NonZeroU32>,
+    #[serde(default, deserialize_with = "present")]
+    pub auto_tune: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    pub warmup: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
+    pub warmup_seeds: Option<std::num::NonZeroU32>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1320,6 +1335,33 @@ mod tests {
                     version.end_gateway
                 );
             }
+        }
+    }
+
+    #[test]
+    fn tuning_fields_are_optional_but_strict() {
+        let defaults: FileConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.search.auto_tune, None);
+        assert_eq!(defaults.search.gpu_memory_limit_mb, None);
+        let valid: FileConfig = serde_json::from_str(r#"{"search":{"auto_tune":true,"gpu_memory_limit_mb":1,"warmup":false,"warmup_seeds":3}}"#).unwrap();
+        assert_eq!(valid.search.auto_tune, Some(true));
+        assert_eq!(valid.search.gpu_memory_limit_mb.unwrap().get(), 1);
+        for field in [
+            r#""auto_tune":1"#,
+            r#""auto_tune":"false""#,
+            r#""auto_tune":null"#,
+            r#""gpu_memory_limit_mb":0"#,
+            r#""gpu_memory_limit_mb":-1"#,
+            r#""gpu_memory_limit_mb":4294967296"#,
+            r#""gpu_memory_limit_mb":1.5"#,
+            r#""gpu_memory_limit_mb":null"#,
+            r#""gpu_memory_limit_mb":"1""#,
+            r#""warmup":1"#,
+            r#""warmup_seeds":0"#,
+            r#""auto_tun":true"#,
+        ] {
+            let json = format!(r#"{{"search":{{{field}}}}}"#);
+            assert!(serde_json::from_str::<FileConfig>(&json).is_err(), "{json}");
         }
     }
 

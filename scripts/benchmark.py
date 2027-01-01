@@ -19,6 +19,7 @@ from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BATCH = 4096
+DEFAULT_WARMUP = 64
 SEED = 20270101
 COUNT = 100_000
 ORDER_TIME_LIMIT = 1.25
@@ -198,6 +199,13 @@ def build(args: argparse.Namespace) -> tuple[str, dict[str, Any]]:
     }
 
 
+def parse_warmup(stderr: str, expected: int) -> float:
+    match = re.search(r"^Warmup: checked (\d+) seeds in ([\d.]+)s$", stderr, re.M)
+    if not match or int(match[1]) != expected:
+        raise ValueError(f"预热窗口不符，期望 {expected} 个种子\n{stderr}")
+    return float(match[2])
+
+
 def parse_stats(stderr: str) -> dict[str, Any]:
     backend = re.search(r"^Search backend: (.+)$", stderr, re.M)
     done = re.search(
@@ -295,12 +303,16 @@ def run_case(binary: str, args: argparse.Namespace, name: str) -> dict[str, Any]
     ]
     if args.backend != "cpu":
         command.extend(["--gpu-device", str(args.gpu_device)])
+    # 由同一进程完成预热，复用 GPU 上下文。短窗口通常对应高成本条件。
+    warmup = (args.warmup_seeds or min(DEFAULT_WARMUP, max(1, attempts // 8))) if args.warmup else 0
+    command.extend(["--warmup-seeds", str(warmup)] if warmup else ["--warmup=false"])
     command.extend(filters)
     start = time.monotonic()
     proc = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
-    wall = round(time.monotonic() - start, 3)
+    process_s = time.monotonic() - start
     if proc.returncode not in (0, 1):
         raise RuntimeError(f"{shlex.join(command)}\n{proc.stderr}")
+    warmup_s = parse_warmup(proc.stderr, warmup) if warmup else 0.0
     stats = parse_stats(proc.stderr)
     window = (
         f"Random search: random_seed={SEED}, target {COUNT} matches, max {attempts} unique seeds"
@@ -326,7 +338,9 @@ def run_case(binary: str, args: argparse.Namespace, name: str) -> dict[str, Any]
         "max_attempts": attempts,
         "command": shlex.join(command),
         **stats,
-        "wall_s": wall,
+        "warmup_seeds": warmup,
+        "warmup_s": warmup_s,
+        "wall_s": round(max(0.0, process_s - warmup_s), 3),
         "exit_code": proc.returncode,
         "stderr": proc.stderr,
         "ordered_seeds_sha256": hashlib.sha256(json.dumps(seeds).encode()).hexdigest(),
@@ -519,9 +533,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--threads", type=int, default=len(os.sched_getaffinity(0)), help="工作线程数"
     )
+    parser.add_argument(
+        "--no-warmup", dest="warmup", action="store_false", help="关闭每轮计时前的预热"
+    )
+    parser.add_argument(
+        "--warmup-seeds", type=int, help="每轮预热种子数，默认按场景缩短至最多 64 个"
+    )
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH, help="每批种子数")
     parser.add_argument("--gpu-device", type=int, default=0, help="GPU 设备索引，CPU 忽略")
     args = parser.parse_args(argv)
+    if args.warmup_seeds is not None and not 0 < args.warmup_seeds < 2**32:
+        parser.error("预热种子数须为正的 32 位整数")
     if args.threads <= 0 or args.batch_size <= 0 or args.gpu_device < 0:
         parser.error("线程数、批大小须为正，设备索引须非负")
     if not re.fullmatch(r"[\w.-]+", args.tag):
@@ -542,6 +564,8 @@ def main() -> None:
         "scenario_suite": args.suite,
         "tag": args.tag,
         "backend": args.backend,
+        "warmup": args.warmup,
+        "warmup_seeds": (args.warmup_seeds or DEFAULT_WARMUP) if args.warmup else 0,
         "threads": args.threads,
         "batch_size": args.batch_size,
         "gpu_device": args.gpu_device if args.backend != "cpu" else None,

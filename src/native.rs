@@ -274,6 +274,26 @@ unsafe extern "C" {
     );
 }
 
+/// Shared by all filter plans while creating a single GPU pipeline.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct GpuBudget {
+    pub remaining: usize,
+    pub batch_stride: usize,
+    pub cache_stride: usize,
+}
+
+impl GpuBudget {
+    pub fn new(limit_mb: Option<std::num::NonZeroU32>) -> Self {
+        Self {
+            remaining: limit_mb
+                .map_or(usize::MAX, |mb| (mb.get() as usize).saturating_mul(1 << 20)),
+            batch_stride: 0,
+            cache_stride: 0,
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct GpuStructureConfig {
