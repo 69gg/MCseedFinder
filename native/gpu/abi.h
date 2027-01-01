@@ -26,6 +26,15 @@ enum {
     MCSEED_GPU_PLACEMENT_END_DISTANCE = 1,
 };
 
+/* End city GPU surface profile in McSeedGpuStructureConfig.reserved.
+ * Zero keeps the placement-only reference and coarse envelopes. */
+enum {
+    MCSEED_GPU_END_LEGACY = 1,
+    MCSEED_GPU_END_PRE_117 = 2,
+    MCSEED_GPU_END_MODERN = 3,
+    MCSEED_GPU_END_118 = 4,
+};
+
 enum {
     MCSEED_END_GATEWAY_COUNT = 20,
     MCSEED_END_GATEWAY_RING_RADIUS = 96,
@@ -51,6 +60,8 @@ enum {
     MCSEED_GPU_ANCHOR_NETHER_SPAWN = 2,
     MCSEED_GPU_ANCHOR_COORDINATES = 3,
     MCSEED_GPU_ANCHOR_END_GATEWAY = 4,
+    /* Climate at a possible final spawn, before surface refinement. */
+    MCSEED_GPU_ANCHOR_SPAWN_BIOME = 5,
 };
 
 typedef struct McSeedGpuStructureConfig {
@@ -72,7 +83,7 @@ typedef struct McSeedGpuPredicate {
     uint32_t config_count;
     uint32_t radius;
     int32_t anchor_kind;
-    int32_t anchor_x;
+    int32_t anchor_x; /* For END_GATEWAY, margin already added to radius. */
     int32_t anchor_z;
     uint64_t minimum;
 } McSeedGpuPredicate;

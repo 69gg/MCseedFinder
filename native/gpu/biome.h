@@ -121,6 +121,47 @@ MCSEED_GPU_DEVICE_INLINE unsigned mcseed_gpu_biome_outside(
     return 0;
 }
 
+// The estimator already has all the octave tables in shared memory.
+// Bound the full shifted domain with one grid. A rejection requires the
+// entire grid to lie outside the same face, even with interpolation error.
+struct McSeedGpuSpawnClimate {
+    static constexpr unsigned threads = MCSEED_GPU_SPAWN_BLOCK_THREADS / 2;
+    const McSeedGpuBiomePlan *plan;
+    uint8_t *mask;
+
+    MCSEED_GPU_DEVICE_INLINE void operator()(const McSeedGpuSpawnConfig *config,
+        const McSeedGpuPerlinNoise *perlins, int x, int z) const
+    {
+        constexpr int width = 11;
+        static_assert(width*width <= threads && MCSEED_GPU_SPAWN_MAX_PERLINS <= threads,
+            "each grid vertex and Perlin needs a lane");
+        constexpr int reach = (width/2-MCSEED_GRID_PAD)*MCSEED_GRID_STEP;
+        // voronoiAccess3D chooses floor((block-2)/4) or its successor.
+        // Relative to a chunk centre allow one extra quart on either side.
+        bool keep = true;
+        if (perlins && plan->grid && plan->predicate.radius <= 4*(reach-1)) {
+            const int lane = threadIdx.x;
+            int qx = (x >> 2) + (lane%width-width/2)*MCSEED_GRID_STEP;
+            int qz = (z >> 2) + (lane/width-width/2)*MCSEED_GRID_STEP;
+            for (unsigned i = 0; i < plan->axis_count; ++i) {
+                unsigned side = lane < width*width ? mcseed_gpu_biome_outside<true>(
+                    plan, plan->axes[i], config, perlins, qx, qz) : 3;
+                if (__syncthreads_and(side & 1) || __syncthreads_and(side & 2)) {
+                    keep = false;
+                    break;
+                }
+            }
+        }
+        if (!threadIdx.x) mask[blockIdx.x] = (uint8_t)keep;
+    }
+};
+
+struct McSeedGpuNoClimate {
+    static constexpr unsigned threads = MCSEED_GPU_SPAWN_BLOCK_THREADS;
+    MCSEED_GPU_DEVICE_INLINE void operator()(const McSeedGpuSpawnConfig *,
+        const McSeedGpuPerlinNoise *, int, int) const {}
+};
+
 struct McSeedGpuBiomeScratch {
     McSeedGpuPerlinNoise perlins[MCSEED_GPU_SPAWN_MAX_PERLINS];
     uint16_t outside[MCSEED_GRID_SIDE * MCSEED_GRID_SIDE];

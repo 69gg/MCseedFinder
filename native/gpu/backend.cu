@@ -63,6 +63,193 @@ typedef cudaStream_t McSeedGpuStream;
 #include "spawn.h"
 #include "biome.h"
 
+// Each octave normally consumes six Java draws for its offsets and 256
+// for the shuffle. Initialize all 40 in parallel. If nextInt rejects even
+// once, subsequent starting states may be wrong: keep the entire seed.
+MCSEED_GPU_DEVICE_INLINE bool mcseed_gpu_end_noise(
+    McSeedGpuPerlinNoise &p, uint64_t seed, unsigned offset
+)
+{
+    uint64_t rng = mcseed_gpu_java_skip(mcseed_gpu_java_set_seed(seed), offset);
+    p.x_offset = 256 * mcseed_gpu_java_next_double(&rng);
+    p.y_fraction = 256 * mcseed_gpu_java_next_double(&rng);
+    p.z_offset = 256 * mcseed_gpu_java_next_double(&rng);
+    auto *d = p.permutation;
+    for (int i = 0; i < 256; ++i) d[i] = (uint8_t)i;
+    for (int i = 0; i < 255; ++i) {
+        int n = 256-i;
+        unsigned bits = mcseed_gpu_java_next(&rng, 31);
+        unsigned v = bits % n;
+        if ((n & (n-1)) == 0) v = (unsigned)(((uint64_t)bits*n) >> 31);
+        else if (bits-v+n-1 > INT32_MAX) return false;
+        uint8_t tmp = d[i];
+        d[i] = d[i+v];
+        d[i+v] = tmp;
+    }
+    d[256] = d[0];
+    return true;
+}
+
+MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_end_sample(
+    const McSeedGpuPerlinNoise &p, double x, double z, int k, double step, double shift
+)
+{
+    double dy = k*step;
+    double y = dy + p.y_fraction;
+    double section = floor(y);
+    y -= section;
+    double smooth = y*y*y * (y*(y*6-15)+10);
+    y -= floor(fmin(dy, y)/step + shift)*step;
+    return mcseed_gpu_perlin_lattice(&p, x, y, z, (uint8_t)(int)section, smooth);
+}
+
+// Bound end_surface at a density vertex. After eight limit octaves each
+// remaining geometric sum weighs < 0.5. Both gradient components have
+// magnitude <= 1. Include the CPU's possible -128 early return as well.
+MCSEED_GPU_DEVICE_INLINE double mcseed_gpu_end_upper(
+    const McSeedGpuPerlinNoise *p, int x, int k, int z, double shift
+)
+{
+    const double sx = 684.412 * 2, sy = 684.412;
+    double a = 0, b = 0, t = 0.5;
+    double scale = 1./32768, amp = 64;
+    for (int i = 15; i >= 8; --i, scale *= 2, amp *= 0.5) {
+        double dx = x*sx*scale, dz = z*sx*scale, step = sy*scale;
+        a += mcseed_gpu_end_sample(p[i], dx, dz, k, step, shift)*amp;
+        b += mcseed_gpu_end_sample(p[16+i], dx, dz, k, step, shift)*amp;
+        if (a-amp > 128 && b-amp > 128) return 128;
+        if (a+amp < -128 && b+amp < -128) return -128;
+    }
+    scale = 1./128;
+    amp = 0.05*128;
+    for (int i = 7; i >= 0; --i, scale *= 2, amp *= 0.5) {
+        t += mcseed_gpu_end_sample(p[32+i], x*(sx/80)*scale, z*(sx/80)*scale,
+            k, sy/160*scale, shift)*amp;
+        if (t-amp > 1 || t+amp < 0) break;
+    }
+    return fmax(-128., mcseed_gpu_lerp(fmin(1., fmax(0., t)), a, b) + 1.001);
+}
+
+enum { MCSEED_END_THREADS = 256, MCSEED_END_LANES = 64, MCSEED_END_TILE = MCSEED_END_THREADS / MCSEED_END_LANES };
+
+struct McSeedEndCity {
+    unsigned distance[9];
+    double density[5][9];
+};
+
+// One block per retained seed. Each group cooperates on the 3x3 density
+// columns of one city. Positive density at Y >= 60 requires a positive
+// endpoint of a vertical interpolation at each of the four foundations.
+__global__ static __launch_bounds__(MCSEED_END_THREADS)
+void mcseed_gpu_end_kernel(const McSeedGpuCandidate *candidates, McSeedGpuPredicate predicate,
+    McSeedGpuStructureConfig config, uint8_t *matches)
+{
+    __shared__ McSeedGpuPerlinNoise noise[41];
+    __shared__ McSeedGpuPosition cities[MCSEED_END_THREADS];
+    __shared__ McSeedEndCity tile[MCSEED_END_TILE];
+    __shared__ unsigned count, found;
+    const unsigned index = blockIdx.x, thread = threadIdx.x;
+    if (!matches[index]) return;
+    const auto &candidate = candidates[index];
+    int ax, az;
+    mcseed_gpu_resolve_anchor(&candidate, &predicate, &ax, &az);
+    const auto xs = mcseed_gpu_region_range(&config, ax, predicate.radius);
+    const auto zs = mcseed_gpu_region_range(&config, az, predicate.radius);
+    int width = xs.last-xs.first+1, height = zs.last-zs.first+1;
+    if ((int64_t)width*height > MCSEED_END_THREADS) return;
+    if (!thread) count = found = 0;
+    __syncthreads();
+    bool uncertain = false;
+    if (thread < width*height) {
+        McSeedGpuPosition p = mcseed_gpu_large_position(&config, candidate.seed,
+            xs.first+(int)thread%width, zs.first+(int)thread/width);
+        int cx = p.x >> 4, cz = p.z >> 4;
+        // Beyond the safe 32-bit radius leave overflow rings (removed in
+        // 26.3) to the selected CPU generator. The central island is the_end.
+        int64_t x = 2LL*abs(cx)+2, z = 2LL*abs(cz)+2;
+        if (x*x+z*z > INT32_MAX) uncertain = true;
+        else if (cx*cx+cz*cz > 4096 && mcseed_gpu_within_radius(p, ax, az, predicate.radius)
+            && (predicate.anchor_kind != MCSEED_GPU_ANCHOR_END_GATEWAY ||
+                mcseed_gpu_gateway_reachable(p, ax, az, predicate.radius-predicate.anchor_x)))
+            cities[atomicAdd(&count, 1u)] = {cx, cz};
+    }
+    if (__syncthreads_or(uncertain)) return;
+    if (!count) {
+        if (!thread) matches[index] = 0;
+        return;
+    }
+    // setEndSeed advances an independent Java stream by 17292 draws.
+    if (thread <= 40)
+        uncertain = !mcseed_gpu_end_noise(noise[thread], candidate.seed,
+            thread == 40 ? 17292 : thread*262);
+    if (__syncthreads_or(uncertain)) return;
+    const unsigned lane = thread % MCSEED_END_LANES;
+    const unsigned group = thread / MCSEED_END_LANES;
+    auto &city = tile[group];
+    const bool legacy = config.reserved == MCSEED_GPU_END_LEGACY;
+    const bool shifted = config.reserved == MCSEED_GPU_END_MODERN || config.reserved == MCSEED_GPU_END_118;
+    const double shift = shifted ? (double)1.e-7f : 0;
+    for (unsigned start = 0; start < count; start += MCSEED_END_TILE) {
+        const bool active = start+group < count;
+        const auto c = active ? cities[start+group] : McSeedGpuPosition{0,0};
+        if (lane < 9) city.distance[lane] = UINT32_MAX;
+        __syncthreads();
+        // A viable biome needs a centre with weighted distance <= 100.
+        // Its slope is at most 21, so all nine columns have distance <=
+        // 100+21*sqrt(2). Any closer centre has slope >= 9, hence lies
+        // within +/-8 chunks of a column. Negative coordinates use the
+        // same 2*c+1 half-chunk centre as mapEndBiome.
+        for (int i = lane; active && i < 18*18; i += MCSEED_END_LANES) {
+            int dx = i%18-8, dz = i/18-8;
+            int x = c.x+dx, z = c.z+dz;
+            if (x*x+z*z <= 4096 || !mcseed_gpu_end_island(noise[40].permutation, x, z)) continue;
+            int slope = (uint64_t)(fabsf((float)x)*3439.f + fabsf((float)z)*147.f) % 13 + 9;
+            for (int j = 0; j < 9; ++j) {
+                int u = 2*dx-j%3, v = 2*dz-j/3;
+                atomicMin(&city.distance[j], (unsigned)((u*u+v*v)*slope*slope));
+            }
+        }
+        __syncthreads();
+        bool viable = active && city.distance[4] <= 10000;
+        if (viable && lane < 9*(4+legacy)) {
+            int j = lane%9, k = 15-legacy+lane/9;
+            double depth = fminf(80.f, 100.f-sqrtf((float)city.distance[j]))-8.f;
+            double value = depth + mcseed_gpu_end_upper(noise, 2*c.x+j%3, k, 2*c.z+j/3, shift);
+            city.density[k-14][j] = mcseed_gpu_lerp(k <= 14 ? 1. : (78-k)/64., -3000., value);
+        }
+        __syncthreads();
+        if (viable && lane < 4) {
+            uint64_t local = (uint64_t)c.x + (uint64_t)c.z*10387313;
+            uint64_t rng = config.reserved == MCSEED_GPU_END_MODERN
+                ? mcseed_gpu_chunk_random(candidate.seed, c.x, c.z)
+                : mcseed_gpu_java_set_seed(legacy ? (uint64_t)(int32_t)local : local);
+            int rot = mcseed_gpu_java_next_int(&rng, 4);
+            int x = 7 + ((lane & 1) ? (rot == 1 || rot == 2 ? -5 : 5) : 0);
+            int z = 7 + legacy + ((lane & 2) ? (rot >= 2 ? -5 : 5) : 0);
+            bool high = false;
+            double below = 0;
+            for (int k = 1-legacy; k <= 4; ++k) {
+                const double *s = city.density[k] + (z/8)*3 + x/8;
+                double lo = mcseed_gpu_lerp((x&7)/8., s[0], s[1]);
+                double hi = mcseed_gpu_lerp((x&7)/8., s[3], s[4]);
+                double value = mcseed_gpu_lerp((z&7)/8., lo, hi);
+                // ChunkPrimer checks Y=59 in the next Z column through 1.12.
+                if (k == 0) below = value;
+                else {
+                    high |= value >= -0.001;
+                    if (legacy && k == 1) high |= mcseed_gpu_lerp(0.75, below, value) >= -0.001;
+                }
+            }
+            if (!high) atomicExch(&city.distance[4], UINT32_MAX);
+        }
+        __syncthreads();
+        if (viable && !lane && city.distance[4] <= 10000) atomicAdd(&found, 1u);
+        __syncthreads();
+        if (found >= predicate.minimum) return;
+    }
+    if (!thread) matches[index] = 0;
+}
+
 enum {
     MCSEED_GPU_FILTER_THREADS = 256,
     MCSEED_GPU_PLAN_CACHE_BYTES = 4096,
@@ -79,10 +266,13 @@ typedef struct McSeedGpuContext {
     uint32_t *pinned_indices;
     uint8_t *pinned_matches;
     McSeedGpuStructureConfig *configs;
+    McSeedGpuStructureConfig end_config;
+    McSeedGpuPredicate end_predicate;
     McSeedGpuPredicate *predicates;
     McSeedGpuPairPredicate *pair_predicates;
     McSeedGpuBiomePlan *biomes;
     size_t biome_count;
+    bool spawn_climate;
     McSeedGpuSpawnConfig *spawn_config;
     McSeedGpuSpawnOffset *outer_spawn_offsets;
     McSeedGpuSpawnOffset *inner_spawn_offsets;
@@ -144,7 +334,7 @@ void mcseed_gpu_prefilter_kernel(
     size_t predicate_count,
     const McSeedGpuPairPredicate *pair_predicates,
     size_t pair_predicate_count,
-    uint8_t *matches
+    uint8_t *matches, bool intersect
 )
 {
     // The ABI sizes are multiples of eight, including the config table.
@@ -165,7 +355,7 @@ void mcseed_gpu_prefilter_kernel(
         pair_predicates = local_pairs;
     }
     size_t index = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (index >= candidate_count)
+    if (index >= candidate_count || (intersect && !matches[index]))
         return;
     int matched = predicate_count == 0 || mcseed_gpu_candidate_matches(
         &candidates[index], configs, predicates, predicate_count
@@ -468,6 +658,18 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
     context->predicate_count = predicate_count;
     context->pair_predicate_count = pair_predicate_count;
     context->biome_count = biome_count;
+    context->spawn_climate = biome_count &&
+        biomes[0].anchor_kind == MCSEED_GPU_ANCHOR_SPAWN_BIOME;
+    for (size_t i = 0; i < predicate_count; ++i) {
+        const auto &p = predicates[i];
+        if (p.config_count != 1 || p.config_offset >= config_count) continue;
+        const auto &cfg = configs[p.config_offset];
+        if ((cfg.flags & MCSEED_GPU_PLACEMENT_END_DISTANCE) && cfg.reserved) {
+            context->end_config = cfg;
+            context->end_predicate = p;
+            break;
+        }
+    }
 
     if (!mcseed_gpu_check(
             mcseed_gpu_set_device(device), error, error_capacity, "select GPU device"
@@ -759,7 +961,7 @@ static void mcseed_gpu_try_reserve_spawn_states(
 
 static void mcseed_gpu_launch_filter(
     const McSeedGpuContext *plan, McSeedGpuStream stream,
-    McSeedGpuCandidate *candidates, size_t count, uint8_t *matches
+    McSeedGpuCandidate *candidates, size_t count, uint8_t *matches, bool intersect
 )
 {
     const size_t bytes = plan->config_count * sizeof(*plan->configs)
@@ -771,8 +973,11 @@ static void mcseed_gpu_launch_filter(
     mcseed_gpu_prefilter_kernel<<<blocks, threads, shared, stream>>>(
         candidates, count, plan->configs, shared ? plan->config_count : 0,
         plan->predicates, plan->predicate_count,
-        plan->pair_predicates, plan->pair_predicate_count, matches
+        plan->pair_predicates, plan->pair_predicate_count, matches, intersect
     );
+    if (plan->end_config.reserved && count <= INT32_MAX)
+        mcseed_gpu_end_kernel<<<(unsigned)count, MCSEED_END_THREADS, 0, stream>>>(
+            candidates, plan->end_predicate, plan->end_config, matches);
 }
 
 // Pageable fallback uses the default stream for both copies and kernels.
@@ -808,6 +1013,8 @@ static int mcseed_gpu_enqueue(
         ), error, error_capacity, "upload GPU spawn state indices"))
         return 0;
 
+    const bool climate = output && matches && context->spawn_climate &&
+        stage != MCSEED_GPU_SPAWN_STAGE_OUTER;
     if (output) {
         const uint32_t blocks = (uint32_t)count;
         const size_t cached = context->spawn_state_generation_count;
@@ -819,13 +1026,16 @@ static int mcseed_gpu_enqueue(
                 context->outer_spawn_offset_count, context->spawn_states, cached, offset
             );
         } else {
-            mcseed_gpu_estimate_spawn_kernel<<<
-                blocks, MCSEED_GPU_SPAWN_BLOCK_THREADS, 0, stream
-            >>>(
-                device, count, context->spawn_config, context->outer_spawn_offsets,
-                context->outer_spawn_offset_count, context->inner_spawn_offsets,
-                context->inner_spawn_offset_count, stage, slots, context->spawn_states, cached
-            );
+            auto estimate = [&](auto filter) {
+                mcseed_gpu_estimate_spawn_kernel<<<blocks, decltype(filter)::threads, 0, stream>>>(
+                    device, count, context->spawn_config, context->outer_spawn_offsets,
+                    context->outer_spawn_offset_count, context->inner_spawn_offsets,
+                    context->inner_spawn_offset_count, stage, slots, context->spawn_states, cached,
+                    filter
+                );
+            };
+            if (climate) estimate(McSeedGpuSpawnClimate{context->biomes, mask});
+            else estimate(McSeedGpuNoClimate{});
         }
         if (!mcseed_gpu_check(mcseed_gpu_get_last_error(), error, error_capacity,
                 "launch GPU spawn estimation kernel"))
@@ -834,15 +1044,17 @@ static int mcseed_gpu_enqueue(
     if (plan) {
         bool placement = plan->predicate_count || plan->pair_predicate_count;
         if (placement)
-            mcseed_gpu_launch_filter(plan, stream, device, count, mask);
-        for (size_t i = 0; i < plan->biome_count; ++i) {
+            mcseed_gpu_launch_filter(plan, stream, device, count, mask, climate);
+        for (size_t i = plan->spawn_climate; i < plan->biome_count; ++i) {
             mcseed_gpu_biome_kernel<<<(unsigned)count, MCSEED_BIOME_THREADS, 0, stream>>>(
-                device, plan->spawn_config, plan->biomes + i, placement || i != 0, mask
+                device, plan->spawn_config, plan->biomes + i, placement || i != plan->spawn_climate, mask
             );
             if (!mcseed_gpu_check(mcseed_gpu_get_last_error(), error, error_capacity,
                     "launch GPU biome filter kernel"))
                 return 0;
         }
+    }
+    if (plan || climate) {
         if (!mcseed_gpu_check(mcseed_gpu_get_last_error(), error, error_capacity,
                 "launch GPU prefilter kernel") ||
             !mcseed_gpu_check(mcseed_gpu_copy(
@@ -963,6 +1175,11 @@ extern "C" int32_t mcseed_gpu_spawn_filter(
 {
     if (!plan || (!candidates && candidate_count))
         return -1;
+    // The primary context owns the climate grid. With no outer placement
+    // envelope both spawn searches and its grid run in a single launch.
+    if (plan == context && context->spawn_climate && !state_indices)
+        return mcseed_gpu_run_batch(context, candidates, NULL, candidate_count, candidates,
+            MCSEED_GPU_SPAWN_STAGE_FULL, NULL, matches, error, error_capacity);
     return mcseed_gpu_run_batch(
         context, candidates, state_indices, candidate_count, candidates,
         state_indices ? MCSEED_GPU_SPAWN_STAGE_INNER : MCSEED_GPU_SPAWN_STAGE_OUTER,

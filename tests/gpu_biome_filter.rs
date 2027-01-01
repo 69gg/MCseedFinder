@@ -52,6 +52,14 @@ fn versioned_boxes_preserve_outer_edges_and_cave_distance_advantages() {
     assert!(sulfur.hi[4] > -8500 && sulfur.hi[4] < 0);
     let dark = bounds(c"26.2", &[c"deep_dark"]).unwrap();
     assert!(dark.hi[3] > -3750 && dark.hi[3] < 10000);
+    for version in [c"26.3", c"26.4", c"26.4.1"] {
+        let forest = bounds(version, &[c"dappled_forest"]).unwrap();
+        assert!(forest.hi[0] < 0 && forest.hi[1] < 0);
+        if version != c"26.3" {
+            let ice = bounds(version, &[c"ice_caves"]).unwrap();
+            assert!(ice.lo[4] < 0 && ice.lo[4] > i32::MIN);
+        }
+    }
 }
 
 #[cfg(any(feature = "cuda", feature = "rocm"))]
@@ -103,10 +111,15 @@ mod device {
     }
 
     fn compare(version: &str, seed: i64, conditions: Value, backend: &str) {
+        compare_window(version, seed, conditions, backend, true);
+    }
+
+    fn compare_window(version: &str, seed: i64, conditions: Value, backend: &str, hit: bool) {
         let config = json!({"version": version, "conditions": conditions});
         let path = std::env::temp_dir().join(format!(
-            "mcseed-biome-{}-{}-{seed}.json",
+            "mcseed-biome-{}-{:?}-{}-{seed}.json",
             std::process::id(),
+            std::thread::current().id(),
             version
         ));
         std::fs::write(&path, config.to_string()).unwrap();
@@ -129,17 +142,28 @@ mod device {
         let gpu = run(backend, &args);
         std::fs::remove_file(path).unwrap();
         let log = String::from_utf8_lossy(&gpu.stderr);
-        assert!(
-            cpu.status.success(),
+        // An exhausted search with no hits has its own CLI exit code.
+        let expected = Some(i32::from(!hit));
+        assert_eq!(
+            cpu.status.code(),
+            expected,
             "{config} {}",
             String::from_utf8_lossy(&cpu.stderr)
         );
-        assert!(gpu.status.success(), "{config} {log}");
+        assert_eq!(gpu.status.code(), expected, "{config} {log}");
+        assert_eq!(!cpu.stdout.is_empty(), hit, "{config}");
         assert!(
             log.contains(&format!("Search backend: {BACKEND}:")),
             "{log}"
         );
-        assert!(log.contains("biome climate filter"), "{log}");
+        if conditions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c["type"].as_str(), Some("biome_near" | "spawn_biome")))
+        {
+            assert!(log.contains("biome climate filter"), "{log}");
+        }
         assert_eq!(
             String::from_utf8(cpu.stdout).unwrap(),
             String::from_utf8(gpu.stdout).unwrap(),
@@ -187,6 +211,9 @@ mod device {
             ("1.21.11", "pale_garden", 8, -41, 64, -41),
             ("26.2", "sulfur_caves", 0, -189, 0, -349),
             ("26.2", "deep_dark", 2, -369, -52, -385),
+            ("26.3", "dappled_forest", 1, 402, 64, -1374),
+            ("26.4", "ice_caves", 6, -1258, -14, 902),
+            ("26.4.1", "ice_caves", 6, -1258, -14, 902),
         ] {
             compare(
                 version,
@@ -222,6 +249,81 @@ mod device {
                 {"type":"biome_near","any_of":["cherry_grove"],"radius":257,"y":64}
             ]),
             "auto",
+        );
+    }
+
+    #[test]
+    fn spawn_climate_and_end_foundations_keep_complete_reports() {
+        if !available() {
+            return;
+        }
+        let check = |version: &str, flags: &[&str]| {
+            let mut args = vec![
+                "--mc-version",
+                version,
+                "--start",
+                "-128",
+                "--end",
+                "129",
+                "--count",
+                "258",
+                "--batch-size",
+                "67",
+                "--gpu-memory-limit-mb",
+                "1",
+            ];
+            args.extend_from_slice(flags);
+            let cpu = run("cpu", &args);
+            let gpu = run(BACKEND, &args);
+            let log = String::from_utf8_lossy(&gpu.stderr);
+            assert!(
+                cpu.status.success() && gpu.status.success(),
+                "{args:?} {log}"
+            );
+            assert!(
+                log.contains(&format!("Search backend: {BACKEND}:")),
+                "{log}"
+            );
+            let summary = log
+                .lines()
+                .find(|s| s.starts_with("GPU prefilter:"))
+                .unwrap();
+            assert!(!summary.contains("retained 257/257"), "{log}");
+            assert_eq!(
+                String::from_utf8(cpu.stdout).unwrap(),
+                String::from_utf8(gpu.stdout).unwrap(),
+                "{args:?} {log}"
+            );
+        };
+        for version in [
+            "1.12.2", "1.16.5", "1.18.2", "1.21.1", "26.2", "26.3", "26.4", "26.4.1",
+        ] {
+            check(version, &["--structure-near", "end_city:512"]);
+        }
+        for version in ["1.18.2", "26.2", "26.3", "26.4", "26.4.1"] {
+            check(version, &["--spawn-biome", "plains,forest"]);
+        }
+        // Seed zero gains this city when 26.3 removes the overflow rings.
+        for version in ["26.2", "26.3", "26.4", "26.4.1"] {
+            compare_window(
+                version,
+                0,
+                json!([{"type":"structure_near","any_of":["end_city"],
+                    "anchor":{"x":384096,"z":656},"radius":0}]),
+                BACKEND,
+                version != "26.2",
+            );
+        }
+        check(
+            "26.4.1",
+            &[
+                "--spawn-biome",
+                "forest,plains",
+                "--structure-near",
+                "abandoned_camp:384",
+                "--structure-near",
+                "end_city:512",
+            ],
         );
     }
 
