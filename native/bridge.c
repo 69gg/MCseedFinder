@@ -1,6 +1,7 @@
 #include "bridge.h"
 
 #include "jigsaw.h"
+#include "legacy_village.h"
 
 #include "biomes.h"
 #include "features/stronghold.h"
@@ -267,6 +268,63 @@ static const McSeedPieceInfo STATIC_PIECES[] = {
     MCSEED_PIECE(MCSEED_ID_RUINED_PORTAL_NETHER, MCSEED_PIECE_EXACT, 0, "ruined_portal/giant_portal_3"),
 };
 
+/* Legacy IDs describe individual buildings, not Jigsaw template paths.
+ * Keep the advertised aliases and their membership in one table. */
+#define LV_BIT(kind) (1u << LV_##kind)
+enum {
+    LV_RESIDENTIAL = LV_BIT(HOUSE_SMALL) | LV_BIT(HOUSE_LARGE) | LV_BIT(WOOD_HUT),
+    LV_PROFESSION = LV_BIT(BLACKSMITH) | LV_BIT(BUTCHER) | LV_BIT(LIBRARY) | LV_BIT(CHURCH),
+    LV_FARMS = LV_BIT(FIELD_SMALL) | LV_BIT(FIELD_LARGE),
+    LV_ZOMBIE = 1u << LV_PIECE_COUNT,
+};
+#define LEGACY_VILLAGE_GROUPS(X) \
+    X("blacksmith", LV_BIT(BLACKSMITH)) \
+    X("smith", LV_BIT(BLACKSMITH)) \
+    X("house", LV_RESIDENTIAL | LV_PROFESSION) \
+    X("residential", LV_RESIDENTIAL) \
+    X("profession_house", LV_PROFESSION) \
+    X("small_house", LV_BIT(HOUSE_SMALL)) \
+    X("large_house", LV_BIT(HOUSE_LARGE)) \
+    X("wood_hut", LV_BIT(WOOD_HUT)) \
+    X("library", LV_BIT(LIBRARY)) \
+    X("librarian", LV_BIT(LIBRARY)) \
+    X("church", LV_BIT(CHURCH)) \
+    X("temple", LV_BIT(CHURCH)) \
+    X("cleric", LV_BIT(CHURCH)) \
+    X("butcher", LV_BIT(BUTCHER)) \
+    X("farm", LV_FARMS) \
+    X("farmer", LV_FARMS) \
+    X("well", LV_BIT(WELL)) \
+    X("road", LV_BIT(ROAD)) \
+    X("street", LV_BIT(ROAD)) \
+    X("lamp", LV_BIT(LAMP)) \
+    X("zombie", LV_ZOMBIE)
+
+#define LEGACY_PIECE(kind, name) \
+    [LV_##kind] = MCSEED_PIECE(MCSEED_ID_VILLAGE, MCSEED_PIECE_EXACT, 0, "village/" name)
+#define LEGACY_GROUP(name, mask) MCSEED_PIECE(MCSEED_ID_VILLAGE, MCSEED_PIECE_EXACT, 1, name),
+static const McSeedPieceInfo LEGACY_VILLAGE_SELECTORS[] = {
+    LEGACY_PIECE(HOUSE_SMALL, "house_small"),
+    LEGACY_PIECE(CHURCH, "church"),
+    LEGACY_PIECE(LIBRARY, "library"),
+    LEGACY_PIECE(WOOD_HUT, "wood_hut"),
+    LEGACY_PIECE(BUTCHER, "butcher"),
+    LEGACY_PIECE(FIELD_LARGE, "field_large"),
+    LEGACY_PIECE(FIELD_SMALL, "field_small"),
+    LEGACY_PIECE(BLACKSMITH, "blacksmith"),
+    LEGACY_PIECE(HOUSE_LARGE, "house_large"),
+    LEGACY_PIECE(WELL, "well"),
+    LEGACY_PIECE(ROAD, "road"),
+    LEGACY_PIECE(LAMP, "lamp"),
+    LEGACY_VILLAGE_GROUPS(LEGACY_GROUP)
+};
+#define LEGACY_GROUP_MASK(name, mask) mask,
+static const uint16_t LEGACY_GROUP_MASKS[] = {LEGACY_VILLAGE_GROUPS(LEGACY_GROUP_MASK)};
+#undef LEGACY_GROUP_MASK
+#undef LEGACY_GROUP
+#undef LEGACY_PIECE
+#undef LEGACY_VILLAGE_GROUPS
+#undef LV_BIT
 #undef MCSEED_PIECE
 
 /* Village providers supply their own selectors and fill the context's
@@ -410,6 +468,7 @@ static int structure_available(const McSeedVersion *version, const McSeedStructu
 }
 
 static int32_t generate_jigsaw_village(McSeedContext *context, Pos parent, int biome);
+static int32_t generate_legacy_village(McSeedContext *context, Pos parent, int biome);
 
 static McSeedVillageProvider village_provider(const McSeedVersion *version)
 {
@@ -417,7 +476,11 @@ static McSeedVillageProvider village_provider(const McSeedVersion *version)
     if (!version)
         return provider;
     if (version->mc <= MC_1_13) {
-        /* Register legacy selectors and generator here, without Jigsaw data. */
+        provider.selectors = LEGACY_VILLAGE_SELECTORS;
+        provider.selector_count = sizeof(LEGACY_VILLAGE_SELECTORS) / sizeof(*provider.selectors);
+        if (version->mc < MC_1_10)
+            provider.selector_count--; /* No zombie villages before 1.10. */
+        provider.generate = generate_legacy_village;
         return provider;
     }
     provider.jigsaw = mcjigsaw_village_data(version->name);
@@ -1787,6 +1850,46 @@ static int store_piece_hit(
     return 1;
 }
 
+static uint16_t legacy_village_selector_mask(
+    const McSeedVillageProvider *provider, const char *const *selectors, size_t count
+)
+{
+    uint16_t mask = 0;
+    for (size_t i = 0; i < count; i++) {
+        const char *name = without_namespace(selectors[i]);
+        for (size_t j = 0; j < provider->selector_count; j++) {
+            if (strcmp(name, provider->selectors[j].name) == 0) {
+                mask |= j < LV_PIECE_COUNT ? 1u << j : LEGACY_GROUP_MASKS[j - LV_PIECE_COUNT];
+                break;
+            }
+        }
+    }
+    return mask;
+}
+
+static int32_t generate_legacy_village(McSeedContext *context, Pos parent, int biome)
+{
+    _Static_assert(MCSEED_PIECE_BUFFER_CAPACITY >= MCSEED_JIGSAW_BUFFER_CAPACITY,
+                   "legacy village scratch buffer too small");
+    StructureVariant variant;
+    int count = mcseed_generate_legacy_village(
+        &context->overworld, parent, biome, context->piece_buffer,
+        MCSEED_JIGSAW_BUFFER_CAPACITY, &variant
+    );
+    for (int i = 0; i < count; i++) {
+        const Piece *p = &context->piece_buffer[i];
+        context->village_buffer[i] = (McJigsawPiece){
+            .name = LEGACY_VILLAGE_SELECTORS[(int)p->type].name,
+            .x = p->pos.x, .y = p->pos.y, .z = p->pos.z,
+            .box = {p->bb0.x, p->bb0.y, p->bb0.z, p->bb1.x, p->bb1.y, p->bb1.z},
+            /* Legacy elements carry selector bits instead of a template index. */
+            .element = (1u << p->type) | (variant.abandoned ? LV_ZOMBIE : 0),
+            .rotation = p->rot, .depth = p->depth,
+        };
+    }
+    return count;
+}
+
 static int32_t generate_jigsaw_village(McSeedContext *context, Pos parent, int biome)
 {
     int style = village_style_from_biome(biome);
@@ -1849,9 +1952,12 @@ static int evaluate_piece_candidate(
         int32_t count = context->village.generate(context, parent, viable_biome);
         if (count < 0)
             return -2;
+        uint16_t legacy_mask = context->version->mc <= MC_1_13
+            ? legacy_village_selector_mask(&context->village, selectors, selector_count) : 0;
         for (index = 0; index < (size_t)count; index++) {
             const McJigsawPiece *piece = &context->village_buffer[index];
-            if (!any_selector_matches(info->id, selectors, selector_count, piece->name))
+            if (legacy_mask ? !(piece->element & legacy_mask) :
+                !any_selector_matches(info->id, selectors, selector_count, piece->name))
                 continue;
             store_piece_hit(
                 hits,

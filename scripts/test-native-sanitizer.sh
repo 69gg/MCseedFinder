@@ -38,6 +38,7 @@ clang \
     native/bridge.c \
     native/gpu/reference.c \
     native/jigsaw.c \
+    native/legacy_village.c \
     vendor/cubiomes/biomenoise.c \
     vendor/cubiomes/biomes.c \
     vendor/cubiomes/finders.c \
