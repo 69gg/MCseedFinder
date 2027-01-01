@@ -478,10 +478,9 @@ void sampleNoiseColumn(TerrainNoise *params, int cellX, int cellZ, double buffer
 }
 
 int generateColumn(int x, int z, int blocks[384], const double ds00[48 + 1], const double ds01[48 + 1], const double ds10[48 + 1], const double ds11[48 + 1], int flag) {
-    const int cellHeight = 2 << 2;
+    enum { cellHeight = 2 << 2, cellWidth = 1 << 2 };
     const int minY = -64;
     const int heightScaled = floordiv(384, cellHeight);
-    const int cellWidth = 1 << 2;
     static const double percentagesXZ[4] = {0.0, 1.0 / cellWidth, 2.0 / cellWidth, 3.0 / cellWidth};
     static const double percentagesY[8] = {0.0, 1.0 / cellHeight, 2.0 / cellHeight, 3.0 / cellHeight, 4.0 / cellHeight, 5.0 / cellHeight, 6.0 / cellHeight, 7.0 / cellHeight};
 
@@ -601,10 +600,9 @@ void sampleNetherNoiseColumn(TerrainNoise *params, int cellX, int cellZ, double 
 }
 
 int generateNetherColumn(int x, int z, int blocks[128], const double ds00[16 + 1], const double ds01[16 + 1], const double ds10[16 + 1], const double ds11[16 + 1]) {
-    const int cellHeight = 2 << 2;
+    enum { cellHeight = 2 << 2, cellWidth = 1 << 2 };
     const int minY = 0;
     const int heightScaled = floordiv(128, cellHeight);
-    const int cellWidth = 1 << 2;
     static const double percentagesXZ[4] = {0.0, 1.0 / cellWidth, 2.0 / cellWidth, 3.0 / cellWidth};
     static const double percentagesY[8] = {0.0, 1.0 / cellHeight, 2.0 / cellHeight, 3.0 / cellHeight, 4.0 / cellHeight, 5.0 / cellHeight, 6.0 / cellHeight, 7.0 / cellHeight};
 
