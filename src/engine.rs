@@ -1066,6 +1066,7 @@ fn search_gpu_pipeline(
     };
     let mut buffers = GpuBuffers::default();
     let layer_coarse = accelerator.layer_spawn_plan().is_some();
+    let separate_surface = accelerator.needs_spawn() && !accelerator.refine_during_validation();
     let first_end = min(settings.batch_size as u128, candidate_count);
     let mut current = buffers.begin_batch(accelerator, settings, 0, first_end, Vec::new())?;
     buffers.finish_batch(accelerator, &mut current)?;
@@ -1089,8 +1090,7 @@ fn search_gpu_pipeline(
             current.coarse_candidates = current.candidates.len() as u128;
         }
 
-        let surface = accelerator
-            .needs_spawn()
+        let surface = separate_surface
             .then(|| workers.prepare(&mut current))
             .transpose()?;
 
@@ -1346,6 +1346,10 @@ fn evaluate_prepared_range(
             native.set_seed(candidate.seed);
             if let Some(anchor) = candidate.spawn {
                 native.set_spawn_anchor(anchor);
+            } else if let Some(estimate) = candidate.estimated_spawn {
+                // Dense single-structure search. Refine and validate with the
+                // same generator, preserving the surface height for reports.
+                native.spawn_anchor(Some(estimate))?;
             }
             let mut evaluation = Evaluation::new(native);
             // Preserve exact witnesses for the report, except during probes.
@@ -2178,7 +2182,7 @@ mod tests {
     }
 
     #[test]
-    fn ordered_partial_batches_preserve_climate_and_end_witnesses() {
+    fn ordered_partial_batches_preserve_spawn_climate_and_end_witnesses() {
         use crate::config::{CompiledFilter, conditions_from_flags};
         use crate::native::Version;
 
@@ -2198,7 +2202,8 @@ mod tests {
             &[],
         )
         .unwrap();
-        for specs in [climate, cities] {
+        let villages = conditions_from_flags(&[], &[], &["village:384".into()], &[], &[]).unwrap();
+        for (specs, fused) in [(climate, false), (cities, false), (villages, true)] {
             let filter = Arc::new(CompiledFilter::compile(Version::default(), specs).unwrap());
             let expected = (-12..12)
                 .map(|seed| super::evaluate_seed(seed, &filter).unwrap())
@@ -2222,6 +2227,10 @@ mod tests {
                         progress: false,
                     };
                     let mut backend = settings.prepare(&filter).unwrap();
+                    assert_eq!(
+                        backend.refine_during_validation(),
+                        backend.is_gpu() && fused
+                    );
                     let outcome =
                         super::search(Arc::clone(&filter), &settings, &mut backend).unwrap();
                     assert_eq!(

@@ -1100,6 +1100,24 @@ impl SearchAccelerator {
         }
     }
 
+    // With at least one expected start per required hit in the search
+    // disk, a single placement mask usually rejects little after the inner
+    // envelope. Keep the surface context on the validating worker instead.
+    pub fn refine_during_validation(&self) -> bool {
+        let Self::Gpu { plan, .. } = self else {
+            return false;
+        };
+        let [p] = plan.predicates.as_slice() else {
+            return false;
+        };
+        p.anchor_kind == GPU_ANCHOR_SPAWN
+            && plan.biomes.is_empty()
+            && self.has_gpu_spawn_estimator()
+            && predicate_supports_pair_filter(&plan.configs, p)
+            && predicate_density_score(&plan.configs, p) as f64 * std::f64::consts::PI
+                >= GPU_DENSITY_SCALE as f64
+    }
+
     pub fn layer_spawn_plan(&self) -> Option<&Arc<GpuPlan>> {
         match self {
             Self::Gpu { plan, .. }
