@@ -27,7 +27,7 @@ cargo build --release --features cuda
 cargo build --release --features rocm
 ```
 
-The build script looks up `nvcc`/`hipcc` from `PATH`, and also honors `NVCC` or `HIPCC`. GPU builds keep the full CPU search path; the default `--accelerator auto` enables the compiled backend when safe offloaded predicates exist and a device is available, or explains why and falls back to CPU. See the [GPU Acceleration Guide](docs/GPU.md) for full build requirements, pipeline details, and tuning advice.
+The build script looks up `nvcc`/`hipcc` from `PATH`, and also honors `NVCC` or `HIPCC`. GPU builds keep the full CPU search path; the default `--accelerator auto` enables the compiled backend when safe offloaded predicates exist and a device is available, or explains why and falls back to CPU. See the [GPU Acceleration Guide](docs/GPU.md) for full build requirements, pipeline details, and tuning advice, and [Multi-Version Support and Performance Optimizations](docs/OPTIMIZATIONS.md) for an overview of all multi-version and performance improvements.
 
 ## Language Switching
 
