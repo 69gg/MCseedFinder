@@ -529,6 +529,7 @@ MCSEED_GPU_INLINE int mcseed_gpu_pair_has_right_for_left(
     const McSeedGpuCandidate *candidate,
     const McSeedGpuStructureConfig *configs,
     const McSeedGpuPairPredicate *predicate,
+    int32_t left_kind,
     McSeedGpuPosition left_position,
     McSeedGpuPosition anchor_position
 )
@@ -572,6 +573,13 @@ MCSEED_GPU_INLINE int mcseed_gpu_pair_has_right_for_left(
             &configs[predicate->right_config_offset + right_config_index];
         if (right_config->kind == MCSEED_GPU_PLACEMENT_STRONGHOLD)
             return 1;
+        /* On the shared Nether grid a viable bastion excludes a fortress
+         * at the same start. Check the actual alternatives of each pair. */
+        const int exclusive = !shift &&
+            ((left_kind == MCSEED_GPU_PLACEMENT_FORTRESS &&
+              right_config->kind == MCSEED_GPU_PLACEMENT_BASTION) ||
+             (left_kind == MCSEED_GPU_PLACEMENT_BASTION &&
+              right_config->kind == MCSEED_GPU_PLACEMENT_FORTRESS));
         const McSeedGpuRegionRange xs = mcseed_gpu_region_range(
             right_config, projected_left_position.x, pair_radius
         );
@@ -588,6 +596,8 @@ MCSEED_GPU_INLINE int mcseed_gpu_pair_has_right_for_left(
                         (int32_t)right_region_z,
                         &right_position
                     ) &&
+                    (!exclusive || right_position.x != left_position.x ||
+                        right_position.z != left_position.z) &&
                     mcseed_gpu_within_radius(
                         right_position,
                         projected_anchor_position.x,
@@ -672,6 +682,7 @@ MCSEED_GPU_INLINE int mcseed_gpu_pair_group_matches(
                             candidate,
                             configs,
                             predicate,
+                            left_config->kind,
                             left_position,
                             anchor_position
                         )) {

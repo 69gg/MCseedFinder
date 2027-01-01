@@ -309,10 +309,9 @@ impl GpuStageTimings {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
 struct WorkItem {
     start: u128,
-    end: u128,
+    shards: Shards,
     result_limit: usize,
 }
 
@@ -326,31 +325,46 @@ struct PreparedCandidate {
 
 struct CandidateJob {
     candidates: Vec<PreparedCandidate>,
+    shards: Shards,
+}
+
+// Both backends claim monotonically increasing ranges. The channels publish
+// the batch, so the counter only assigns work and needs no memory barrier.
+struct Shards {
     next: AtomicUsize,
-    shard_size: usize,
+    size: usize,
+    len: usize,
+}
+
+impl Shards {
+    fn new(len: usize, worker_count: usize) -> Self {
+        let shards = worker_count
+            .saturating_mul(DYNAMIC_SHARDS_PER_WORKER)
+            .max(1);
+        Self {
+            next: AtomicUsize::new(0),
+            size: (len / shards).max(1),
+            len,
+        }
+    }
+
+    fn claim(&self) -> Option<std::ops::Range<usize>> {
+        let shard = self.next.fetch_add(1, Ordering::Relaxed);
+        let start = shard.saturating_mul(self.size);
+        (start < self.len).then(|| start..start.saturating_add(self.size).min(self.len))
+    }
 }
 
 impl CandidateJob {
     fn new(candidates: Vec<PreparedCandidate>, worker_count: usize) -> Self {
-        let shards = worker_count
-            .saturating_mul(DYNAMIC_SHARDS_PER_WORKER)
-            .max(1);
-        let shard_size = (candidates.len() / shards).max(1);
         Self {
+            shards: Shards::new(candidates.len(), worker_count),
             candidates,
-            next: AtomicUsize::new(0),
-            shard_size,
         }
     }
 
-    // The channel publishes an immutable batch. The index only assigns
-    // disjoint ranges, so it does not need to synchronize candidate data.
     fn take_chunk(&self) -> Option<&[PreparedCandidate]> {
-        let start = self.next.fetch_add(self.shard_size, Ordering::Relaxed);
-        let end = start
-            .saturating_add(self.shard_size)
-            .min(self.candidates.len());
-        (start < end).then(|| &self.candidates[start..end])
+        self.shards.claim().map(|range| &self.candidates[range])
     }
 }
 
@@ -396,8 +410,8 @@ enum SpawnPreparation {
 }
 
 enum WorkerCommand {
-    Search(WorkItem),
-    PrepareSpawn(Arc<CandidateJob>, SpawnPreparation, Vec<PreparedCandidate>),
+    Search(Arc<WorkItem>),
+    PrepareSpawn(Arc<CandidateJob>, Vec<PreparedCandidate>),
     Evaluate(Arc<CandidateJob>, usize),
 }
 
@@ -438,7 +452,8 @@ struct Evaluation<'a> {
     end_gateway: Option<Position>,
     stronghold_portals: Vec<(i32, i32, NativePieceHit)>,
     village_scan: Option<VillageScan>,
-    keep_biome_hits: bool,
+    end_scan: Option<(StructureQuery, native::ScanResult)>,
+    keep_scan_hits: bool,
     biome_scan: Option<(BiomeQuery, native::ScanResult)>,
 }
 
@@ -449,6 +464,14 @@ struct BiomeQuery {
     anchor: (i32, i32),
     radius: u32,
     y_range: (i32, i32),
+    limit: u64,
+}
+
+#[derive(PartialEq)]
+struct StructureQuery {
+    id: i32,
+    anchor: (i32, i32),
+    radius: u32,
     limit: u64,
 }
 
@@ -474,27 +497,23 @@ pub fn evaluate_seed(seed: i64, filter: &CompiledFilter) -> Result<SeedReport> {
     evaluation.report(seed, filter)
 }
 
-// A GPU placement hit does not guarantee a viable village biome. For a
-// selective eye count, check the cheap parent first, then locate the portal,
-// and build the jigsaw only for survivors. Only modify the flattened AND
-// search path. The report tree retains all original conditions and their order.
-fn plan_gpu_validation(filter: &mut CompiledFilter) {
-    if !filter.version.gpu_stronghold || filter.version.legacy_village {
+// Require a viable parent before resolving gateway terrain or a selective
+// portal. Defer village layout to survivors. The report tree is unchanged.
+fn plan_validation(filter: &mut CompiledFilter) {
+    if filter.version.legacy_village {
         return;
     }
     let CompiledCondition::All(required) = &mut filter.search_root else {
         return;
     };
-    let Some(eyes) = required.iter().position(|condition| {
+    let eyes = required.iter().position(|condition| {
         matches!(
             condition,
             CompiledCondition::StrongholdEyes { min_eyes, max_eyes, .. }
-                if *min_eyes > 1 || *max_eyes == 0
+                if filter.version.gpu_stronghold && (*min_eyes > 1 || *max_eyes == 0)
         )
-    }) else {
-        return;
-    };
-    let Some((village, viable)) = required[..eyes]
+    });
+    let Some((village, viable)) = required[..eyes.unwrap_or(required.len())]
         .iter()
         .enumerate()
         .find_map(|(i, condition)| match condition {
@@ -520,8 +539,36 @@ fn plan_gpu_validation(filter: &mut CompiledFilter) {
     else {
         return;
     };
-    required[village..=eyes].rotate_right(1);
-    required.insert(village, viable);
+    let gateway = required[..village].iter().position(|condition| {
+        matches!(
+            condition,
+            CompiledCondition::StructureNear {
+                anchor: Anchor::EndGateway,
+                ..
+            } | CompiledCondition::StructurePieceNear {
+                anchor: Anchor::EndGateway,
+                ..
+            }
+        )
+    });
+    if let Some(eyes) = eyes {
+        required[village..=eyes].rotate_right(1);
+    }
+    if eyes.is_some() || gateway.is_some() {
+        required.insert(gateway.unwrap_or(village), viable);
+    }
+}
+
+// Only a direct conjunct can reject a seed on its own. Nested mandatory
+// conjunctions have already been flattened in the search tree.
+fn required_spawn_biomes(filter: &CompiledFilter) -> Option<&[native::BiomeInfo]> {
+    let CompiledCondition::All(required) = &filter.search_root else {
+        return None;
+    };
+    required.iter().find_map(|condition| match condition {
+        CompiledCondition::SpawnBiome { targets } => Some(targets.as_slice()),
+        _ => None,
+    })
 }
 
 pub fn search(
@@ -531,14 +578,15 @@ pub fn search(
 ) -> Result<SearchOutcome> {
     settings.validate()?;
     let started = Instant::now();
-    if accelerator.is_gpu() {
-        plan_gpu_validation(Arc::make_mut(&mut filter));
-    }
+    plan_validation(Arc::make_mut(&mut filter));
     let candidate_count = settings.mode.candidate_count();
-    let cpu_prefilter = (!accelerator.is_gpu())
-        .then(|| GpuPlan::compile(&filter))
-        .transpose()?
-        .filter(GpuPlan::has_pre_spawn_stage);
+    let early_biomes = required_spawn_biomes(&filter).filter(|_| accelerator.has_biome_filter());
+    let cpu_prefilter = if accelerator.is_gpu() {
+        accelerator.layer_spawn_plan().cloned()
+    } else {
+        let plan = GpuPlan::compile(&filter)?;
+        plan.has_pre_spawn_stage().then(|| Arc::new(plan))
+    };
     let worker_count = min(
         settings.threads,
         usize::try_from(candidate_count).unwrap_or(settings.threads),
@@ -553,7 +601,7 @@ pub fn search(
             let (task_sender, task_receiver) = mpsc::channel::<WorkerCommand>();
             let (reply_sender, reply_receiver) = mpsc::channel::<WorkerReply>();
             let filter = Arc::clone(&filter);
-            let cpu_prefilter = cpu_prefilter.as_ref();
+            let cpu_prefilter = cpu_prefilter.as_deref();
             let mode = settings.mode;
             let handle = std::thread::Builder::new()
                 .name(format!("mcseed-worker-{}", worker + 1))
@@ -570,15 +618,22 @@ pub fn search(
                     }
                     while let Ok(command) = task_receiver.recv() {
                         let reply = match command {
-                            WorkerCommand::Search(work) => WorkerReply::Complete(
-                                search_index_range(work, mode, &filter, cpu_prefilter, &mut native),
-                            ),
-                            WorkerCommand::PrepareSpawn(job, preparation, buffer) => {
+                            WorkerCommand::Search(work) => {
+                                WorkerReply::Complete(search_index_range(
+                                    &work,
+                                    mode,
+                                    &filter,
+                                    cpu_prefilter,
+                                    &mut native,
+                                ))
+                            }
+                            WorkerCommand::PrepareSpawn(job, buffer) => {
                                 WorkerReply::Prepared(prepare_spawn_job(
                                     &job,
-                                    preparation,
                                     buffer,
                                     &mut native,
+                                    cpu_prefilter,
+                                    early_biomes,
                                 ))
                             }
                             WorkerCommand::Evaluate(job, result_limit) => WorkerReply::Complete(
@@ -645,15 +700,14 @@ pub fn search(
                 let active_workers = min(worker_count, batch_length as usize);
                 let remaining = settings.result_limit(reports.len());
 
+                let work = Arc::new(WorkItem {
+                    start: cursor,
+                    shards: Shards::new(batch_length as usize, active_workers),
+                    result_limit: remaining,
+                });
                 for (worker, sender) in task_senders.iter().take(active_workers).enumerate() {
-                    let start = cursor + batch_length * worker as u128 / active_workers as u128;
-                    let end = cursor + batch_length * (worker + 1) as u128 / active_workers as u128;
                     sender
-                        .send(WorkerCommand::Search(WorkItem {
-                            start,
-                            end,
-                            result_limit: remaining,
-                        }))
+                        .send(WorkerCommand::Search(Arc::clone(&work)))
                         .with_context(|| {
                             if is_zh() {
                                 format!("无法向搜索工作线程 {} 派发任务", worker + 1)
@@ -943,11 +997,7 @@ struct GpuWorkers<'a> {
 }
 
 impl GpuWorkers<'_> {
-    fn prepare(
-        &mut self,
-        batch: &mut GpuSpawnPipelineBatch,
-        precision: SpawnPreparation,
-    ) -> Result<Arc<CandidateJob>> {
+    fn prepare(&mut self, batch: &mut GpuSpawnPipelineBatch) -> Result<Arc<CandidateJob>> {
         batch.active_workers = min(batch.active_workers, batch.candidates.len());
         let job = Arc::new(CandidateJob::new(
             std::mem::take(&mut batch.candidates),
@@ -962,7 +1012,6 @@ impl GpuWorkers<'_> {
             sender
                 .send(WorkerCommand::PrepareSpawn(
                     Arc::clone(&job),
-                    precision,
                     std::mem::take(buffer),
                 ))
                 .context(tr("failed to dispatch spawn job", "无法派发出生点任务"))?;
@@ -1016,7 +1065,8 @@ fn search_gpu_pipeline(
         buffers: (0..worker_count).map(|_| Vec::new()).collect(),
     };
     let mut buffers = GpuBuffers::default();
-    let staged = accelerator.has_gpu_spawn_estimator();
+    let layer_coarse = accelerator.layer_spawn_plan().is_some();
+    let separate_surface = accelerator.needs_spawn() && !accelerator.refine_during_validation();
     let first_end = min(settings.batch_size as u128, candidate_count);
     let mut current = buffers.begin_batch(accelerator, settings, 0, first_end, Vec::new())?;
     buffers.finish_batch(accelerator, &mut current)?;
@@ -1034,26 +1084,14 @@ fn search_gpu_pipeline(
     let mut gpu_timings = GpuStageTimings::default();
 
     loop {
-        // Older versions use the same worker pool for the CPU estimate and
-        // final surface pass. Their coarse mask still runs on the GPU.
-        if accelerator.has_coarse_stage() && !staged {
-            let start = Instant::now();
-            let job = workers.prepare(&mut current, SpawnPreparation::Estimate)?;
-            workers.collect(&mut current, job)?;
-            current.timings.spawn_estimation += start.elapsed();
-
-            let start = Instant::now();
-            buffers.load(&current.candidates, SpawnPreparation::Estimate)?;
-            accelerator.filter_coarse(&buffers.input, &mut buffers.mask)?;
+        // Layer-based estimates, their mask and the spiral share one native
+        // context. Charge this fused work to surface refinement.
+        if layer_coarse {
             current.coarse_candidates = current.candidates.len() as u128;
-            buffers.retain(&mut current.candidates);
-            current.coarse_survivors = current.candidates.len() as u128;
-            current.timings.coarse_filter += start.elapsed();
         }
 
-        let surface = accelerator
-            .needs_spawn()
-            .then(|| workers.prepare(&mut current, SpawnPreparation::Exact))
+        let surface = separate_surface
+            .then(|| workers.prepare(&mut current))
             .transpose()?;
 
         // Double buffer in search order. The GPU computes the next outer
@@ -1083,6 +1121,9 @@ fn search_gpu_pipeline(
         if let Some(job) = surface {
             let start = Instant::now();
             workers.collect(&mut current, job)?;
+            if layer_coarse {
+                current.coarse_survivors = current.candidates.len() as u128;
+            }
             current.timings.spawn_refinement += start.elapsed();
 
             let start = Instant::now();
@@ -1203,7 +1244,7 @@ fn search_gpu_pipeline(
 }
 
 fn search_index_range(
-    work: WorkItem,
+    work: &WorkItem,
     mode: SearchMode,
     filter: &CompiledFilter,
     prefilter: Option<&GpuPlan>,
@@ -1211,14 +1252,40 @@ fn search_index_range(
 ) -> Result<WorkResult> {
     let mut reports = Vec::new();
     let mut checked = 0_u128;
-    for index in work.start..work.end {
+    // Preserve the cheap fixed-anchor short circuit. Do not initialize the
+    // overworld early if exact validation can reject without a spawn.
+    let coarse = prefilter.filter(|_| {
+        let CompiledCondition::All(children) = &filter.search_root else {
+            return false;
+        };
+        matches!(
+            children.first(),
+            Some(
+                CompiledCondition::StructureNear {
+                    anchor: Anchor::Spawn | Anchor::NetherSpawn,
+                    ..
+                } | CompiledCondition::StructurePieceNear {
+                    anchor: Anchor::Spawn | Anchor::NetherSpawn,
+                    ..
+                }
+            )
+        )
+    });
+    for offset in std::iter::from_fn(|| work.shards.claim()).flatten() {
+        let index = work.start + offset as u128;
         let seed = mode.seed_at(index)?;
         checked += 1;
         if prefilter.is_some_and(|plan| !plan.cpu_pre_spawn_matches(seed)) {
             continue;
         }
         native.set_seed(seed);
+        if let Some(plan) = coarse
+            && !plan.cpu_coarse_matches(seed, native)?
+        {
+            continue;
+        }
         let mut evaluation = Evaluation::new(native);
+        evaluation.keep_scan_hits = work.result_limit > 0;
         let matched = evaluation.evaluate(&filter.search_root, false)?.matched;
         if matched && work.result_limit > 0 {
             reports.push(IndexedReport {
@@ -1235,23 +1302,29 @@ fn search_index_range(
 
 fn prepare_spawn_job(
     job: &CandidateJob,
-    preparation: SpawnPreparation,
     mut prepared: Vec<PreparedCandidate>,
     native: &mut NativeContext,
+    layer_plan: Option<&GpuPlan>,
+    early_biomes: Option<&[native::BiomeInfo]>,
 ) -> Result<Vec<PreparedCandidate>> {
     prepared.clear();
     while let Some(chunk) = job.take_chunk() {
         for mut candidate in chunk.iter().copied() {
             native.set_seed(candidate.seed);
-            match preparation {
-                SpawnPreparation::Estimate => {
-                    candidate.estimated_spawn = Some(native.estimated_spawn()?)
+            if let Some(plan) = layer_plan
+                && !plan.cpu_coarse_matches(candidate.seed, native)?
+            {
+                continue;
+            }
+            // Legacy random walks without an estimate must start at locateBiome.
+            candidate.spawn = Some(native.spawn_anchor(candidate.estimated_spawn)?);
+            // Reuse the surface height while it is still resident.
+            // Skip the whole GPU climate disk for a rejected spawn.
+            if let Some(targets) = early_biomes {
+                let biome = native.spawn_raw()?.biome_id;
+                if !targets.iter().any(|target| target.id == biome) {
+                    continue;
                 }
-                SpawnPreparation::Exact => {
-                    // Legacy random walks without an estimate must start at locateBiome.
-                    candidate.spawn = Some(native.spawn_anchor(candidate.estimated_spawn)?);
-                }
-                SpawnPreparation::None => unreachable!("spawn job requires an anchor"),
             }
             prepared.push(candidate);
         }
@@ -1273,11 +1346,14 @@ fn evaluate_prepared_range(
             native.set_seed(candidate.seed);
             if let Some(anchor) = candidate.spawn {
                 native.set_spawn_anchor(anchor);
+            } else if let Some(estimate) = candidate.estimated_spawn {
+                // Dense single-structure search. Refine and validate with the
+                // same generator, preserving the surface height for reports.
+                native.spawn_anchor(Some(estimate))?;
             }
             let mut evaluation = Evaluation::new(native);
-            // A climate survivor is much more likely to need a report.
-            // Retain the exact CPU witnesses once, except during probes.
-            evaluation.keep_biome_hits = result_limit > 0;
+            // Preserve exact witnesses for the report, except during probes.
+            evaluation.keep_scan_hits = result_limit > 0;
             if evaluation.evaluate(&filter.search_root, false)?.matched && result_limit > 0 {
                 reports.push(IndexedReport {
                     index: candidate.index,
@@ -1302,7 +1378,8 @@ impl<'a> Evaluation<'a> {
             end_gateway: None,
             stronghold_portals: Vec::new(),
             village_scan: None,
-            keep_biome_hits: false,
+            end_scan: None,
+            keep_scan_hits: false,
             biome_scan: None,
         }
     }
@@ -1394,11 +1471,11 @@ impl<'a> Evaluation<'a> {
                         *y_min,
                         *y_max,
                         limit,
-                        collect || self.keep_biome_hits,
+                        collect || self.keep_scan_hits,
                     )?
                 };
                 let matched = count_matches(scan.found, *min_count, *max_count);
-                if !collect && matched && self.keep_biome_hits {
+                if !collect && matched && self.keep_scan_hits {
                     self.biome_scan = Some((query, scan));
                     return Ok(ConditionOutcome {
                         matched,
@@ -1470,18 +1547,36 @@ impl<'a> Evaluation<'a> {
                         lower_bound = true;
                         break;
                     }
-                    let scan = self.native.find_structure(
-                        target.id,
-                        anchor_x,
-                        anchor_z,
-                        *radius,
-                        limit - found,
-                        collect,
-                    )?;
+                    let query = StructureQuery {
+                        id: target.id,
+                        anchor: (anchor_x, anchor_z),
+                        radius: *radius,
+                        limit: limit - found,
+                    };
+                    let remember = *dimension == Dimension::End && self.keep_scan_hits;
+                    let scan = if let Some((_, scan)) = self
+                        .end_scan
+                        .take_if(|(previous, _)| collect && *previous == query)
+                    {
+                        scan
+                    } else {
+                        self.native.find_structure(
+                            target.id,
+                            anchor_x,
+                            anchor_z,
+                            *radius,
+                            query.limit,
+                            collect || remember,
+                        )?
+                    };
                     found = found.checked_add(scan.found).ok_or_else(|| {
                         anyhow!("{}", tr("structure count overflow", "结构计数溢出"))
                     })?;
                     lower_bound |= scan.limit_reached;
+                    if !collect && remember {
+                        self.end_scan = Some((query, scan));
+                        continue;
+                    }
                     if collect {
                         hits.extend(scan.hits.iter().map(|hit| HitReport {
                             name: target.name.clone(),
@@ -1988,7 +2083,7 @@ mod tests {
         .unwrap();
         let mut filter = CompiledFilter::compile(version, specs).unwrap();
         let original = filter.clone();
-        super::plan_gpu_validation(&mut filter);
+        super::plan_validation(&mut filter);
         let mut native = NativeContext::new(version).unwrap();
         // Include a hit from the archived random window and both signs of seed.
         for seed in [-36_645_041_905_160_235, 0, 1, -2] {
@@ -2065,6 +2160,86 @@ mod tests {
                     assert!((1..64).contains(&result.gpu_pre_spawn_survivors));
                     assert_eq!(result.gpu_coarse_candidates > 0, name == "1.16.5");
                     assert_eq!(result.gpu_outer_coarse_candidates, 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_required_spawn_biomes_can_prune_a_climate_scan() {
+        use crate::config::CompiledFilter;
+        use crate::native::Version;
+
+        let specs = serde_json::from_str(
+            r#"[
+            {"type":"any","conditions":[{"type":"spawn_biome","any_of":["plains"]}]},
+            {"type":"not","condition":{"type":"spawn_biome","any_of":["desert"]}}
+        ]"#,
+        )
+        .unwrap();
+        let filter = CompiledFilter::compile(Version::default(), specs).unwrap();
+        assert!(super::required_spawn_biomes(&filter).is_none());
+    }
+
+    #[test]
+    fn ordered_partial_batches_preserve_spawn_climate_and_end_witnesses() {
+        use crate::config::{CompiledFilter, conditions_from_flags};
+        use crate::native::Version;
+
+        let climate = conditions_from_flags(
+            &["plains,forest".into()],
+            &["overworld:plains:256:64".into()],
+            &[],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let cities = conditions_from_flags(
+            &[],
+            &[],
+            &["end_city:512".into(), "end_city:768".into()],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let villages = conditions_from_flags(&[], &[], &["village:384".into()], &[], &[]).unwrap();
+        for (specs, fused) in [(climate, false), (cities, false), (villages, true)] {
+            let filter = Arc::new(CompiledFilter::compile(Version::default(), specs).unwrap());
+            let expected = (-12..12)
+                .map(|seed| super::evaluate_seed(seed, &filter).unwrap())
+                .filter(|report| report.matched)
+                .collect::<Vec<_>>();
+            assert!(expected.len() > 3 && expected.len() < 24);
+            for accelerator in [AcceleratorKind::Cpu, AcceleratorKind::Auto] {
+                for results in [3, 24] {
+                    let mut settings = SearchSettings {
+                        mode: SearchMode::Sequential {
+                            start: -12,
+                            end: 12,
+                        },
+                        results,
+                        threads: 4,
+                        batch_size: 7,
+                        accelerator,
+                        gpu_device: None,
+                        gpu_memory_limit_mb: None,
+                        probe_duration: None,
+                        progress: false,
+                    };
+                    let mut backend = settings.prepare(&filter).unwrap();
+                    assert_eq!(
+                        backend.refine_during_validation(),
+                        backend.is_gpu() && fused
+                    );
+                    let outcome =
+                        super::search(Arc::clone(&filter), &settings, &mut backend).unwrap();
+                    assert_eq!(
+                        serde_json::to_vec(&outcome.reports).unwrap(),
+                        serde_json::to_vec(&expected[..results.min(expected.len())]).unwrap()
+                    );
+                    if results == 24 {
+                        assert_eq!(outcome.checked, 24);
+                    }
                 }
             }
         }
