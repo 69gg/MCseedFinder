@@ -929,17 +929,3 @@ int main(void)
     puts("native ASan/UBSan smoke test passed");
     return 0;
 }
-
-/* The standalone Clang sanitizer driver still lists the pre-split source
- * files. Supply the new dependencies of finders.c in its test unit. */
-#if defined(__clang__)
-#if __has_feature(address_sanitizer)
-#include "xrms.c"
-#include "sin.c"
-#include "features/abandoned_camp.c"
-#include "features/end_city.c"
-#include "features/fortress.c"
-#include "features/mineshaft.c"
-#include "features/ocean_ruin.c"
-#endif
-#endif

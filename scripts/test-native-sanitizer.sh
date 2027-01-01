@@ -21,6 +21,7 @@ cd "$project_root"
 clang \
     -std=c11 \
     -fwrapv \
+    -ffp-contract=off \
     -O1 \
     -g \
     -Wall \
@@ -33,24 +34,21 @@ clang \
     -fno-sanitize=function \
     -I native \
     -I vendor/cubiomes \
-    native/version.c \
-    native/gpu/spawn_config.c \
-    native/gpu/biome_config.c \
-    native/bridge.c \
-    native/gpu/reference.c \
-    native/jigsaw.c \
-    native/legacy_village.c \
+    native/*.c \
+    native/gpu/*.c \
     vendor/cubiomes/biomenoise.c \
     vendor/cubiomes/biomes.c \
+    vendor/cubiomes/carver.c \
     vendor/cubiomes/finders.c \
     vendor/cubiomes/generator.c \
     vendor/cubiomes/layers.c \
     vendor/cubiomes/noise.c \
     vendor/cubiomes/quadbase.c \
+    vendor/cubiomes/sin.c \
     vendor/cubiomes/terrainnoise.c \
     vendor/cubiomes/util.c \
-    vendor/cubiomes/xradv.c \
-    vendor/cubiomes/features/stronghold.c \
+    vendor/cubiomes/xrms.c \
+    vendor/cubiomes/features/*.c \
     tests/native_smoke.c \
     -lm \
     -o "$sanitizer_binary"
