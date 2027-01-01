@@ -1,0 +1,27 @@
+{
+  "version": "26.4.1",
+  "search": {
+    "random": true,
+    "random_seed": 20270101,
+    "max_attempts": 10000,
+    "results": 3,
+    "batch_size": 64
+  },
+  "conditions": [
+    {
+      "type": "structure_near",
+      "any_of": ["abandoned_camp"],
+      "anchor": "spawn",
+      "radius": 256
+    },
+    {
+      "type": "biome_near",
+      "dimension": "overworld",
+      "any_of": ["ice_caves"],
+      "anchor": "spawn",
+      "radius": 512,
+      "y_min": -32,
+      "y_max": 0
+    }
+  ]
+}
