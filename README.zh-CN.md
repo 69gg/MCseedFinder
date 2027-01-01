@@ -356,9 +356,12 @@ JSON 中也可以启用随机模式。随机模式不能同时设置 `start`/`en
 
 ## 测试
 
+运行 `python3 scripts/benchmark.py --backend cpu --tag local` 可自动构建 release 并测试上述七份模板和纯生物群系场景。将后端换成 `rocm` 或 `cuda` 即可使用对应的 GPU 构建。详见[阶段一性能基线和复现步骤](docs/benchmarks/README.md)。
+
 ```bash
 cargo test --offline
 cargo clippy --all-targets --offline -- -D warnings
+python3 -m unittest discover -s tests -p 'test_benchmark.py'
 sh scripts/test-native-sanitizer.sh
 
 # 安装对应 SDK 后额外验证 GPU 变体

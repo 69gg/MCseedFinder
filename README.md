@@ -356,9 +356,12 @@ For long-term playthrough seeds, save witness coordinates with `check` and do on
 
 ## Testing
 
+Run `python3 scripts/benchmark.py --backend cpu --tag local` to build in release mode and benchmark the seven presets plus a biome-only search. Use `rocm` or `cuda` for the corresponding GPU build. See the [Phase 1 baseline and reproduction steps](docs/benchmarks/README.md).
+
 ```bash
 cargo test --offline
 cargo clippy --all-targets --offline -- -D warnings
+python3 -m unittest discover -s tests -p 'test_benchmark.py'
 sh scripts/test-native-sanitizer.sh
 
 # Additional GPU variant verification when the corresponding SDK is installed
