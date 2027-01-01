@@ -88,6 +88,21 @@ static void assert_climate_witnesses(int32_t version_id)
             537, y, y, 1, &first, 1, &found, &limited) == 0);
         assert(found == 1 && limited && first.id == biome && first.y == y);
         assert(getBiomeAt(&g, 4, first.x >> 2, y >> 2, first.z >> 2) == biome);
+        if (biome == ice_caves || biome == sulfur_caves) {
+            McSeedGpuBiomePredicate p;
+            assert(mcseed_gpu_biome_config(version_id, &biome, 1, y, y, 537, &p));
+            assert(p.cave.count == 1 && p.cave.biome_id == biome);
+            assert(p.cave.mask_words > 1 && p.cave.mask_words <= MCSEED_GPU_CAVE_WORDS);
+            uint32_t grid[MCSEED_GPU_CAVE_WORDS];
+            memset(grid, 0xff, sizeof(grid));
+            grid[p.cave.mask_words-1] = 0; /* retain the whole padded disk */
+            McSeedHit actual;
+            assert(mcseed_find_biomes_masked(ctx, DIM_OVERWORLD, &biome, 1, x, z,
+                537, y, y, 1, &actual, 1, &found, &limited, grid, p.cave.mask_words) == 0);
+            assert(found == 1 && limited && actual.x == first.x && actual.z == first.z);
+            assert(actual.y == first.y && actual.id == first.id);
+            assert(!mcseed_gpu_biome_config(version_id, &biome, 1, y, y-1, 537, &p));
+        }
         McSeedGpuBiomeBounds bounds;
         int active = mcseed_gpu_biome_bounds(version_id, &biome, 1, &bounds);
         if (biome == sulfur_caves || biome == ice_caves || biome == dappled_forest)

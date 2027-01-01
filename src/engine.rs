@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
-use crate::accelerator::{AcceleratorInfo, AcceleratorKind, GpuPlan, SearchAccelerator};
+use crate::accelerator::{AcceleratorInfo, AcceleratorKind, CaveGrids, GpuPlan, SearchAccelerator};
 use crate::config::{Anchor, CompiledCondition, CompiledFilter};
 use crate::domain::{Dimension, Position, SpawnInfo, project_to_nether};
 use crate::i18n::{is_zh, tr};
@@ -317,6 +317,7 @@ struct WorkItem {
 
 #[derive(Clone, Copy)]
 struct PreparedCandidate {
+    grid_slot: usize,
     index: u128,
     seed: i64,
     estimated_spawn: Option<Position>,
@@ -324,6 +325,7 @@ struct PreparedCandidate {
 }
 
 struct CandidateJob {
+    grids: Option<CaveGrids>,
     candidates: Vec<PreparedCandidate>,
     shards: Shards,
 }
@@ -358,6 +360,7 @@ impl Shards {
 impl CandidateJob {
     fn new(candidates: Vec<PreparedCandidate>, worker_count: usize) -> Self {
         Self {
+            grids: None,
             shards: Shards::new(candidates.len(), worker_count),
             candidates,
         }
@@ -427,6 +430,7 @@ struct WorkResult {
 
 #[derive(Default)]
 struct GpuSpawnPipelineBatch {
+    grids: Option<CaveGrids>,
     end: u128,
     active_workers: usize,
     candidate_count: usize,
@@ -455,6 +459,7 @@ struct Evaluation<'a> {
     end_scan: Option<(StructureQuery, native::ScanResult)>,
     keep_scan_hits: bool,
     biome_scan: Option<(BiomeQuery, native::ScanResult)>,
+    cave_grid: Option<(&'a CaveGrids, usize)>,
 }
 
 #[derive(PartialEq)]
@@ -961,7 +966,7 @@ impl GpuBuffers {
     ) -> Result<()> {
         let start = Instant::now();
         self.load(&batch.candidates, SpawnPreparation::None)?;
-        accelerator.filter_pre_spawn(&self.input, &mut self.mask)?;
+        batch.grids = accelerator.filter_pre_spawn(&self.input, &mut self.mask)?;
         self.retain(&mut batch.candidates);
         if !accelerator.needs_spawn() && accelerator.has_biome_filter() {
             batch.timings.exact_filter += start.elapsed();
@@ -987,6 +992,7 @@ impl GpuBuffers {
         candidates.reserve(candidate_count);
         for index in start..end {
             candidates.push(PreparedCandidate {
+                grid_slot: candidates.len(),
                 index,
                 seed: settings.mode.seed_at(index)?,
                 estimated_spawn: None,
@@ -1154,7 +1160,14 @@ fn search_gpu_pipeline(
 
             let start = Instant::now();
             buffers.load(&current.candidates, SpawnPreparation::Exact)?;
-            accelerator.filter(&buffers.input, &mut buffers.mask)?;
+            current.grids = accelerator.filter(&buffers.input, &mut buffers.mask)?;
+            // Parallel spawn workers return groups in completion order.
+            // Bind the grid before compaction and sorting by search index.
+            if current.grids.is_some() {
+                for (slot, candidate) in current.candidates.iter_mut().enumerate() {
+                    candidate.grid_slot = slot;
+                }
+            }
             buffers.retain(&mut current.candidates);
             current.timings.exact_filter += start.elapsed();
         }
@@ -1164,10 +1177,12 @@ fn search_gpu_pipeline(
         current.active_workers = min(current.active_workers, survivor_count);
         checked += (current.candidate_count - survivor_count) as u128;
         current.candidates.sort_unstable_by_key(|c| c.index);
-        let validation = Arc::new(CandidateJob::new(
+        let mut validation = CandidateJob::new(
             std::mem::take(&mut current.candidates),
             current.active_workers,
-        ));
+        );
+        validation.grids = current.grids.take();
+        let validation = Arc::new(validation);
         for sender in task_senders.iter().take(current.active_workers) {
             sender
                 .send(WorkerCommand::Evaluate(Arc::clone(&validation), remaining))
@@ -1384,6 +1399,7 @@ fn evaluate_prepared_range(
                 native.spawn_anchor(Some(estimate))?;
             }
             let mut evaluation = Evaluation::new(native);
+            evaluation.cave_grid = job.grids.as_ref().map(|grids| (grids, candidate.grid_slot));
             // Preserve exact witnesses for the report, except during probes.
             evaluation.keep_scan_hits = result_limit > 0;
             if evaluation.evaluate(&filter.search_root, false)?.matched && result_limit > 0 {
@@ -1413,6 +1429,7 @@ impl<'a> Evaluation<'a> {
             end_scan: None,
             keep_scan_hits: false,
             biome_scan: None,
+            cave_grid: None,
         }
     }
 
@@ -1504,6 +1521,8 @@ impl<'a> Evaluation<'a> {
                         *y_max,
                         limit,
                         collect || self.keep_scan_hits,
+                        self.cave_grid
+                            .and_then(|(grids, slot)| grids.for_query(slot, condition)),
                     )?
                 };
                 let matched = count_matches(scan.found, *min_count, *max_count);
@@ -2036,6 +2055,7 @@ mod tests {
     #[test]
     fn gpu_candidates_require_the_requested_spawn_precision() {
         let mut candidate = PreparedCandidate {
+            grid_slot: 0,
             index: 0,
             seed: -1,
             estimated_spawn: Some(Position {
@@ -2070,6 +2090,7 @@ mod tests {
     fn compaction_keeps_gpu_masks_attached_to_their_candidates() {
         let mut candidates = (0_u128..12)
             .map(|index| PreparedCandidate {
+                grid_slot: index as usize,
                 index,
                 seed: index as i64,
                 estimated_spawn: None,
@@ -2358,6 +2379,7 @@ mod tests {
     fn dynamic_jobs_assign_every_candidate_exactly_once() {
         let candidates = (0..10_000_u128)
             .map(|index| PreparedCandidate {
+                grid_slot: index as usize,
                 index,
                 seed: index as i64,
                 estimated_spawn: None,

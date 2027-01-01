@@ -119,13 +119,61 @@ typedef struct McSeedGpuBiomeBounds {
     int32_t max_p[MCSEED_GPU_BIOME_AXES];
 } McSeedGpuBiomeBounds;
 
+enum {
+    MCSEED_GPU_CAVE_LEAVES = 8,
+    MCSEED_GPU_CAVE_STEP = 4,
+    MCSEED_GPU_CAVE_WORDS = 2048,
+};
+
+/* All upper bounds include their last integer. A singleton [p,p) has
+ * max = p-1, so its distance is max(p-v, v-p+1), even at v = p. */
+typedef struct McSeedGpuCaveLeaf {
+    McSeedGpuBiomeBounds horizontal;
+    int32_t depth_min;
+    int32_t depth_max;
+} McSeedGpuCaveLeaf;
+
+typedef struct McSeedGpuCaveConfig {
+    McSeedGpuBiomeBounds surface;
+    McSeedGpuCaveLeaf leaves[MCSEED_GPU_CAVE_LEAVES];
+    int32_t rounding[MCSEED_GPU_BIOME_AXES];
+    int32_t qy_min;
+    int32_t qy_max;
+    int32_t exclusive_max;
+    uint32_t count; /* zero selects the horizontal filter */
+    int32_t version_id;
+    int32_t biome_id; /* reuse a grid only for this exact single target */
+    /* Shifted grid rows padded to 32 bits, then the first possible
+     * unshifted group in the last word. Zero disables grid transfer. */
+    uint32_t mask_words;
+} McSeedGpuCaveConfig;
+
 typedef struct McSeedGpuBiomePredicate {
     McSeedGpuBiomeBounds bounds;
     uint32_t radius;
     int32_t anchor_kind;
     int32_t anchor_x;
     int32_t anchor_z;
+    McSeedGpuCaveConfig cave;
 } McSeedGpuBiomePredicate;
+
+/* Cubiomes terrain upload format. Flatten its pointer graph once per
+ * device context. No generator pointers cross the device boundary. */
+typedef struct McSeedGpuSplineKnot {
+    float location, slope, value;
+    int32_t child;
+} McSeedGpuSplineKnot;
+
+typedef struct McSeedGpuSpline {
+    McSeedGpuSplineKnot knots[12];
+    int32_t count;
+} McSeedGpuSpline;
+
+typedef struct McSeedGpuTerrain {
+    McSeedGpuSpline nodes[42];
+} McSeedGpuTerrain;
+
+int32_t mcseed_gpu_cave_terrain(int32_t version_id, McSeedGpuTerrain *out);
 
 typedef struct McSeedGpuSpawnNoise {
     uint32_t octave_a_offset;
@@ -169,7 +217,8 @@ typedef struct McSeedGpuSpawnConfig {
 } McSeedGpuSpawnConfig;
 
 #ifdef __cplusplus
-static_assert(sizeof(McSeedGpuBiomePredicate) == 56, "GPU biome predicate ABI changed");
+static_assert(sizeof(McSeedGpuBiomePredicate) == 528, "GPU biome predicate ABI changed");
+static_assert(offsetof(McSeedGpuBiomePredicate, cave) == 56, "GPU cave offset changed");
 static_assert(sizeof(McSeedGpuStructureConfig) == 24, "GPU config ABI changed");
 static_assert(sizeof(McSeedGpuPredicate) == 32, "GPU predicate ABI changed");
 static_assert(sizeof(McSeedGpuPairPredicate) == 32, "GPU pair predicate ABI changed");
@@ -178,7 +227,8 @@ static_assert(sizeof(McSeedGpuSpawnNoise) == 24, "GPU spawn noise ABI changed");
 static_assert(sizeof(McSeedGpuSpawnPerlin) == 56, "GPU spawn Perlin ABI changed");
 static_assert(sizeof(McSeedGpuSpawnConfig) == 2984, "GPU spawn config ABI changed");
 #else
-_Static_assert(sizeof(McSeedGpuBiomePredicate) == 56, "GPU biome predicate ABI changed");
+_Static_assert(sizeof(McSeedGpuBiomePredicate) == 528, "GPU biome predicate ABI changed");
+_Static_assert(offsetof(McSeedGpuBiomePredicate, cave) == 56, "GPU cave offset changed");
 _Static_assert(sizeof(McSeedGpuStructureConfig) == 24, "GPU config ABI changed");
 _Static_assert(sizeof(McSeedGpuPredicate) == 32, "GPU predicate ABI changed");
 _Static_assert(sizeof(McSeedGpuPairPredicate) == 32, "GPU pair predicate ABI changed");
@@ -194,6 +244,11 @@ int32_t mcseed_gpu_spawn_config(int32_t version_id, McSeedGpuSpawnConfig *config
 /** Return 1 only for a nonempty target with at least one selective axis. */
 int32_t mcseed_gpu_biome_bounds(int32_t version_id, const int32_t *biome_ids,
     size_t biome_count, McSeedGpuBiomeBounds *out);
+
+/** Prepare leaf bounds for a positive Overworld radius query. Mixed
+ * surface/cave targets fall back to the conservative horizontal bounds. */
+int32_t mcseed_gpu_biome_config(int32_t version_id, const int32_t *biome_ids,
+    size_t biome_count, int32_t y_min, int32_t y_max, uint32_t radius, McSeedGpuBiomePredicate *out);
 
 /** Shared allocation budget during setup. Each plan debits its fixed tables.
  * The host then reserves staging space for all plans before enabling caching. */

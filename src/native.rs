@@ -177,6 +177,15 @@ unsafe extern "C" {
         biome_count: usize,
         bounds: *mut GpuBiomeBounds,
     ) -> c_int;
+    fn mcseed_gpu_biome_config(
+        version_id: c_int,
+        biome_ids: *const c_int,
+        biome_count: usize,
+        y_min: c_int,
+        y_max: c_int,
+        radius: u32,
+        predicate: *mut GpuBiomePredicate,
+    ) -> c_int;
 
     fn mcseed_biome_count(version_id: c_int) -> c_int;
     fn mcseed_biome_name_at(version_id: c_int, index: c_int) -> *const c_char;
@@ -208,7 +217,7 @@ unsafe extern "C" {
         name: *const c_char,
     ) -> c_int;
 
-    fn mcseed_find_biomes(
+    fn mcseed_find_biomes_masked(
         context: *mut RawContext,
         dimension: c_int,
         biome_ids: *const c_int,
@@ -223,6 +232,8 @@ unsafe extern "C" {
         hit_capacity: usize,
         found: *mut c_ulonglong,
         limit_reached: *mut c_int,
+        grid_words: *const u32,
+        word_count: usize,
     ) -> c_int;
 
     fn mcseed_find_structure(
@@ -322,12 +333,36 @@ pub(crate) struct GpuBiomeBounds {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct GpuCaveLeaf {
+    horizontal: GpuBiomeBounds,
+    depth_min: i32,
+    depth_max: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct GpuCaveConfig {
+    surface: GpuBiomeBounds,
+    leaves: [GpuCaveLeaf; 8],
+    rounding: [i32; GPU_SPAWN_NOISE_COUNT - 1],
+    pub qy_min: i32,
+    pub qy_max: i32,
+    exclusive_max: i32,
+    pub count: u32,
+    version_id: i32,
+    pub biome_id: i32,
+    pub mask_words: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) struct GpuBiomePredicate {
     pub bounds: GpuBiomeBounds,
     pub radius: u32,
     pub anchor_kind: i32,
     pub anchor_x: i32,
     pub anchor_z: i32,
+    pub cave: GpuCaveConfig,
 }
 
 #[repr(C)]
@@ -684,6 +719,7 @@ impl NativeContext {
         y_max: i32,
         limit: u64,
         collect_hits: bool,
+        grid: Option<&[u32]>,
     ) -> Result<ScanResult> {
         let mut raw_hits = if collect_hits {
             vec![RawHit::default(); HIT_CAPACITY]
@@ -694,7 +730,7 @@ impl NativeContext {
         let mut limit_reached = 0;
         let (hits_pointer, hit_capacity) = hit_buffer(&mut raw_hits);
         let status = unsafe {
-            mcseed_find_biomes(
+            mcseed_find_biomes_masked(
                 self.raw.as_ptr(),
                 dimension.as_raw(),
                 biome_ids.as_ptr(),
@@ -709,6 +745,8 @@ impl NativeContext {
                 hit_capacity,
                 &mut found,
                 &mut limit_reached,
+                grid.map_or(std::ptr::null(), <[u32]>::as_ptr),
+                grid.map_or(0, <[u32]>::len),
             )
         };
         ensure_status(status, tr("scan biomes", "扫描生物群系"))?;
@@ -1139,6 +1177,29 @@ pub(crate) fn gpu_biome_bounds(version: Version, targets: &[BiomeInfo]) -> Optio
     (status == 1).then_some(bounds)
 }
 
+pub(crate) fn gpu_biome_config(
+    version: Version,
+    targets: &[BiomeInfo],
+    y_min: i32,
+    y_max: i32,
+    radius: u32,
+) -> Option<GpuBiomePredicate> {
+    let ids: Vec<_> = targets.iter().map(|target| target.id).collect();
+    let mut predicate = GpuBiomePredicate::default();
+    let status = unsafe {
+        mcseed_gpu_biome_config(
+            version.id,
+            ids.as_ptr(),
+            ids.len(),
+            y_min,
+            y_max,
+            radius,
+            &mut predicate,
+        )
+    };
+    (status == 1).then_some(predicate)
+}
+
 pub(crate) fn gpu_spawn_config(version: Version) -> Result<Option<GpuSpawnConfig>> {
     let mut config = GpuSpawnConfig::default();
     match unsafe { mcseed_spawn_search_config(version.id, &mut config) } {
@@ -1439,6 +1500,46 @@ mod tests {
     }
 
     #[test]
+    fn cave_plans_keep_leaf_intervals_and_floor_negative_heights() {
+        for (name, exclusive) in [("26.2", 0), ("26.3", 0), ("26.4", 1), ("26.4.1", 1)] {
+            let version = Version::resolve(name).unwrap();
+            let cave = |names: &[&str]| {
+                let targets: Vec<_> = names
+                    .iter()
+                    .map(|name| biome_by_name(version, name).unwrap())
+                    .collect();
+                super::gpu_biome_config(version, &targets, -17, -1, 537)
+                    .unwrap()
+                    .cave
+            };
+            let sulfur = cave(&["sulfur_caves"]);
+            assert_eq!((sulfur.qy_min, sulfur.qy_max), (-5, -1));
+            assert_eq!(sulfur.exclusive_max, exclusive);
+            assert_eq!(sulfur.count, 1);
+            assert!(sulfur.mask_words > 0);
+            assert_eq!(sulfur.surface.max_p[4], 10000 - exclusive);
+            assert_eq!(sulfur.leaves[0].horizontal.min_p[4], -11000);
+            assert_eq!(sulfur.leaves[0].horizontal.max_p[4], -8500 - exclusive);
+            assert_eq!(sulfur.leaves[0].depth_max, 9000 - exclusive);
+            assert_eq!(sulfur.rounding.iter().all(|&r| r > 2), name != "26.2");
+            let dark = cave(&["deep_dark"]).leaves[0];
+            assert_eq!((dark.depth_min, dark.depth_max), (11000, 11000 - exclusive));
+            let multiple = cave(&["dripstone_caves", "lush_caves", "deep_dark"]);
+            assert_eq!(multiple.count, 3);
+            assert_eq!(multiple.mask_words, 0);
+            if exclusive != 0 {
+                let ice = cave(&["ice_caves"]).leaves[0];
+                assert_eq!(ice.horizontal.max_p[4], 10999);
+                assert_eq!(ice.horizontal.max_p[1], 6999);
+            }
+            let surface = biome_by_name(version, "plains").unwrap();
+            let cave = biome_by_name(version, "sulfur_caves").unwrap();
+            let mixed = super::gpu_biome_config(version, &[surface, cave], -64, 319, 16);
+            assert!(mixed.is_none_or(|p| p.cave.count == 0));
+        }
+    }
+
+    #[test]
     fn camps_use_random_spread_and_biome_validation() {
         for name in ["26.3", "26.4", "26.4.1"] {
             let version = Version::resolve(name).unwrap();
@@ -1512,7 +1613,12 @@ mod tests {
 
     #[test]
     fn gpu_ffi_layout_matches_the_native_abi() {
-        assert_eq!(std::mem::size_of::<super::GpuBiomePredicate>(), 56);
+        assert_eq!(std::mem::size_of::<super::GpuBiomeBounds>(), 40);
+        assert_eq!(std::mem::size_of::<super::GpuCaveLeaf>(), 48);
+        assert_eq!(std::mem::size_of::<super::GpuCaveConfig>(), 472);
+        assert_eq!(std::mem::offset_of!(super::GpuCaveConfig, count), 456);
+        assert_eq!(std::mem::offset_of!(super::GpuBiomePredicate, cave), 56);
+        assert_eq!(std::mem::size_of::<super::GpuBiomePredicate>(), 528);
         assert_eq!(std::mem::size_of::<GpuStructureConfig>(), 24);
         assert_eq!(std::mem::size_of::<GpuPredicate>(), 32);
         assert_eq!(std::mem::size_of::<GpuPairPredicate>(), 32);

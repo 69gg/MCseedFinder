@@ -131,6 +131,27 @@ int32_t mcseed_find_biomes(
     int32_t *limit_reached
 );
 
+/* Optional shifted cave grid for the same seed, target, disk and quart
+ * heights. A null grid requests the ordinary CPU traversal. */
+int32_t mcseed_find_biomes_masked(
+    McSeedContext *context,
+    int32_t dimension,
+    const int32_t *biome_ids,
+    size_t biome_count,
+    int32_t anchor_x,
+    int32_t anchor_z,
+    uint32_t radius,
+    int32_t y_min,
+    int32_t y_max,
+    uint64_t limit,
+    McSeedHit *hits,
+    size_t hit_capacity,
+    uint64_t *found,
+    int32_t *limit_reached,
+    const uint32_t *grid_words,
+    size_t word_count
+);
+
 int32_t mcseed_find_structure(
     McSeedContext *context,
     int32_t structure_id,

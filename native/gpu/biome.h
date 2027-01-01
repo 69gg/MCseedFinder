@@ -28,6 +28,8 @@ struct McSeedGpuBiomePlan {
     uint64_t perlin_mask;
     double remaining[MCSEED_GPU_SPAWN_MAX_PERLINS];
     bool grid;
+    int cave_error[MCSEED_GPU_BIOME_AXES];
+    int cave_pad;
 };
 
 static McSeedGpuBiomePlan mcseed_gpu_biome_plan(
@@ -37,11 +39,25 @@ static McSeedGpuBiomePlan mcseed_gpu_biome_plan(
     McSeedGpuBiomePlan plan = {};
     plan.predicate = predicate;
     double costs[MCSEED_GPU_BIOME_AXES];
+    const bool cave = predicate.cave.count != 0;
+    const int step = cave ? (int)MCSEED_GPU_CAVE_STEP : (int)MCSEED_GRID_STEP;
     for (unsigned k = 0; k < config.noise_count; ++k) {
         const auto &noise = config.noises[k];
-        if (k && predicate.bounds.min_p[k-1] == INT32_MIN &&
+        if (!cave && k && predicate.bounds.min_p[k-1] == INT32_MIN &&
                  predicate.bounds.max_p[k-1] == INT32_MAX)
             continue;
+        // C, E and W always feed the terrain spline. T and H may
+        // cancel identically against the surface for every target.
+        if (cave && (k == 1 || k == 2)) {
+            const auto &c = predicate.cave;
+            bool needed = false;
+            for (unsigned i = 0; i < c.count; ++i) {
+                const auto &t = c.leaves[i].horizontal;
+                needed |= t.min_p[k-1] != c.surface.min_p[k-1] ||
+                          t.max_p[k-1] != c.surface.max_p[k-1];
+            }
+            if (!needed) continue;
+        }
         double bound = 0;
         double error = 0;
         unsigned grid_octaves = 0;
@@ -59,7 +75,7 @@ static McSeedGpuBiomePlan mcseed_gpu_biome_plan(
             // at distance u. Opposite faces differ by at most 1+sqrt(3).
             // Pure second derivatives <= 6*(1+sqrt(3))+4*1.875 < 24,
             // hence bilinear error <= 2*24*h*h/8.
-            double h = MCSEED_GRID_STEP * config.perlins[a].lacunarity;
+            double h = step * config.perlins[a].lacunarity;
             double h2 = h * (337.0 / 331.0);
             if (6*h2*h2 < MCSEED_GPU_CLIMATE_BOUND) {
                 if (!grid_octaves) grid_octaves = i + 1;
@@ -68,10 +84,18 @@ static McSeedGpuBiomePlan mcseed_gpu_biome_plan(
             }
         }
         if (!k) {
+            plan.cave_pad = (int)ceil((bound * noise.amplitude * 4 + 0.01) / step);
             plan.grid = bound * noise.amplitude * 4 + 0.01 < MCSEED_GRID_PAD * MCSEED_GRID_STEP;
             continue;
         }
         const double scale = 10000 * noise.amplitude;
+        if (cave) {
+            double tail = grid_octaves ? plan.remaining[noise.octave_b_offset+grid_octaves-1] : bound;
+            // Include vertex truncation, omitted octaves and the 26.3+
+            // NoiseStack rounding allowance at shifted coordinates.
+            plan.cave_error[k-1] = predicate.cave.rounding[k-1] + 1 +
+                (int)ceil((error+tail)*scale);
+        }
         const double lo = predicate.bounds.min_p[k-1] / scale;
         const double hi = predicate.bounds.max_p[k-1] / scale;
         double cost = (fmin(hi, bound) - fmax(lo, -bound)) * noise.octave_a_count;
@@ -288,6 +312,308 @@ void mcseed_gpu_biome_kernel(
                 }
             }
             __syncthreads();
+        }
+    }
+    if (!lane) matches[index] = 0;
+}
+
+// The same Hermite bounds as native/bridge.c, with tighter derivative
+// weights on short subintervals. Only the two ridge levels have slopes.
+struct McSeedGpuRange {
+    float lo, hi;
+};
+
+MCSEED_GPU_DEVICE_INLINE float mcseed_gpu_hermite_weight(float t) { return t * (1 - t) * (1 - t); }
+
+MCSEED_GPU_DEVICE_INLINE McSeedGpuRange mcseed_gpu_tangent(float lo, float hi, float slope)
+{
+    // t*(1-t)^2 has its sole interior maximum at 1/3.
+    float a = mcseed_gpu_hermite_weight(lo);
+    float b = mcseed_gpu_hermite_weight(hi);
+    float l = fminf(a, b) * slope;
+    float h = (lo <= 1.f / 3 && hi >= 1.f / 3 ? 4.f / 27 : fmaxf(a, b)) * slope;
+    return {fminf(l, h), fmaxf(l, h)};
+}
+
+template <int Level>
+MCSEED_GPU_DEVICE_INLINE McSeedGpuRange mcseed_gpu_spline_range(const McSeedGpuTerrain *terrain,
+                                                                int node, McSeedGpuRange c,
+                                                                McSeedGpuRange e, McSeedGpuRange ridge)
+{
+    const auto &sp = terrain->nodes[node];
+    const auto x = Level == 0 ? c : Level == 1 ? e : ridge;
+    int i = 0;
+    while (i + 1 < sp.count && sp.knots[i + 1].location < x.lo) ++i;
+    // Fixed depth, statically expanded. The exporter checks the shape.
+    auto child = [&](const McSeedGpuSplineKnot &k) -> McSeedGpuRange {
+        if constexpr (Level < 3) {
+            if (k.child >= 0) return mcseed_gpu_spline_range<Level + 1>(terrain, k.child, c, e, ridge);
+        }
+        return {k.value, k.value};
+    };
+    auto a = child(sp.knots[i]);
+    McSeedGpuRange result = {INFINITY, -INFINITY};
+    if (x.lo <= sp.knots[i].location || i + 1 == sp.count) {
+        float l = (x.lo - sp.knots[i].location) * sp.knots[i].slope;
+        float h = (x.hi - sp.knots[i].location) * sp.knots[i].slope;
+        result = {a.lo + fminf(l, h), a.hi + fmaxf(l, h)};
+    }
+    for (; i + 1 < sp.count && x.hi >= sp.knots[i].location; ++i) {
+        const auto &left = sp.knots[i], &right = sp.knots[i + 1];
+        auto b = child(right);
+        float span = right.location - left.location;
+        float l = fmaxf(0, (x.lo - left.location) / span);
+        float h = fminf(1, (x.hi - left.location) / span);
+        McSeedGpuRange term = {};
+        if constexpr (Level >= 2) {
+            auto p = mcseed_gpu_tangent(l, h, span * left.slope);
+            auto q = mcseed_gpu_tangent(1 - h, 1 - l, -span * right.slope);
+            term = {p.lo + q.lo, p.hi + q.hi};
+        }
+        l = l * l * (3 - 2 * l);
+        h = h * h * (3 - 2 * h);
+        result.lo = fminf(result.lo, a.lo + (a.lo < b.lo ? l : h) * (b.lo - a.lo) + term.lo);
+        result.hi = fmaxf(result.hi, a.hi + (a.hi < b.hi ? h : l) * (b.hi - a.hi) + term.hi);
+        a = b;
+    }
+    if (x.hi > sp.knots[i].location) {
+        float d = (x.hi - sp.knots[i].location) * sp.knots[i].slope;
+        result.lo = fminf(result.lo, a.lo + fminf(d, 0));
+        result.hi = fmaxf(result.hi, a.hi + fmaxf(d, 0));
+    }
+    // As in spline_range, |value| < 16, |slope*span| < 4.
+    return {result.lo - 0.0001f, result.hi + 0.0001f};
+}
+
+MCSEED_GPU_DEVICE_INLINE int64_t mcseed_gpu_dist2(int v, int lo, int hi)
+{
+    int d = v < lo ? lo - v : v > hi ? v - hi : 0;
+    return (int64_t)d * d;
+}
+
+MCSEED_GPU_DEVICE_INLINE int64_t mcseed_gpu_excess(int lo, int hi, int t0, int t1, int b0, int b1)
+{
+    int64_t a = mcseed_gpu_dist2(lo, t0, t1) - mcseed_gpu_dist2(lo, b0, b1);
+    int64_t b = mcseed_gpu_dist2(hi, t0, t1) - mcseed_gpu_dist2(hi, b0, b1);
+    // Include the zero plateau, but never discard a negative endpoint
+    // (ice and sulfur protrude beyond opposite ends of weirdness).
+    if (lo <= t1 && hi >= t0 && a > 0 && b > 0) return 0;
+    return a < b ? a : b;
+}
+
+MCSEED_GPU_DEVICE_INLINE int64_t mcseed_gpu_depth_credit(int d, const McSeedGpuCaveLeaf &leaf,
+                                                         int exclusive)
+{
+    int64_t a = mcseed_gpu_dist2(d, 0, -exclusive);
+    int64_t b = mcseed_gpu_dist2(d, 10000, 10000 - exclusive);
+    return (a < b ? a : b) - mcseed_gpu_dist2(d, leaf.depth_min, leaf.depth_max);
+}
+
+struct McSeedGpuClimateRange {
+    int lo, hi;
+};
+
+MCSEED_GPU_DEVICE_INLINE bool
+mcseed_gpu_cave_possible(const McSeedGpuCaveConfig &cave, const McSeedGpuTerrain *terrain,
+                         const McSeedGpuClimateRange (&p)[MCSEED_GPU_BIOME_AXES])
+{
+    const auto &surface = cave.surface;
+    int d0 = 0, d1 = 0;
+    bool have_depth = false;
+    for (unsigned n = 0; n < cave.count; ++n) {
+        const auto &leaf = cave.leaves[n];
+        int64_t excess = 0;
+#pragma unroll
+        for (int k = 0; k < MCSEED_GPU_BIOME_AXES; ++k)
+            excess += mcseed_gpu_excess(p[k].lo, p[k].hi, leaf.horizontal.min_p[k],
+                                        leaf.horizontal.max_p[k], surface.min_p[k], surface.max_p[k]);
+        if (leaf.depth_min >= 0 && leaf.depth_max < 10000 && excess > 5000 * 5000) continue;
+        if (!have_depth) {
+            // Fold the two absolute values in peaksAndValleys. Both
+            // reversals (0 and +/-2/3) may be inside the cell.
+            float w0 = p[4].lo / 10000.f, w1 = p[4].hi / 10000.f;
+            float l = fmaxf(0, fmaxf(w0, -w1)) - 0.6666667f;
+            float h = fmaxf(-w0, w1) - 0.6666667f;
+            McSeedGpuRange ridge = {1 - 3 * fmaxf(-l, h) - 0.00001f,
+                                    1 - 3 * fmaxf(0, fmaxf(l, -h)) + 0.00001f};
+            auto offset = mcseed_gpu_spline_range<0>(terrain, 0, {p[2].lo / 10000.f, p[2].hi / 10000.f},
+                                                     {p[3].lo / 10000.f, p[3].hi / 10000.f}, ridge);
+            constexpr float bias = 1 - 83.f / 160 + 0.015f;
+            d0 = (int)floorf(10000 * (bias - cave.qy_max / 32.f + offset.lo)) - 2;
+            d1 = (int)ceilf(10000 * (bias - cave.qy_min / 32.f + offset.hi)) + 2;
+            have_depth = true;
+        }
+        // On each side of the nearest-plane switch the difference is
+        // convex or linear. At 26.4's half-open planes test both integers.
+        int ex = cave.exclusive_max;
+        if (excess <= mcseed_gpu_depth_credit(d0, leaf, ex) ||
+            excess <= mcseed_gpu_depth_credit(d1, leaf, ex) ||
+            (d0 <= 5000 && d1 >= 5000 && excess <= mcseed_gpu_depth_credit(5000, leaf, ex)) ||
+            (ex && d0 <= 4999 && d1 >= 4999 && excess <= mcseed_gpu_depth_credit(4999, leaf, ex)))
+            return true;
+    }
+    return false;
+}
+
+enum {
+    // Keep the Perlin tables and vertices below 32 KiB per block.
+    MCSEED_CAVE_SIDE = 24,
+    MCSEED_CAVE_SPAN = MCSEED_CAVE_SIDE - 1,
+    MCSEED_CAVE_STEP = MCSEED_GPU_CAVE_STEP,
+};
+
+// The mask lives in shifted coordinates. Each bit covers one grid square;
+// a row occupies a whole number of words, independent of anchor alignment.
+struct McSeedGpuCaveScratch {
+    McSeedGpuPerlinNoise perlins[MCSEED_GPU_SPAWN_MAX_PERLINS];
+    union {
+        int vertices[MCSEED_GPU_BIOME_AXES][MCSEED_CAVE_SIDE * MCSEED_CAVE_SIDE];
+        unsigned shifted[MCSEED_GPU_CAVE_WORDS];
+    };
+};
+
+static_assert(sizeof(McSeedGpuCaveScratch) <= 48 * 1024, "cave shared memory limit");
+
+#if defined(MCSEED_GPU_CUDA)
+__global__ static __launch_bounds__(MCSEED_BIOME_THREADS, 2)
+#else
+__global__ static __launch_bounds__(MCSEED_BIOME_THREADS)
+#endif
+    void mcseed_gpu_cave_kernel(const McSeedGpuCandidate *candidates, const McSeedGpuSpawnConfig *config,
+                                const McSeedGpuBiomePlan *plan, const McSeedGpuTerrain *terrain,
+                                bool intersect, uint8_t *matches, uint32_t *grids)
+{
+    __shared__ McSeedGpuCaveScratch s;
+    const unsigned index = blockIdx.x, lane = threadIdx.x;
+    const auto &candidate = candidates[index];
+    const auto &p = plan->predicate;
+    const auto &cave = p.cave;
+    const int radius = (int)p.radius;
+    const int x = p.anchor_kind == MCSEED_GPU_ANCHOR_SPAWN ? candidate.spawn_x : p.anchor_x;
+    const int z = p.anchor_kind == MCSEED_GPU_ANCHOR_SPAWN ? candidate.spawn_z : p.anchor_z;
+    const int pad = plan->cave_pad;
+    const int x0 = ((x - radius) >> 2) - pad * MCSEED_CAVE_STEP;
+    const int z0 = ((z - radius) >> 2) - pad * MCSEED_CAVE_STEP;
+    const int width = (((x + radius) >> 2) - x0) / MCSEED_CAVE_STEP + 1 + pad;
+    const int height = (((z + radius) >> 2) - z0) / MCSEED_CAVE_STEP + 1 + pad;
+    uint32_t *grid = grids ? grids + (size_t)index * cave.mask_words : nullptr;
+    if (grid)
+        for (unsigned i = lane; i < cave.mask_words; i += MCSEED_BIOME_THREADS) grid[i] = 0;
+    if (intersect && !matches[index]) return;
+    if (lane < config->perlin_count && ((plan->perlin_mask >> lane) & 1))
+        mcseed_gpu_initialize_perlin(&s.perlins[lane], &config->perlins[lane], candidate.seed);
+    __syncthreads();
+
+    bool any = false;
+    for (int tz = 0; tz < height; tz += MCSEED_CAVE_SPAN) {
+        for (int tx = 0; tx < width; tx += MCSEED_CAVE_SPAN) {
+            const int nx = min(width - tx, (int)MCSEED_CAVE_SPAN) + 1;
+            const int nz = min(height - tz, (int)MCSEED_CAVE_SPAN) + 1;
+            for (int i = lane; i < nx * nz; i += MCSEED_BIOME_THREADS) {
+                int qx = x0 + (tx + i % nx) * MCSEED_CAVE_STEP;
+                int qz = z0 + (tz + i / nx) * MCSEED_CAVE_STEP;
+                for (unsigned j = 0; j < plan->axis_count; ++j) {
+                    const auto &axis = plan->axes[j];
+                    auto noise = config->noises[axis.noise];
+                    noise.octave_a_count = noise.octave_b_count = axis.grid_octaves;
+                    s.vertices[axis.noise - 1][i] = (int)(10000 * mcseed_gpu_sample_double_perlin<true>(
+                                                                      &noise, s.perlins, qx, 0, qz));
+                }
+            }
+            __syncthreads();
+            for (int i = lane; i < nx * (nz - 1); i += MCSEED_BIOME_THREADS) {
+                if (i % nx == nx - 1) continue;
+                int col = tx + i % nx, row = tz + i / nx;
+                // Test the entire square dilated by the maximum shift.
+                int reach = pad * MCSEED_CAVE_STEP * 4;
+                int dx = x0 * 4 + col * MCSEED_CAVE_STEP * 4 - x;
+                int dz = z0 * 4 + row * MCSEED_CAVE_STEP * 4 - z;
+                dx = max(0, max(dx, -dx - MCSEED_CAVE_STEP * 4 + 1) - reach);
+                dz = max(0, max(dz, -dz - MCSEED_CAVE_STEP * 4 + 1) - reach);
+                if ((int64_t)dx * dx + (int64_t)dz * dz > (int64_t)radius * radius) continue;
+                McSeedGpuClimateRange ranges[MCSEED_GPU_BIOME_AXES];
+#pragma unroll
+                for (int k = 0; k < MCSEED_GPU_BIOME_AXES; ++k) {
+                    if (k < 2 && !plan->cave_error[k]) {
+                        ranges[k] = {};
+                        continue;
+                    }
+                    const int *v = s.vertices[k] + i;
+                    int slack = plan->cave_error[k];
+                    ranges[k] = {min(min(v[0], v[1]), min(v[nx], v[nx + 1])) - slack,
+                                 max(max(v[0], v[1]), max(v[nx], v[nx + 1])) + slack};
+                }
+                if (mcseed_gpu_cave_possible(cave, terrain, ranges)) {
+                    any = true;
+                    if (grid) atomicOr(grid + row * ((width + 31) / 32) + col / 32, 1u << (col % 32));
+                }
+            }
+            if (__syncthreads_or(any) && !grid) {
+                if (!lane) matches[index] = 1;
+                return;
+            }
+        }
+    }
+    if (!__syncthreads_or(any)) {
+        if (!lane) matches[index] = 0;
+        return;
+    }
+
+    // Reuse the vertex storage and Perlin tables to resolve shifted
+    // quarts. Reserve one word for the first possible unshifted group.
+    const int cols = width - 2 * pad, rows = height - 2 * pad;
+    const int stride = (width + 31) / 32;
+    for (unsigned i = lane; i + 1 < cave.mask_words; i += MCSEED_BIOME_THREADS) s.shifted[i] = grid[i];
+    if (!lane) grid[cave.mask_words - 1] = UINT32_MAX;
+    __syncthreads();
+    constexpr int area = MCSEED_CAVE_STEP * MCSEED_CAVE_STEP;
+    constexpr int groups = MCSEED_BIOME_THREADS / area;
+    auto possible = [&](int col, int row) -> bool {
+        int qx = x0 + (pad + col) * MCSEED_CAVE_STEP + lane % MCSEED_CAVE_STEP;
+        int qz = z0 + (pad + row) * MCSEED_CAVE_STEP + (lane % area) / MCSEED_CAVE_STEP;
+        int64_t dx = mcseed_gpu_quart_distance(qx, x), dz = mcseed_gpu_quart_distance(qz, z);
+        if (dx * dx + dz * dz > (int64_t)radius * radius) return false;
+        McSeedGpuSpawnSample point;
+        mcseed_gpu_sample_spawn_shift(config, s.perlins, qx, qz, &point);
+        int cx = (int)((point.shifted_x - x0) / MCSEED_CAVE_STEP);
+        int cz = (int)((point.shifted_z - z0) / MCSEED_CAVE_STEP);
+        if (!(s.shifted[cz * stride + cx / 32] & (1u << (cx % 32)))) return false;
+        McSeedGpuClimateRange ranges[MCSEED_GPU_BIOME_AXES];
+#pragma unroll
+        for (int k = 0; k < MCSEED_GPU_BIOME_AXES; ++k) {
+            if (k < 2 && !plan->cave_error[k]) {
+                ranges[k] = {};
+                continue;
+            }
+            int v = (int)(10000 * mcseed_gpu_sample_double_perlin<true>(&config->noises[k + 1],
+                                                                        s.perlins, point.shifted_x, 0,
+                                                                        point.shifted_z));
+            int margin = cave.rounding[k] + 1;
+            ranges[k] = {v - margin, v + margin};
+        }
+        return mcseed_gpu_cave_possible(cave, terrain, ranges);
+    };
+    // Groups are visited in row-major order. The shifted grid still
+    // covers the entire disk, including untested groups after this prefix.
+    for (int start = 0; start < cols * rows; start += groups) {
+        int group = start + lane / area;
+        int col = group % cols, row = group / cols;
+        bool hit = false;
+        if (row < rows) {
+            unsigned allowed = 0;
+            for (int j = row; j <= row + 2 * pad; ++j) {
+                const auto *r = s.shifted + j * stride;
+                allowed |= r[col / 32] >> (col % 32);
+                if ((col % 32) + 2 * pad >= 32) allowed |= r[col / 32 + 1] << (32 - col % 32);
+            }
+            if (allowed & ((2u << (2 * pad)) - 1)) {
+                hit = possible(col, row);
+                if (hit) atomicMin(grid + cave.mask_words - 1, (unsigned)group);
+            }
+        }
+        if (__syncthreads_or(hit)) {
+            if (!lane) matches[index] = 1;
+            return;
         }
     }
     if (!lane) matches[index] = 0;

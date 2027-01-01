@@ -253,6 +253,86 @@ mod device {
     }
 
     #[test]
+    fn cave_grids_preserve_reports_across_tile_edges_heights_and_compaction() {
+        if !available() {
+            return;
+        }
+        for (version, name, radius, low, high) in [
+            ("1.18.2", "lush_caves", 127, -64, -64),
+            ("1.19.4", "deep_dark", 132, -60, -17),
+            ("26.2", "sulfur_caves", 512, -16, -16),
+            ("26.3", "sulfur_caves", 261, -17, -9),
+            ("26.4", "dripstone_caves", 377, -16, -13),
+            ("26.4", "deep_dark", 531, -16, -16),
+            ("26.4", "lush_caves", 241, 319, 319),
+            ("26.4.1", "ice_caves", 537, -16, -16),
+        ] {
+            let args = [
+                "--mc-version",
+                version,
+                "--random",
+                "--random-seed",
+                "20270101",
+                "--max-attempts",
+                "37",
+                "--count",
+                "38",
+                "--batch-size",
+                "13",
+                "--gpu-memory-limit-mb",
+                "1",
+                "--biome-near",
+                &format!("overworld:{name}:{radius}:{low}..{high}"),
+            ];
+            let cpu = run("cpu", &args);
+            let gpu = run(BACKEND, &args);
+            let log = String::from_utf8_lossy(&gpu.stderr);
+            assert!(matches!(cpu.status.code(), Some(0 | 1)), "{args:?} {log}");
+            assert_eq!(gpu.status.code(), cpu.status.code(), "{args:?} {log}");
+            assert!(log.contains("biome climate filter"), "{log}");
+            assert_eq!(cpu.stdout, gpu.stdout, "{args:?} {log}");
+            if name == "ice_caves" || name == "sulfur_caves" {
+                assert!(!cpu.stdout.is_empty());
+                assert!(!log.contains("retained 37/37"), "{log}");
+            }
+        }
+    }
+
+    #[test]
+    fn cave_unions_and_distinct_queries_keep_their_own_witnesses() {
+        if !available() {
+            return;
+        }
+        compare(
+            "26.4.1",
+            6,
+            json!([{"type":"biome_near","any_of":["ice_caves","sulfur_caves"],
+                "anchor":{"x":-1258,"z":902},"radius":47,"y_min":-19,"y_max":-9,"min_count":2}]),
+            BACKEND,
+        );
+        // The second disk must never consume the first disk's grid.
+        compare(
+            "26.4",
+            6,
+            json!([
+                {"type":"biome_near","any_of":["ice_caves"],
+                    "anchor":{"x":-1258,"z":902},"radius":39,"y":-14},
+                {"type":"biome_near","any_of":["ice_caves"],
+                    "anchor":{"x":-1242,"z":887},"radius":79,"y_min":-17,"y_max":-13}
+            ]),
+            BACKEND,
+        );
+        compare_window(
+            "26.4",
+            6,
+            json!([{"type":"biome_near","any_of":["ice_caves"],
+                "anchor":{"x":-1258,"z":902},"radius":39,"y":319}]),
+            BACKEND,
+            false,
+        );
+    }
+
+    #[test]
     fn spawn_climate_and_end_foundations_keep_complete_reports() {
         if !available() {
             return;

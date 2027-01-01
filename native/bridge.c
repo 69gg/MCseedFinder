@@ -2446,10 +2446,21 @@ typedef struct ClimateGrid {
     uint8_t shifted[GRID_SIDE][GRID_SIDE];
 } ClimateGrid;
 
+/* A device grid starts at the full query's padded origin. Tiles are
+ * multiples of the cave step, so overlapping edges reuse the same bits. */
+typedef struct CaveGridView {
+    const uint32_t *words;
+    int x, z, stride, cols;
+    uint32_t first;
+} CaveGridView;
+
+_Static_assert((int)CAVE_STEP == (int)MCSEED_GPU_CAVE_STEP && BIOME_TILE % CAVE_STEP == 0,
+    "GPU and native cave grids must align");
+
 /* A common outside half-space at all four corners excludes a grid cell.
  * Dilate the surviving cells by the maximum horizontal shift. */
 static int climate_grid(const ClimateFilter *f, const Spline *sp, Range r, ClimateGrid *grid,
-    int anchor_x, int anchor_z, uint32_t radius)
+    int anchor_x, int anchor_z, uint32_t radius, const CaveGridView *device)
 {
     grid->x = r.x - f->pad*f->step;
     grid->z = r.z - f->pad*f->step;
@@ -2465,45 +2476,54 @@ static int climate_grid(const ClimateFilter *f, const Spline *sp, Range r, Clima
     for (int j = 0; j <= h; ++j) {
         uint16_t left = 0, diagonal = 0;
         for (int i = 0; i <= w; ++i) {
-            int x = grid->x + i*f->step;
-            int z = grid->z + j*f->step;
-            int64_t bx = (int64_t)x*4, bz = (int64_t)z*4;
-            int nx = clamp_i64_to_i32(clamp_i64(anchor_x, bx-reach, bx+reach+3));
-            int nz = clamp_i64_to_i32(clamp_i64(anchor_z, bz-reach, bz+reach+3));
-            if (!within_radius(nx, nz, anchor_x, anchor_z, radius)) {
-                diagonal = prev[i];
-                prev[i] = left = UINT16_MAX;
-                continue;
-            }
-            uint16_t outside = 0;
-            for (int a = 0; a < f->grid_axes; ++a) {
-                int k = f->order[a];
-                double value;
-                const DoublePerlinNoise *p = &f->coarse[k];
-                if (f->special) {
-                    corners[j&1][i][k] = 10000 * climate_plane(p, x, z);
+            int candidate;
+            if (device->words) {
+                if (!i || !j) continue;
+                int row = (r.z-device->z)/CAVE_STEP+j-1;
+                int col = (r.x-device->x)/CAVE_STEP+i-1;
+                candidate = (device->words[row*device->stride+col/32] >> (col%32)) & 1;
+            } else {
+                int x = grid->x + i*f->step;
+                int z = grid->z + j*f->step;
+                int64_t bx = (int64_t)x*4, bz = (int64_t)z*4;
+                int nx = clamp_i64_to_i32(clamp_i64(anchor_x, bx-reach, bx+reach+3));
+                int nz = clamp_i64_to_i32(clamp_i64(anchor_z, bz-reach, bz+reach+3));
+                if (!within_radius(nx, nz, anchor_x, anchor_z, radius)) {
+                    diagonal = prev[i];
+                    prev[i] = left = UINT16_MAX;
                     continue;
                 }
-                int n = p->octA.octcnt;
-                if (f->bounded[k] && n > 0 && n == p->octB.octcnt) {
-                    /* Omitted octaves already occur in the suffix. */
-                    double slack = f->error[k] - 10000*f->suffix[k][n-1];
-                    int side = bounded_climate(f, p, k, x, z, 0, slack, &value);
-                    if (side < 0) outside |= 1u << (2*a);
-                    if (side > 0) outside |= 2u << (2*a);
-                } else {
-                    value = 10000 * climate_plane(p, x, z);
-                    if (value + f->error[k] < f->target.lo[k]) outside |= 1u << (2*a);
-                    if (value - f->error[k] > f->target.hi[k]) outside |= 2u << (2*a);
+                uint16_t outside = 0;
+                for (int a = 0; a < f->grid_axes; ++a) {
+                    int k = f->order[a];
+                    double value;
+                    const DoublePerlinNoise *p = &f->coarse[k];
+                    if (f->special) {
+                        corners[j&1][i][k] = 10000 * climate_plane(p, x, z);
+                        continue;
+                    }
+                    int n = p->octA.octcnt;
+                    if (f->bounded[k] && n > 0 && n == p->octB.octcnt) {
+                        /* Omitted octaves already occur in the suffix. */
+                        double slack = f->error[k] - 10000*f->suffix[k][n-1];
+                        int side = bounded_climate(f, p, k, x, z, 0, slack, &value);
+                        if (side < 0) outside |= 1u << (2*a);
+                        if (side > 0) outside |= 2u << (2*a);
+                    } else {
+                        value = 10000 * climate_plane(p, x, z);
+                        if (value + f->error[k] < f->target.lo[k]) outside |= 1u << (2*a);
+                        if (value - f->error[k] > f->target.hi[k]) outside |= 2u << (2*a);
+                    }
                 }
+                candidate = i && j && left != UINT16_MAX && diagonal != UINT16_MAX &&
+                    prev[i] != UINT16_MAX && !(outside & left & diagonal & prev[i]);
+                diagonal = prev[i];
+                prev[i] = left = outside;
+                if (candidate && f->special)
+                    candidate = possible_cave_cell(f, sp, r, corners[j&1][i], corners[j&1][i-1],
+                        corners[1-(j&1)][i], corners[1-(j&1)][i-1]);
             }
-            int candidate = i && j && left != UINT16_MAX && diagonal != UINT16_MAX &&
-                prev[i] != UINT16_MAX && !(outside & left & diagonal & prev[i]);
-            diagonal = prev[i];
-            prev[i] = left = outside;
-            if (candidate && (!f->special || possible_cave_cell(f, sp, r,
-                    corners[j&1][i], corners[j&1][i-1],
-                    corners[1-(j&1)][i], corners[1-(j&1)][i-1]))) {
+            if (candidate) {
                 any = 1;
                 grid->shifted[j-1][i-1] = 1;
                 int i0 = i > 2*f->pad ? i - 1 - 2*f->pad : 0;
@@ -2511,6 +2531,16 @@ static int climate_grid(const ClimateFilter *f, const Spline *sp, Range r, Clima
                 for (int b = j0; b < j; ++b)
                     memset(&grid->possible[b][i0], 1, i-i0);
             }
+        }
+    }
+    if (device->words) {
+        /* Every unshifted group preceding first was ruled out at every
+         * height. A later group can still contain an earlier witness. */
+        for (int j = 0; j < h-2*f->pad; ++j) {
+            int row = (r.z-device->z)/CAVE_STEP+j;
+            int skip = (int)device->first - row*device->cols - (r.x-device->x)/CAVE_STEP;
+            if (skip > 0)
+                memset(grid->possible[j], 0, skip < w ? skip : w);
         }
     }
     return any;
@@ -2666,6 +2696,30 @@ int32_t mcseed_find_biomes(
     int32_t *limit_reached
 )
 {
+    return mcseed_find_biomes_masked(context, dimension, biome_ids, biome_count,
+        anchor_x, anchor_z, radius, y_min, y_max, limit, hits, hit_capacity,
+        found, limit_reached, NULL, 0);
+}
+
+int32_t mcseed_find_biomes_masked(
+    McSeedContext *context,
+    int32_t dimension,
+    const int32_t *biome_ids,
+    size_t biome_count,
+    int32_t anchor_x,
+    int32_t anchor_z,
+    uint32_t radius,
+    int32_t y_min,
+    int32_t y_max,
+    uint64_t limit,
+    McSeedHit *hits,
+    size_t hit_capacity,
+    uint64_t *found,
+    int32_t *limit_reached,
+    const uint32_t *grid_words,
+    size_t word_count
+)
+{
     Generator *generator;
     int64_t qx_min, qx_max, qy_min, qy_max, qz_min, qz_max;
     uint64_t total = 0;
@@ -2715,6 +2769,15 @@ int32_t mcseed_find_biomes(
             filter.grid_axes = 0;
     }
     size_t capacity = !hits ? 0 : hit_capacity > limit ? (size_t)limit : hit_capacity;
+    CaveGridView device = {0};
+    if (grid_words && word_count <= MCSEED_GPU_CAVE_WORDS && filter.special && filter.grid_axes) {
+        size_t width = (size_t)(qx_max-qx_min)/CAVE_STEP + 1 + 2*filter.pad;
+        size_t height = (size_t)(qz_max-qz_min)/CAVE_STEP + 1 + 2*filter.pad;
+        size_t stride = (width+31)/32;
+        if (word_count > stride*height && grid_words[word_count-1] < width*height)
+            device = (CaveGridView){grid_words, (int)qx_min, (int)qz_min, (int)stride,
+                (int)width - 2*filter.pad, grid_words[word_count-1]};
+    }
     int tile = modern ? BIOME_TILE : FLAT_TILE;
     for (int64_t z = qz_min; z <= qz_max; z += tile) {
         for (int64_t x = qx_min; x <= qx_max; x += tile) {
@@ -2731,7 +2794,7 @@ int32_t mcseed_find_biomes(
             if (filter.special)
                 r.sy = (int)(qy_max - qy_min + 1);
             if (filter.grid_axes && !climate_grid(&filter, generator->bn.sp, r, &grid,
-                    anchor_x, anchor_z, radius))
+                    anchor_x, anchor_z, radius, &device))
                 continue;
             int *flat = modern ? NULL : flat_biomes(context, generator, r);
             if (!modern && !flat)

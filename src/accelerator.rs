@@ -222,6 +222,12 @@ impl GpuPlan {
         Ok(plan)
     }
 
+    // The backend exports the first eligible grid. Spawn climate may
+    // precede it, and additional predicates still filter the same mask.
+    fn cave_grid(&self) -> Option<&GpuBiomePredicate> {
+        self.biomes.iter().find(|p| p.cave.mask_words != 0)
+    }
+
     fn collect_required(&mut self, condition: &CompiledCondition) -> Result<()> {
         match condition {
             CompiledCondition::All(children) => {
@@ -250,6 +256,8 @@ impl GpuPlan {
                 targets,
                 anchor,
                 radius,
+                y_min,
+                y_max,
                 min_count,
                 ..
             } if *min_count > 0 && self.version.gpu_spawn => {
@@ -259,13 +267,14 @@ impl GpuPlan {
                     Anchor::Spawn => (GPU_ANCHOR_SPAWN, 0, 0),
                     _ => return Ok(()),
                 };
-                if let Some(bounds) = native::gpu_biome_bounds(self.version, targets) {
+                if let Some(predicate) =
+                    native::gpu_biome_config(self.version, targets, *y_min, *y_max, *radius)
+                {
                     self.biomes.push(GpuBiomePredicate {
-                        bounds,
-                        radius: *radius,
                         anchor_kind,
                         anchor_x,
                         anchor_z,
+                        ..predicate
                     });
                 }
             }
@@ -925,6 +934,48 @@ fn pair_density_score(configs: &[GpuStructureConfig], predicate: &GpuPairPredica
     left.saturating_mul(right)
 }
 
+pub(crate) struct CaveGrids {
+    plan: Arc<GpuPlan>,
+    words: Vec<u32>,
+}
+
+impl CaveGrids {
+    pub fn for_query(&self, slot: usize, condition: &CompiledCondition) -> Option<&[u32]> {
+        let p = self.plan.cave_grid()?;
+        let CompiledCondition::BiomeNear {
+            dimension: Dimension::Overworld,
+            targets,
+            anchor,
+            radius,
+            y_min,
+            y_max,
+            ..
+        } = condition
+        else {
+            return None;
+        };
+        let anchor_matches = match anchor {
+            Anchor::Origin => p.anchor_kind == GPU_ANCHOR_ORIGIN,
+            Anchor::Spawn => p.anchor_kind == GPU_ANCHOR_SPAWN,
+            Anchor::Coordinates { x, z } => {
+                p.anchor_kind == GPU_ANCHOR_COORDINATES && (*x, *z) == (p.anchor_x, p.anchor_z)
+            }
+            _ => false,
+        };
+        if !anchor_matches
+            || *radius != p.radius
+            || targets.len() != 1
+            || targets[0].id != p.cave.biome_id
+            || y_min.div_euclid(4) != p.cave.qy_min
+            || y_max.div_euclid(4) != p.cave.qy_max
+        {
+            return None;
+        }
+        let stride = p.cave.mask_words as usize;
+        self.words.get(slot * stride..(slot + 1) * stride)
+    }
+}
+
 pub enum SearchAccelerator {
     Cpu(AcceleratorInfo),
     Gpu {
@@ -1349,15 +1400,15 @@ impl SearchAccelerator {
         &mut self,
         candidates: &[GpuCandidate],
         matches: &mut Vec<u8>,
-    ) -> Result<()> {
+    ) -> Result<Option<CaveGrids>> {
         match self {
-            Self::Gpu { backend, plan, .. } if !plan.needs_spawn() => {
-                backend.filter_into(candidates, matches)
-            }
+            Self::Gpu { plan, .. } if !plan.needs_spawn() => self.filter(candidates, matches),
             Self::Gpu {
                 pre_spawn_backend: Some(backend),
                 ..
-            } => backend.filter_into(candidates, matches),
+            } => backend
+                .filter_into(candidates, matches, &mut [])
+                .map(|()| None),
             Self::Gpu { .. } => bail!(
                 "{}",
                 tr(
@@ -1375,9 +1426,21 @@ impl SearchAccelerator {
         }
     }
 
-    pub fn filter(&mut self, candidates: &[GpuCandidate], matches: &mut Vec<u8>) -> Result<()> {
+    pub fn filter(
+        &mut self,
+        candidates: &[GpuCandidate],
+        matches: &mut Vec<u8>,
+    ) -> Result<Option<CaveGrids>> {
         match self {
-            Self::Gpu { backend, .. } => backend.filter_into(candidates, matches),
+            Self::Gpu { backend, plan, .. } => {
+                let stride = plan.cave_grid().map_or(0, |p| p.cave.mask_words as usize);
+                let mut words = vec![0; stride * candidates.len()];
+                backend.filter_into(candidates, matches, &mut words)?;
+                Ok((stride != 0).then(|| CaveGrids {
+                    plan: Arc::clone(plan),
+                    words,
+                }))
+            }
             Self::Cpu(_) => bail!(
                 "{}",
                 tr(
@@ -1449,6 +1512,8 @@ unsafe extern "C" {
         candidates: *const GpuCandidate,
         candidate_count: usize,
         matches: *mut u8,
+        grids: *mut u32,
+        grid_words: usize,
         error: *mut c_char,
         error_capacity: usize,
     ) -> c_int;
@@ -1613,7 +1678,12 @@ impl BackendContext {
         self.spawn_estimator
     }
 
-    fn filter_into(&mut self, candidates: &[GpuCandidate], matches: &mut Vec<u8>) -> Result<()> {
+    fn filter_into(
+        &mut self,
+        candidates: &[GpuCandidate],
+        matches: &mut Vec<u8>,
+        grids: &mut [u32],
+    ) -> Result<()> {
         matches.resize(candidates.len(), 0);
         let mut error = error_buffer();
         let status = unsafe {
@@ -1622,6 +1692,12 @@ impl BackendContext {
                 candidates.as_ptr(),
                 candidates.len(),
                 matches.as_mut_ptr(),
+                if grids.is_empty() {
+                    std::ptr::null_mut()
+                } else {
+                    grids.as_mut_ptr()
+                },
+                grids.len(),
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -1689,7 +1765,7 @@ impl BackendContext {
     #[cfg(test)]
     fn filter(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<u8>> {
         let mut matches = Vec::new();
-        self.filter_into(candidates, &mut matches)?;
+        self.filter_into(candidates, &mut matches, &mut [])?;
         Ok(matches)
     }
 
@@ -1872,7 +1948,12 @@ impl BackendContext {
         )
     }
 
-    fn filter_into(&mut self, _candidates: &[GpuCandidate], _matches: &mut Vec<u8>) -> Result<()> {
+    fn filter_into(
+        &mut self,
+        _candidates: &[GpuCandidate],
+        _matches: &mut Vec<u8>,
+        _grids: &mut [u32],
+    ) -> Result<()> {
         bail!(
             "{}",
             tr(
