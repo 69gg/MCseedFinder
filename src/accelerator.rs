@@ -28,14 +28,12 @@ const GPU_ANCHOR_SPAWN: i32 = 1;
 const GPU_ANCHOR_NETHER_SPAWN: i32 = 2;
 const GPU_ANCHOR_COORDINATES: i32 = 3;
 const GPU_ANCHOR_END_GATEWAY: i32 = 4;
-const GPU_DENSITY_SCALE: u128 = 1_u128 << 64;
+const GPU_DENSITY_SCALE: u128 = 1_u128 << 32;
 const GPU_PAIR_GROUPED: u32 = 1 << 31;
 const GPU_PAIR_ANCHOR_SPAWN: u32 = 1 << 30;
 const GPU_PAIR_ANCHOR_NETHER_SPAWN: u32 = 1 << 29;
 const GPU_PAIR_SHIFT_MASK: u32 = 31;
 const GPU_NETHER_COORDINATE_SHIFT: u32 = 3;
-const GPU_OUTER_GROUPED_PAIR_MIN_PREDICATES: usize = 2;
-const GPU_GROUPED_PAIR_MIN_PREDICATES: usize = 5;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, ValueEnum)]
 #[serde(rename_all = "snake_case")]
@@ -119,7 +117,7 @@ pub struct GpuPlan {
 }
 
 impl GpuPlan {
-    fn compile(filter: &CompiledFilter) -> Result<Self> {
+    pub(crate) fn compile(filter: &CompiledFilter) -> Result<Self> {
         let mut plan = Self {
             version: filter.version,
             configs: Vec::new(),
@@ -275,7 +273,7 @@ impl GpuPlan {
                 )
             )
         })?;
-        let mut coarse = self.predicates.clone();
+        let mut coarse = self.spawn_predicates();
         expand_spawn_predicates(
             &mut coarse,
             spawn_radius,
@@ -319,7 +317,7 @@ impl GpuPlan {
                 )
             )
         })?;
-        let mut predicates = self.predicates.clone();
+        let mut predicates = self.spawn_predicates();
         expand_spawn_predicates(
             &mut predicates,
             spawn_radius,
@@ -339,7 +337,6 @@ impl GpuPlan {
             &self.configs,
             &self.predicates,
             spawn_radius,
-            GPU_OUTER_GROUPED_PAIR_MIN_PREDICATES,
             true,
         );
         self.outer_coarse_predicates = Some(predicates);
@@ -352,58 +349,41 @@ impl GpuPlan {
             .sort_by_key(|predicate| predicate_order_key(configs, predicate));
     }
 
+    fn spawn_predicates(&self) -> Vec<GpuPredicate> {
+        self.predicates
+            .iter()
+            .copied()
+            .filter(spawn_dependent)
+            .collect()
+    }
+
     fn prepare_pre_spawn_filter(&mut self) -> Result<()> {
-        if self.coarse_predicates.is_none() {
+        // 固定坐标、原点和折跃门不需要出生点。即使旧版没有包络也先执行它们。
+        self.pre_spawn_predicates.extend(
+            self.predicates
+                .iter()
+                .copied()
+                .filter(|p| !spawn_dependent(p)),
+        );
+        if !self.needs_spawn {
             return Ok(());
         }
         let Some(spawn_radius) = native::spawn_origin_radius(self.version)? else {
             return Ok(());
         };
-        // floor(x / 8) 在每个轴上引入不足一格的误差；两格覆盖二维误差。
-        let nether_radius = spawn_radius.div_ceil(8).checked_add(2).ok_or_else(|| {
-            anyhow!(
-                "{}",
-                tr(
-                    "Nether spawn origin radius overflow",
-                    "下界出生点原点半径溢出"
-                )
-            )
-        })?;
-
-        self.pre_spawn_predicates = self.predicates.clone();
-        for predicate in &mut self.pre_spawn_predicates {
-            match predicate.anchor_kind {
-                GPU_ANCHOR_SPAWN => {
-                    predicate.anchor_kind = GPU_ANCHOR_ORIGIN;
-                    predicate.radius =
-                        predicate.radius.checked_add(spawn_radius).ok_or_else(|| {
-                            anyhow!(
-                                "{}",
-                                tr(
-                                    "pre-spawn Overworld structure envelope radius overflow",
-                                    "出生点前主世界结构包络半径溢出",
-                                )
-                            )
-                        })?;
-                }
-                GPU_ANCHOR_NETHER_SPAWN => {
-                    predicate.anchor_kind = GPU_ANCHOR_ORIGIN;
-                    predicate.radius =
-                        predicate.radius.checked_add(nether_radius).ok_or_else(|| {
-                            anyhow!(
-                                "{}",
-                                tr(
-                                    "pre-spawn Nether structure envelope radius overflow",
-                                    "出生点前下界结构包络半径溢出",
-                                )
-                            )
-                        })?;
-                }
-                _ => {}
-            }
+        let nether_radius = spawn_radius.div_ceil(8) + 2;
+        let mut envelopes = self.spawn_predicates();
+        expand_spawn_predicates(
+            &mut envelopes,
+            spawn_radius,
+            nether_radius,
+            tr("GPU pre-spawn filter", "GPU 出生点前预筛"),
+        )?;
+        for predicate in &mut envelopes {
+            predicate.anchor_kind = GPU_ANCHOR_ORIGIN;
         }
-        self.pre_spawn_predicates
-            .sort_by_key(|predicate| predicate_order_key(&self.configs, predicate));
+        envelopes.sort_by_key(|predicate| predicate_order_key(&self.configs, predicate));
+        self.pre_spawn_predicates.extend(envelopes);
 
         self.pair_predicates = build_same_anchor_pairs(
             &self.configs,
@@ -418,7 +398,6 @@ impl GpuPlan {
             &self.configs,
             &self.predicates,
             spawn_radius,
-            GPU_GROUPED_PAIR_MIN_PREDICATES,
             false,
         );
         Ok(())
@@ -439,6 +418,22 @@ impl GpuPlan {
     pub const fn has_pre_spawn_stage(&self) -> bool {
         !self.pre_spawn_predicates.is_empty() || !self.pair_predicates.is_empty()
     }
+
+    pub(crate) fn cpu_pre_spawn_matches(&self, seed: i64) -> bool {
+        native::pre_spawn_matches(
+            seed,
+            &self.configs,
+            &self.pre_spawn_predicates,
+            &self.pair_predicates,
+        )
+    }
+}
+
+fn spawn_dependent(predicate: &GpuPredicate) -> bool {
+    matches!(
+        predicate.anchor_kind,
+        GPU_ANCHOR_SPAWN | GPU_ANCHOR_NETHER_SPAWN
+    )
 }
 
 fn expand_spawn_predicates(
@@ -512,7 +507,9 @@ fn build_same_anchor_pairs(
                     std::mem::swap(&mut pair.left_config_count, &mut pair.right_config_count);
                     std::mem::swap(&mut pair.left_radius, &mut pair.right_radius);
                 }
-                pairs.push(pair);
+                if pair_is_selective(configs, &pair) {
+                    pairs.push(pair);
+                }
             }
         }
     }
@@ -525,70 +522,64 @@ fn append_grouped_cross_dimension_pairs(
     configs: &[GpuStructureConfig],
     predicates: &[GpuPredicate],
     spawn_radius: u32,
-    minimum_predicates: usize,
     candidate_relative: bool,
 ) {
-    let overworld = predicates
-        .iter()
-        .filter(|predicate| {
-            predicate.anchor_kind == GPU_ANCHOR_SPAWN
-                && predicate_supports_pair_filter(configs, predicate)
-        })
-        .collect::<Vec<_>>();
-    let nether = predicates
-        .iter()
-        .filter(|predicate| {
-            predicate.anchor_kind == GPU_ANCHOR_NETHER_SPAWN
-                && predicate_supports_pair_filter(configs, predicate)
-        })
-        .collect::<Vec<_>>();
-    if overworld.is_empty()
-        || nether.is_empty()
-        || overworld.len() + nether.len() < minimum_predicates
-    {
-        return;
-    }
-    let Some(pivot) = overworld
-        .iter()
-        .min_by_key(|predicate| predicate_anchor_scan_score(configs, predicate, spawn_radius))
-        .copied()
-    else {
-        return;
-    };
     let flags = GPU_PAIR_GROUPED
         | if candidate_relative {
             GPU_PAIR_ANCHOR_SPAWN
         } else {
             0
         };
-    for right in overworld
+    let make_pair = |pivot: &GpuPredicate, right: &GpuPredicate| GpuPairPredicate {
+        left_config_offset: pivot.config_offset,
+        left_config_count: pivot.config_count,
+        right_config_offset: right.config_offset,
+        right_config_count: right.config_count,
+        left_radius: pivot.radius,
+        right_radius: right.radius,
+        anchor_radius: spawn_radius,
+        left_coordinate_shift: flags
+            | if right.anchor_kind == GPU_ANCHOR_NETHER_SPAWN {
+                GPU_NETHER_COORDINATE_SHIFT
+            } else {
+                0
+            },
+    };
+    let eligible = predicates
+        .iter()
+        .filter(|p| spawn_dependent(p) && predicate_supports_pair_filter(configs, p))
+        .collect::<Vec<_>>();
+    // Any Spawn + NetherSpawn pair suffices. Choose one common pivot so all
+    // grouped tests constrain the same possible Overworld placement.
+    let Some(pivot) = eligible
         .iter()
         .copied()
-        .filter(|predicate| !std::ptr::eq(*predicate, pivot))
-    {
-        pairs.push(GpuPairPredicate {
-            left_config_offset: pivot.config_offset,
-            left_config_count: pivot.config_count,
-            right_config_offset: right.config_offset,
-            right_config_count: right.config_count,
-            left_radius: pivot.radius,
-            right_radius: right.radius,
-            anchor_radius: spawn_radius,
-            left_coordinate_shift: flags,
-        });
-    }
-    for right in nether.iter().copied() {
-        pairs.push(GpuPairPredicate {
-            left_config_offset: pivot.config_offset,
-            left_config_count: pivot.config_count,
-            right_config_offset: right.config_offset,
-            right_config_count: right.config_count,
-            left_radius: pivot.radius,
-            right_radius: right.radius,
-            anchor_radius: spawn_radius,
-            left_coordinate_shift: flags | GPU_NETHER_COORDINATE_SHIFT,
-        });
-    }
+        .filter(|p| p.anchor_kind == GPU_ANCHOR_SPAWN)
+        .filter_map(|left| {
+            let best = eligible
+                .iter()
+                .copied()
+                .filter(|p| p.anchor_kind == GPU_ANCHOR_NETHER_SPAWN)
+                .map(|right| make_pair(left, right))
+                .filter(|pair| pair_is_selective(configs, pair))
+                .map(|pair| pair_density_score(configs, &pair))
+                .min()?;
+            Some((best, left))
+        })
+        .min_by_key(|(score, _)| *score)
+        .map(|(_, left)| left)
+    else {
+        return;
+    };
+    let start = pairs.len();
+    pairs.extend(
+        eligible
+            .into_iter()
+            .filter(|right| right.config_offset != pivot.config_offset)
+            .map(|right| make_pair(pivot, right))
+            .filter(|pair| pair_is_selective(configs, pair)),
+    );
+    pairs[start..].sort_by_key(|pair| pair_density_score(configs, pair));
 }
 
 fn config_density(configs: &[GpuStructureConfig], offset: u32, count: u32) -> u128 {
@@ -654,24 +645,7 @@ fn pair_left_scan_score(
         .saturating_mul(config_density(configs, offset, count))
 }
 
-fn predicate_anchor_scan_score(
-    configs: &[GpuStructureConfig],
-    predicate: &GpuPredicate,
-    anchor_radius: u32,
-) -> u128 {
-    let envelope = u128::from(anchor_radius) + u128::from(predicate.radius);
-    envelope
-        .saturating_mul(envelope)
-        .saturating_mul(config_density(
-            configs,
-            predicate.config_offset,
-            predicate.config_count,
-        ))
-}
-
-fn pair_density_score(configs: &[GpuStructureConfig], predicate: &GpuPairPredicate) -> u128 {
-    // 期望共址对数量与左侧原点包络面积、右侧相对搜索面积及两侧密度的乘积成正比。
-    let left_envelope = u128::from(predicate.anchor_radius) + u128::from(predicate.left_radius);
+fn pair_right_scan_score(configs: &[GpuStructureConfig], predicate: &GpuPairPredicate) -> u128 {
     let shift = predicate.left_coordinate_shift & GPU_PAIR_SHIFT_MASK;
     let scale = 1_u128 << shift;
     let pair_radius = if shift == 0 {
@@ -679,23 +653,34 @@ fn pair_density_score(configs: &[GpuStructureConfig], predicate: &GpuPairPredica
     } else {
         u128::from(predicate.left_radius).div_ceil(scale) + u128::from(predicate.right_radius) + 2
     };
-    let left_candidates = left_envelope
-        .saturating_mul(left_envelope)
-        .saturating_mul(config_density(
-            configs,
-            predicate.left_config_offset,
-            predicate.left_config_count,
-        ))
-        .div_ceil(GPU_DENSITY_SCALE);
-    let right_candidates = pair_radius
+    pair_radius
         .saturating_mul(pair_radius)
         .saturating_mul(config_density(
             configs,
             predicate.right_config_offset,
             predicate.right_config_count,
         ))
-        .div_ceil(GPU_DENSITY_SCALE);
-    left_candidates.saturating_mul(right_candidates)
+}
+
+fn pair_is_selective(configs: &[GpuStructureConfig], pair: &GpuPairPredicate) -> bool {
+    // Beyond two region widths the right disk covers ~12 regions. For
+    // cross-dimension scans also skip dense pivots (e.g. per-chunk treasure).
+    // Omitting an optional necessary test can only keep more candidates.
+    let projected = pair.left_coordinate_shift & GPU_PAIR_SHIFT_MASK != 0;
+    let right = pair_right_scan_score(configs, pair);
+    if projected {
+        right < GPU_DENSITY_SCALE
+            && pair_left_scan_score(configs, pair, false) < 64 * GPU_DENSITY_SCALE
+    } else {
+        right < 4 * GPU_DENSITY_SCALE
+    }
+}
+
+fn pair_density_score(configs: &[GpuStructureConfig], predicate: &GpuPairPredicate) -> u128 {
+    // Keep fractional region counts when ranking small projected radii.
+    let left = pair_left_scan_score(configs, predicate, false);
+    let right = pair_right_scan_score(configs, predicate);
+    left.saturating_mul(right)
 }
 
 pub enum SearchAccelerator {
@@ -833,10 +818,15 @@ impl SearchAccelerator {
             .transpose()?
             .flatten();
         let backends = match (|| -> Result<_> {
+            let exact = if plan.needs_spawn() {
+                plan.spawn_predicates()
+            } else {
+                plan.predicates.clone()
+            };
             let backend = BackendContext::create_with_spawn(
                 device,
                 &plan.configs,
-                &plan.predicates,
+                &exact,
                 &[],
                 spawn_config.as_ref(),
             )?;
@@ -857,8 +847,7 @@ impl SearchAccelerator {
                     )
                 })
                 .transpose()?;
-            let pre_spawn_backend = plan
-                .has_pre_spawn_stage()
+            let pre_spawn_backend = (plan.needs_spawn() && plan.has_pre_spawn_stage())
                 .then(|| {
                     BackendContext::create(
                         device,
@@ -1005,6 +994,7 @@ impl SearchAccelerator {
 
     pub fn filter_pre_spawn(&mut self, candidates: &[GpuCandidate]) -> Result<Vec<u8>> {
         match self {
+            Self::Gpu { backend, plan, .. } if !plan.needs_spawn() => backend.filter(candidates),
             Self::Gpu {
                 pre_spawn_backend: Some(backend),
                 ..
@@ -1657,6 +1647,86 @@ mod tests {
     }
 
     #[test]
+    fn pre_spawn_keeps_independent_requirements_without_an_origin_bound() {
+        let specs = serde_json::from_str::<Vec<crate::config::ConditionSpec>>(r#"[
+            {"type":"structure_near","any_of":["village"],"radius":512},
+            {"type":"structure_near","any_of":["fortress"],"radius":256},
+            {"type":"structure_near","any_of":["fortress"],"anchor":"origin","radius":192},
+            {"type":"structure_near","any_of":["village"],"anchor":{"x":-48,"z":16},"radius":240},
+            {"type":"not","condition":{"type":"structure_near","any_of":["village"],"anchor":"origin","radius":32}},
+            {"type":"any","conditions":[{"type":"structure_near","any_of":["village"],"anchor":"origin","radius":32}]},
+            {"type":"structure_near","any_of":["village"],"anchor":"origin","radius":64,"min_count":0,"max_count":0}
+        ]"#).unwrap();
+        for name in ["1.7.10", "1.8.9", "1.12.2", "1.16.5", "26.2"] {
+            let version = Version::resolve(name).unwrap();
+            let filter = CompiledFilter::compile(version, specs.clone()).unwrap();
+            let plan = GpuPlan::compile(&filter).unwrap();
+            assert_eq!(plan.predicates.len(), 4);
+            assert_eq!(plan.spawn_predicates().len(), 2);
+            let independent = &plan.pre_spawn_predicates[..2];
+            assert!(
+                independent
+                    .iter()
+                    .any(|p| p.anchor_kind == super::GPU_ANCHOR_ORIGIN && p.radius == 192)
+            );
+            assert!(
+                independent
+                    .iter()
+                    .any(|p| p.anchor_kind == GPU_ANCHOR_COORDINATES
+                        && (p.anchor_x, p.anchor_z) == (-48, 16))
+            );
+            if !plan.has_coarse_stage() {
+                assert_eq!(plan.pre_spawn_predicates.len(), 2);
+                assert!(plan.pair_predicates.is_empty());
+            }
+            assert!((-128..128).any(|seed| !plan.cpu_pre_spawn_matches(seed)));
+            assert!((-128..128).any(|seed| plan.cpu_pre_spawn_matches(seed)));
+        }
+    }
+
+    #[test]
+    fn small_cross_dimension_queries_pick_selective_pairs_only() {
+        for name in ["1.16.5", "26.2"] {
+            let version = Version::resolve(name).unwrap();
+            let build = |queries: &[&str]| {
+                let queries = queries.iter().map(|q| q.to_string()).collect::<Vec<_>>();
+                let specs = conditions_from_flags(&[], &[], &queries, &[], &[]).unwrap();
+                GpuPlan::compile(&CompiledFilter::compile(version, specs).unwrap()).unwrap()
+            };
+            let pair = build(&["village:256", "fortress:128"]);
+            assert_eq!(pair.pair_predicates.len(), 1);
+            assert_eq!(
+                pair.pair_predicates[0].left_coordinate_shift,
+                GPU_PAIR_GROUPED | GPU_NETHER_COORDINATE_SHIFT
+            );
+            let mixed = build(&["village:256", "fortress:128", "bastion:96", "end_city:512"]);
+            assert_eq!(
+                mixed.pre_spawn_predicates[0].anchor_kind,
+                GPU_ANCHOR_END_GATEWAY
+            );
+            assert_eq!(mixed.coarse_predicates.as_ref().unwrap().len(), 3);
+            let grouped = mixed
+                .pair_predicates
+                .iter()
+                .filter(|p| p.left_coordinate_shift & GPU_PAIR_GROUPED != 0)
+                .collect::<Vec<_>>();
+            assert_eq!(grouped.len(), 2);
+            assert_eq!(grouped[0].right_radius, 96);
+            assert_eq!(mixed.has_outer_coarse_stage(), version.gpu_spawn);
+            assert!(
+                build(&["village:1024", "fortress:1024"])
+                    .pair_predicates
+                    .is_empty()
+            );
+            assert!(
+                build(&["buried_treasure:64", "fortress:64"])
+                    .pair_predicates
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
     fn end_gateway_plan_uses_a_conservative_seed_dependent_anchor() {
         let filter = filter_from_structure("end_city:500");
         let plan = GpuPlan::compile(&filter).expect("末地折跃门 GPU 计划");
@@ -1898,11 +1968,11 @@ mod tests {
             &[],
             &[],
             &[
-                "village:1024".to_owned(),
-                "ruined_portal:1024".to_owned(),
-                "ancient_city:1024".to_owned(),
-                "fortress:512".to_owned(),
-                "bastion_remnant:512".to_owned(),
+                "village:320".to_owned(),
+                "ruined_portal:320".to_owned(),
+                "ancient_city:320".to_owned(),
+                "fortress:192".to_owned(),
+                "bastion_remnant:192".to_owned(),
             ],
             &[],
             &[],
@@ -1952,10 +2022,10 @@ mod tests {
             &[],
             &[],
             &[
-                "village:1024".to_owned(),
-                "ruined_portal:1024".to_owned(),
-                "fortress:512".to_owned(),
-                "bastion_remnant:512".to_owned(),
+                "village:320".to_owned(),
+                "ruined_portal:320".to_owned(),
+                "fortress:192".to_owned(),
+                "bastion_remnant:192".to_owned(),
             ],
             &[],
             &[],
@@ -2203,47 +2273,36 @@ mod tests {
             .collect();
         let mut saw_rejected = false;
         let mut saw_retained = false;
-        for structure in structures(Version::default()).expect("结构注册表") {
-            let Some(config) =
-                gpu_structure_config(Version::default(), structure.id).expect("GPU 放置配置")
-            else {
-                continue;
-            };
-            let radius = if structure.name == "end_city" {
-                1_536
-            } else {
-                256
-            };
-            let plan = GpuPlan {
-                version: Version::default(),
-                configs: vec![config],
-                predicates: vec![crate::native::GpuPredicate {
-                    config_offset: 0,
+        for version in Version::all() {
+            for structure in structures(version).expect("结构注册表") {
+                let Some(config) =
+                    gpu_structure_config(version, structure.id).expect("GPU 放置配置")
+                else {
+                    continue;
+                };
+                let radius = if structure.name == "end_city" {
+                    1_536
+                } else {
+                    256
+                };
+                let predicates = [crate::native::GpuPredicate {
                     config_count: 1,
                     radius,
-                    anchor_kind: 0,
-                    anchor_x: 0,
-                    anchor_z: 0,
                     minimum: 1,
-                }],
-                coarse_predicates: None,
-                outer_coarse_predicates: None,
-                outer_pair_predicates: Vec::new(),
-                pre_spawn_predicates: Vec::new(),
-                pair_predicates: Vec::new(),
-                needs_spawn: false,
-            };
-            let expected = gpu_reference_filter(&candidates, &plan.configs, &plan.predicates);
-            saw_rejected |= expected.contains(&0);
-            saw_retained |= expected.contains(&1);
-            let mut backend = BackendContext::create(0, &plan.configs, &plan.predicates, &[])
-                .expect("创建 GPU 上下文");
-            let actual = backend.filter(&candidates).expect("执行 GPU 内核");
-            assert_eq!(
-                actual, expected,
-                "结构 {} 的 GPU 结果不一致",
-                structure.name
-            );
+                    ..Default::default()
+                }];
+                let expected = gpu_reference_filter(&candidates, &[config], &predicates);
+                saw_rejected |= expected.contains(&0);
+                saw_retained |= expected.contains(&1);
+                let mut backend = BackendContext::create(0, &[config], &predicates, &[])
+                    .expect("创建 GPU 上下文");
+                let actual = backend.filter(&candidates).expect("执行 GPU 内核");
+                assert_eq!(
+                    actual, expected,
+                    "{} 结构 {} 的 GPU 结果不一致",
+                    version.name, structure.name
+                );
+            }
         }
         assert!(
             saw_rejected && saw_retained,
@@ -2307,11 +2366,11 @@ mod tests {
             &[],
             &[],
             &[
-                "village:1024".to_owned(),
-                "ruined_portal:1024".to_owned(),
-                "ancient_city:1024".to_owned(),
-                "fortress:512".to_owned(),
-                "bastion_remnant:512".to_owned(),
+                "village:320".to_owned(),
+                "ruined_portal:320".to_owned(),
+                "ancient_city:320".to_owned(),
+                "fortress:192".to_owned(),
+                "bastion_remnant:192".to_owned(),
             ],
             &[],
             &[],

@@ -85,6 +85,12 @@ static void assert_gpu_placements_match_cubiomes(int32_t version_id)
         UINT64_C(0xfedcba9876543210),
         UINT64_C(0x9e3779b97f4a7c15),
         UINT64_C(0x5deece66d),
+        /* At (0,0) these force nextInt rejection on getRegPos X, Z, type
+         * and on the legacy fortress chance after setAttemptSeed. */
+        UINT64_C(142379957675169),
+        UINT64_C(147115024414088),
+        UINT64_C(142758844556303),
+        UINT64_C(147115054498320),
     };
     size_t case_index;
     size_t accelerated_count = 0;
@@ -109,11 +115,7 @@ static void assert_gpu_placements_match_cubiomes(int32_t version_id)
         size_t seed_index;
         if (structure_id < 0)
             continue;
-        if (!mcseed_structure_gpu_config(version_id, structure_id, &gpu_config)) {
-            assert(version->mc < MC_1_18);
-            assert(placement_case->cubiomes_type == Fortress || placement_case->cubiomes_type == Bastion);
-            continue;
-        }
+        assert(mcseed_structure_gpu_config(version_id, structure_id, &gpu_config) == 1);
         tested_count++;
         feature_config.salt = gpu_config.salt;
         feature_config.regionSize = (int8_t)gpu_config.region_size;
@@ -153,10 +155,10 @@ static void assert_gpu_placements_match_cubiomes(int32_t version_id)
                         );
                     }
                     assert(gpu_valid == cubiomes_valid);
+                    assert(gpu_position.x == cubiomes_position.x);
+                    assert(gpu_position.z == cubiomes_position.z);
                     if (gpu_valid) {
                         saw_valid = 1;
-                        assert(gpu_position.x == cubiomes_position.x);
-                        assert(gpu_position.z == cubiomes_position.z);
                     } else {
                         saw_invalid = 1;
                     }
@@ -166,7 +168,8 @@ static void assert_gpu_placements_match_cubiomes(int32_t version_id)
         assert(saw_valid);
         if (gpu_config.kind == MCSEED_GPU_PLACEMENT_OUTPOST ||
             gpu_config.kind == MCSEED_GPU_PLACEMENT_TREASURE ||
-            gpu_config.kind == MCSEED_GPU_PLACEMENT_BASTION ||
+            placement_case->cubiomes_type == Bastion ||
+            (placement_case->cubiomes_type == Fortress && version->mc <= MC_1_17) ||
             (gpu_config.flags & MCSEED_GPU_PLACEMENT_END_DISTANCE) != 0)
             assert(saw_invalid);
     }
@@ -497,6 +500,29 @@ static void assert_village_provider(McSeedContext *context, int32_t version_id)
     }
 }
 
+static void assert_layer_spawn_bounds(McSeedContext *context, int32_t version_id)
+{
+    uint32_t refinement, origin;
+    assert(mcseed_spawn_refinement_radius(version_id, &refinement) == 1 && refinement == 380);
+    assert(mcseed_spawn_origin_radius(version_id, &origin) == 1 && origin == 742);
+    for (uint64_t i = 0; i < 1024; i++) {
+        McSeedHit estimate, spawn, supplied;
+        int32_t biome, supplied_biome;
+        uint64_t seed = i * UINT64_C(0x9e3779b97f4a7c15);
+        mcseed_context_set_seed(context, seed);
+        assert(mcseed_estimated_spawn(context, &estimate) == 0);
+        assert(mcseed_spawn(context, &spawn, &biome) == 0);
+        McSeedGpuPosition p = {spawn.x, spawn.z};
+        assert(mcseed_gpu_within_radius(p, estimate.x, estimate.z, refinement));
+        assert(mcseed_gpu_within_radius(p, 0, 0, origin));
+        mcseed_context_set_seed(context, seed);
+        assert(mcseed_spawn_from_estimate(context, estimate.x, estimate.z,
+            &supplied, &supplied_biome) == 0);
+        assert(supplied.x == spawn.x && supplied.z == spawn.z &&
+            supplied.y == spawn.y && supplied_biome == biome);
+    }
+}
+
 static void assert_version_worldgen(int32_t version_id)
 {
     const McSeedVersion *version = mcseed_version_at(version_id);
@@ -516,8 +542,8 @@ static void assert_version_worldgen(int32_t version_id)
     assert(mcseed_version_id_from_name(version->name) == version_id);
     assert(mcseed_gpu_spawn_config(version_id, &spawn_config) == (version->mc >= MC_1_18));
     assert(spawn_config.algorithm == (uint32_t)version->gpu_spawn_algorithm);
-    assert(mcseed_spawn_refinement_radius(version_id, &radius) == (version->mc >= MC_1_18));
-    assert(mcseed_spawn_origin_radius(version_id, &radius) == (version->mc >= MC_1_18));
+    assert(mcseed_spawn_refinement_radius(version_id, &radius) == (version->mc >= MC_1_13));
+    assert(mcseed_spawn_origin_radius(version_id, &radius) == (version->mc >= MC_1_13));
     assert(mcseed_structure_gpu_config(version_id, stronghold, &config) == version->gpu_stronghold);
     assert(mcseed_end_gateway_gpu_margin(version_id, &radius) == version->gpu_end_gateway);
     assert((mcseed_structure_id_from_name(version_id, "nether_fossil") > 0) ==
@@ -545,8 +571,10 @@ static void assert_version_worldgen(int32_t version_id)
     }
     if (!version->end_gateway)
         assert(mcseed_first_end_gateway_exit(context, &hit) < 0);
-    if (version->mc < MC_1_18)
+    if (version->mc < MC_1_13)
         assert(mcseed_spawn_from_estimate(context, 0, 0, &spawn, &biome) < 0);
+    else if (version->mc <= MC_1_17)
+        assert_layer_spawn_bounds(context, version_id);
 
     mcseed_context_set_seed(context, 0);
     assert(mcseed_nearest_stronghold_portal(context, 0, 0, &portal) == 0);

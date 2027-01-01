@@ -156,6 +156,8 @@ mcseed-finder find \
   --progress
 ```
 
+All 12 releases support GPU fortress placement, plus bastion placement wherever bastions exist. Required origin, coordinate and End gateway placements run before spawn. For 1.16.5 the GPU uses 742-block origin and 380-block refinement envelopes around CPU spawn work. Earlier releases keep the original random walk.
+
 For 1.18.2 and later, the GPU first runs a spawn-free colocation prefilter on shared-spawn structure predicates, then executes exact spawn estimation in batches: each seed is processed by a 256-thread workgroup with climate noise octaves and two-stage candidate coordinates computed in parallel on the device. Spawn-anchored predicates are then coarse-filtered with strictly expanded radii; strongholds from 1.19.4 onward also compute 128 approximate positions and safe error envelopes on the GPU. The CPU runs surface spawn refinement only for coarse survivors while the GPU processes the next batch, followed by exact-radius GPU prefiltering. Multithreaded CPU workers still perform full verification for biome lookup, terrain, and both village generators, so approximate positions or placement candidates are never reported directly as matches.
 
 Search nearby biomes:
@@ -350,13 +352,13 @@ These examples use 26.2. Run `list pieces --structure STRUCTURE` for the selecte
 
 ### GPU prefiltering
 
-In 26.2, GPU prefiltering covers the 20 random-region placement structure families in the registry plus modern concentric-ring strongholds; mineshafts stay on the CPU. Queries requiring spawn use a staged pipeline: first a strict origin-envelope prefilter, then a 64-thread outer spawn kernel eliminating seeds via the 649/84-block version bounds and same-anchor cross-dimension geometry, and finally full inner spawn estimation only for survivors—never unsafely assuming spawn is `(0, 0)`. The stronghold GPU stage evaluates only vanilla approximate rings expanded by the biome-locate margin and device math slack, leaving exact locating to Cubiomes on the CPU. `end_gateway` anchors reproduce the seed-selected first gateway direction on the GPU and expand the radius by the version profile's strict error envelope, while the CPU still computes the true outer-island terrain exit. The planner automatically extracts required positive `structure_near` predicates, required parent structures for positive `structure_piece_near`, and colocation pairs sharing a spawn anchor. `any`, `not`, and upper-bound-only exclusions are never unsafely offloaded; non-offloadable predicates always remain on the exact CPU path.
+In 26.2, GPU prefiltering covers the 20 random-region placement structure families in the registry plus modern concentric-ring strongholds; mineshafts stay on the CPU. In this version, spawn-dependent queries use a staged pipeline with a strict origin-envelope prefilter, then a 64-thread outer spawn kernel eliminating seeds via the 649/84-block version bounds and same-anchor cross-dimension geometry, and finally full inner spawn estimation only for survivors—never unsafely assuming spawn is `(0, 0)`. The stronghold GPU stage evaluates only vanilla approximate rings expanded by the biome-locate margin and device math slack, leaving exact locating to Cubiomes on the CPU. `end_gateway` anchors reproduce the seed-selected first gateway direction on the GPU and expand the radius by the version profile's strict error envelope, while the CPU still computes the true outer-island terrain exit. The planner automatically extracts required positive `structure_near` predicates, required parent structures for positive `structure_piece_near`, and colocation pairs sharing a spawn anchor. `any`, `not`, and upper-bound-only exclusions are never unsafely offloaded; non-offloadable predicates always remain on the exact CPU path.
 
 For long-term playthrough seeds, save witness coordinates with `check` and do one final confirmation in the selected vanilla release.
 
 ## Testing
 
-Run `python3 scripts/benchmark.py --backend cpu --tag local` to build in release mode and benchmark the seven presets plus a biome-only search. Use `rocm` or `cuda` for the corresponding GPU build. See the [Phase 1 baseline and reproduction steps](docs/benchmarks/README.md).
+Run `python3 scripts/benchmark.py --backend cpu --tag local` to build in release mode and benchmark the seven presets plus a biome-only search. Use `rocm` or `cuda` for the corresponding GPU build. See the [Phase 1 baseline, cross-dimension results and reproduction steps](docs/benchmarks/README.md).
 
 ```bash
 cargo test --offline

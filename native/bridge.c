@@ -344,10 +344,14 @@ struct McSeedContext {
     Generator nether;
     Generator end;
     uint64_t seed;
+    uint8_t setup_mask;
     uint8_t ready_mask;
+    uint8_t spawn_anchor_ready;
     uint8_t spawn_ready;
     uint8_t estimated_spawn_ready;
     uint8_t end_gateway_ready;
+    uint8_t end_surface_ready;
+    SurfaceNoise end_surface;
     Pos spawn;
     Pos estimated_spawn;
     Pos end_gateway;
@@ -445,6 +449,10 @@ static Generator *generator_for_dimension(McSeedContext *context, int32_t dimens
     }
 
     if (!(context->ready_mask & mask)) {
+        if (!(context->setup_mask & mask)) {
+            setupGenerator(generator, context->version->mc, 0);
+            context->setup_mask |= mask;
+        }
         applySeed(generator, dimension, context->seed);
         context->ready_mask |= mask;
     }
@@ -475,7 +483,7 @@ static McSeedVillageProvider village_provider(const McSeedVersion *version)
     McSeedVillageProvider provider = {0};
     if (!version)
         return provider;
-    if (version->mc <= MC_1_13) {
+    if (version->legacy_village) {
         provider.selectors = LEGACY_VILLAGE_SELECTORS;
         provider.selector_count = sizeof(LEGACY_VILLAGE_SELECTORS) / sizeof(*provider.selectors);
         if (version->mc < MC_1_10)
@@ -553,9 +561,6 @@ McSeedContext *mcseed_context_create_for_version(int32_t version_id)
         mcseed_context_destroy(context);
         return NULL;
     }
-    setupGenerator(&context->overworld, version->mc, 0);
-    setupGenerator(&context->nether, version->mc, 0);
-    setupGenerator(&context->end, version->mc, 0);
     return context;
 }
 
@@ -576,9 +581,11 @@ void mcseed_context_set_seed(McSeedContext *context, uint64_t seed)
         return;
     context->seed = seed;
     context->ready_mask = 0;
+    context->spawn_anchor_ready = 0;
     context->spawn_ready = 0;
     context->estimated_spawn_ready = 0;
     context->end_gateway_ready = 0;
+    context->end_surface_ready = 0;
     context->terrain_ready = 0;
 }
 
@@ -598,26 +605,42 @@ static void prepare_estimated_spawn(
     context->estimated_spawn_ready = 1;
 }
 
+void mcseed_context_set_spawn_anchor(McSeedContext *context, int32_t x, int32_t z)
+{
+    if (!context)
+        return;
+    context->spawn = (Pos){x, z};
+    context->spawn_anchor_ready = 1;
+    context->spawn_ready = 0;
+}
+
 int32_t mcseed_spawn(McSeedContext *context, McSeedHit *spawn, int32_t *biome_id)
 {
     Generator *generator;
-    if (!context || !spawn || !biome_id)
+    if (!context || !spawn)
         return -1;
+    if (context->spawn_anchor_ready && !biome_id) {
+        *spawn = (McSeedHit){context->spawn.x, INT32_MIN, context->spawn.z, 0};
+        return 0;
+    }
     generator = generator_for_dimension(context, DIM_OVERWORLD);
     if (!generator)
         return -2;
 
-    if (!context->spawn_ready) {
-        SurfaceNoise surface_noise;
-        float height = 64.0f;
-        int height_sample_biome = none;
-        int biome;
+    if (!context->spawn_anchor_ready) {
         prepare_estimated_spawn(context, generator);
         context->spawn = getSpawnForEstimate(
             generator,
             context->estimated_spawn,
             context->estimated_spawn_rng
         );
+        context->spawn_anchor_ready = 1;
+    }
+    if (biome_id && !context->spawn_ready) {
+        SurfaceNoise surface_noise;
+        float height = 64.0f;
+        int height_sample_biome = none;
+        int biome;
         initSurfaceNoise(&surface_noise, DIM_OVERWORLD, context->seed);
         if (mapApproxHeight(
                 &height,
@@ -649,10 +672,11 @@ int32_t mcseed_spawn(McSeedContext *context, McSeedHit *spawn, int32_t *biome_id
     }
 
     spawn->x = context->spawn.x;
-    spawn->y = context->spawn_y;
+    spawn->y = biome_id ? context->spawn_y : INT32_MIN;
     spawn->z = context->spawn.z;
     spawn->id = 0;
-    *biome_id = context->spawn_biome;
+    if (biome_id)
+        *biome_id = context->spawn_biome;
     return 0;
 }
 
@@ -664,14 +688,16 @@ int32_t mcseed_spawn_from_estimate(
     int32_t *biome_id
 )
 {
-    if (!context || !spawn || !biome_id)
+    if (!context || !spawn)
         return -1;
-    if (context->version->mc < MC_1_18)
+    /* Only the pre-1.13 random walk needs the RNG left by locateBiome. */
+    if (context->version->mc < MC_1_13)
         return -2;
     context->estimated_spawn.x = estimate_x;
     context->estimated_spawn.z = estimate_z;
     context->estimated_spawn_rng = 0;
     context->estimated_spawn_ready = 1;
+    context->spawn_anchor_ready = 0;
     context->spawn_ready = 0;
     return mcseed_spawn(context, spawn, biome_id);
 }
@@ -709,15 +735,27 @@ int32_t mcseed_estimated_spawn_reference(McSeedContext *context, McSeedHit *spaw
     return 0;
 }
 
+static uint32_t horizontal_radius(uint32_t axis_bound)
+{
+    uint32_t squared_bound = 2 * axis_bound * axis_bound;
+    uint32_t radius = 0;
+    while (radius * radius < squared_bound)
+        radius++;
+    return radius;
+}
+
+/* 1.13-1.17 locateBiome samples multiples of four. Aligning down to a
+ * chunk loses at most 12 blocks. getSpawnForEstimate then adds [-15,16]
+ * chunks and [0,12] blocks, so each delta is in [-252,268]. Both the
+ * fallback estimate (8,8) and fallback chunk centre obey these bounds. */
+enum { LAYER_SPAWN_SEARCH = 256, LAYER_SPAWN_DELTA = 16 * 16 + 3 * 4 };
+
 int32_t mcseed_spawn_refinement_radius(int32_t version_id, uint32_t *radius)
 {
     const McSeedVersion *version = mcseed_version_at(version_id);
-    uint32_t axis_bound;
-    uint32_t squared_bound;
-    uint32_t horizontal_bound = 0;
     if (!version || !radius)
         return -1;
-    if (version->mc < MC_1_18)
+    if (version->mc < MC_1_13)
         return 0;
 
     /*
@@ -725,11 +763,7 @@ int32_t mcseed_spawn_refinement_radius(int32_t version_id, uint32_t *radius)
      * chunk centre, a sampled block coordinate is j*16 - 8 + {0,4,8,12}, so
      * the maximum absolute offset on either axis is 5*16+8 = 88 blocks.
      */
-    axis_bound = 5 * 16 + 8;
-    squared_bound = 2 * axis_bound * axis_bound;
-    while (horizontal_bound * horizontal_bound < squared_bound)
-        horizontal_bound++;
-    *radius = horizontal_bound;
+    *radius = horizontal_radius(version->mc <= MC_1_17 ? LAYER_SPAWN_DELTA : 5 * 16 + 8);
     return 1;
 }
 
@@ -741,6 +775,10 @@ int32_t mcseed_spawn_origin_radius(int32_t version_id, uint32_t *radius)
     int32_t status;
     if (!version || !radius)
         return -1;
+    if (version->mc >= MC_1_13 && version->mc <= MC_1_17) {
+        *radius = horizontal_radius(LAYER_SPAWN_SEARCH + LAYER_SPAWN_DELTA);
+        return 1;
+    }
     estimate_radius = getSpawnEstimateOriginRadius(version->mc);
     if (estimate_radius <= 0)
         return 0;
@@ -751,6 +789,15 @@ int32_t mcseed_spawn_origin_radius(int32_t version_id, uint32_t *radius)
         return -2;
     *radius = (uint32_t)estimate_radius + refinement_radius;
     return 1;
+}
+
+static const SurfaceNoise *end_surface_noise(McSeedContext *context)
+{
+    if (!context->end_surface_ready) {
+        initSurfaceNoise(&context->end_surface, DIM_END, context->seed);
+        context->end_surface_ready = 1;
+    }
+    return &context->end_surface;
 }
 
 int32_t mcseed_first_end_gateway_exit(
@@ -767,16 +814,14 @@ int32_t mcseed_first_end_gateway_exit(
 
     if (!context->end_gateway_ready) {
         Pos gateways[MCSEED_END_GATEWAY_COUNT];
-        SurfaceNoise surface_noise;
         getFixedEndGateways(
             context->version->mc,
             context->seed,
             gateways
         );
-        initSurfaceNoise(&surface_noise, DIM_END, context->seed);
         context->end_gateway = getLinkedGatewayPos(
             &generator->en,
-            &surface_noise,
+            end_surface_noise(context),
             context->seed,
             gateways[0]
         );
@@ -981,14 +1026,16 @@ int32_t mcseed_structure_gpu_config(
             kind = MCSEED_GPU_PLACEMENT_TREASURE;
             break;
         case Fortress:
-            if (version->mc < MC_1_18)
-                return 0;
-            kind = MCSEED_GPU_PLACEMENT_FORTRESS;
+            if (version->mc <= MC_1_15)
+                kind = MCSEED_GPU_PLACEMENT_FORTRESS_115;
+            else if (version->mc <= MC_1_17)
+                kind = MCSEED_GPU_PLACEMENT_FORTRESS_116;
+            else
+                kind = MCSEED_GPU_PLACEMENT_FORTRESS;
             break;
         case Bastion:
-            if (version->mc < MC_1_18)
-                return 0;
-            kind = MCSEED_GPU_PLACEMENT_BASTION;
+            kind = version->mc <= MC_1_17
+                ? MCSEED_GPU_PLACEMENT_BASTION_116 : MCSEED_GPU_PLACEMENT_BASTION;
             break;
         case Desert_Pyramid:
         case Jungle_Pyramid:
@@ -1306,7 +1353,7 @@ static int32_t find_nether_fossils(
 )
 {
     const StructureConfig config = NETHER_FOSSIL_CONFIG;
-    Generator *generator = generator_for_dimension(context, DIM_NETHER);
+    Generator *generator = NULL;
     int64_t region_span = (int64_t)config.regionSize * 16;
     int64_t rx_min = floor_div_i64((int64_t)anchor_x - radius, region_span) - 1;
     int64_t rx_max = floor_div_i64((int64_t)anchor_x + radius, region_span) + 1;
@@ -1314,8 +1361,6 @@ static int32_t find_nether_fossils(
     int64_t rz_max = floor_div_i64((int64_t)anchor_z + radius, region_span) + 1;
     int64_t rx, rz;
     uint64_t total = 0;
-    if (!generator)
-        return -3;
 
     for (rz = rz_min; rz <= rz_max; rz++) {
         for (rx = rx_min; rx <= rx_max; rx++) {
@@ -1326,6 +1371,8 @@ static int32_t find_nether_fossils(
             position = getFeaturePos(config, context->seed, (int32_t)rx, (int32_t)rz);
             if (!within_radius(position.x, position.z, anchor_x, anchor_z, radius))
                 continue;
+            if (!generator)
+                generator = generator_for_dimension(context, DIM_NETHER);
             biome = getBiomeAt(
                 generator,
                 4,
@@ -1360,6 +1407,21 @@ static int structure_start_biome(int type, Generator *generator, Pos position)
     return isViableStructurePos(type, generator, position.x, position.z, 0);
 }
 
+static int viable_start(McSeedContext *context, const McSeedStructureInfo *info,
+    Generator *generator, Pos position)
+{
+    int biome = structure_start_biome(info->cubiomes_type, generator, position);
+    if (!biome)
+        return 0;
+    if (info->dimension == DIM_OVERWORLD &&
+        !isViableStructureTerrain(info->cubiomes_type, generator, position.x, position.z))
+        return 0;
+    if (info->cubiomes_type == End_City &&
+        !isViableEndCityTerrain(generator, end_surface_noise(context), position.x, position.z))
+        return 0;
+    return biome;
+}
+
 int32_t mcseed_find_structure(
     McSeedContext *context,
     int32_t structure_id,
@@ -1378,8 +1440,6 @@ int32_t mcseed_find_structure(
     Generator *generator;
     int64_t region_span, rx_min, rx_max, rz_min, rz_max, rx, rz;
     uint64_t total = 0;
-    SurfaceNoise end_surface_noise;
-    int check_end_terrain = 0;
     if (!context || !info || !found || !limit_reached)
         return -1;
     *found = 0;
@@ -1398,14 +1458,6 @@ int32_t mcseed_find_structure(
         );
     if (!getStructureConfig(info->cubiomes_type, context->version->mc, &config))
         return -2;
-    generator = generator_for_dimension(context, info->dimension);
-    if (!generator)
-        return -3;
-    if (info->cubiomes_type == End_City) {
-        initSurfaceNoise(&end_surface_noise, DIM_END, context->seed);
-        check_end_terrain = 1;
-    }
-
     region_span = (int64_t)config.regionSize * 16;
     rx_min = floor_div_i64((int64_t)anchor_x - radius, region_span) - 1;
     rx_max = floor_div_i64((int64_t)anchor_x + radius, region_span) + 1;
@@ -1428,25 +1480,13 @@ int32_t mcseed_find_structure(
                 continue;
             if (!within_radius(position.x, position.z, anchor_x, anchor_z, radius))
                 continue;
-            int biome = structure_start_biome(info->cubiomes_type, generator, position);
+            generator = generator_for_dimension(context, info->dimension);
+            if (!generator)
+                return -3;
+            int biome = viable_start(context, info, generator, position);
             if (!biome)
                 continue;
-            if (info->dimension == DIM_OVERWORLD &&
-                !isViableStructureTerrain(
-                    info->cubiomes_type,
-                    generator,
-                    position.x,
-                    position.z
-                ))
-                continue;
-            if (check_end_terrain && !isViableEndCityTerrain(
-                    generator,
-                    &end_surface_noise,
-                    position.x,
-                    position.z
-                ))
-                continue;
-            if (info->id == MCSEED_ID_VILLAGE && generator->mc <= MC_1_13) {
+            if (info->id == MCSEED_ID_VILLAGE && context->version->legacy_village) {
                 /* MapGenVillage.Start needs more than two non-road pieces. */
                 int count = context->village.generate(context, position, biome);
                 if (count < 0)
@@ -1968,7 +2008,7 @@ static int evaluate_piece_candidate(
         int32_t count = context->village.generate(context, parent, viable_biome);
         if (count < 0)
             return -2;
-        uint16_t legacy_mask = context->version->mc <= MC_1_13
+        uint16_t legacy_mask = context->version->legacy_village
             ? legacy_village_selector_mask(&context->village, selectors, selector_count) : 0;
         for (index = 0; index < (size_t)count; index++) {
             const McJigsawPiece *piece = &context->village_buffer[index];
@@ -2316,8 +2356,6 @@ int32_t mcseed_find_structure_pieces(
     int64_t rx;
     int64_t rz;
     uint64_t total = 0;
-    SurfaceNoise end_surface_noise;
-    int check_end_terrain = 0;
     size_t selector_index;
     if (!context || !info || !selectors || selector_count == 0 ||
         !found || !limit_reached)
@@ -2330,10 +2368,10 @@ int32_t mcseed_find_structure_pieces(
         if (!mcseed_piece_selector_valid(context->version_id, structure_id, selectors[selector_index]))
             return -2;
     }
-    generator = generator_for_dimension(context, info->dimension);
-    if (!generator)
-        return -3;
-    if (info->cubiomes_type == Stronghold)
+    if (info->cubiomes_type == Stronghold) {
+        generator = generator_for_dimension(context, info->dimension);
+        if (!generator)
+            return -3;
         return find_stronghold_pieces(
             context,
             info,
@@ -2349,12 +2387,9 @@ int32_t mcseed_find_structure_pieces(
             found,
             limit_reached
         );
+    }
     if (!getStructureConfig(info->cubiomes_type, context->version->mc, &config))
         return -4;
-    if (info->cubiomes_type == End_City) {
-        initSurfaceNoise(&end_surface_noise, DIM_END, context->seed);
-        check_end_terrain = 1;
-    }
 
     region_span = (int64_t)config.regionSize * 16;
     rx_min = floor_div_i64((int64_t)anchor_x - radius, region_span) - 1;
@@ -2379,21 +2414,11 @@ int32_t mcseed_find_structure_pieces(
                 continue;
             if (!within_radius(position.x, position.z, anchor_x, anchor_z, radius))
                 continue;
-            viable = structure_start_biome(info->cubiomes_type, generator, position);
+            generator = generator_for_dimension(context, info->dimension);
+            if (!generator)
+                return -3;
+            viable = viable_start(context, info, generator, position);
             if (!viable)
-                continue;
-            if (info->dimension == DIM_OVERWORLD &&
-                !isViableStructureTerrain(
-                    info->cubiomes_type,
-                    generator,
-                    position.x,
-                    position.z))
-                continue;
-            if (check_end_terrain && !isViableEndCityTerrain(
-                    generator,
-                    &end_surface_noise,
-                    position.x,
-                    position.z))
                 continue;
             status = evaluate_piece_candidate(
                 context,

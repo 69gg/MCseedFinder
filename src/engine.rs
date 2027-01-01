@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
-use crate::accelerator::{AcceleratorInfo, AcceleratorKind, SearchAccelerator};
+use crate::accelerator::{AcceleratorInfo, AcceleratorKind, GpuPlan, SearchAccelerator};
 use crate::config::{Anchor, CompiledCondition, CompiledFilter};
 use crate::domain::{Dimension, Position, SpawnInfo, project_to_nether};
 use crate::i18n::{is_zh, tr};
-use crate::native::{self, GpuCandidate, NativeContext, NativeHit, NativePieceHit, NativeSpawn};
+use crate::native::{self, GpuCandidate, NativeContext, NativeHit, NativePieceHit};
 
 pub const DEFAULT_START: i128 = 0;
 pub const DEFAULT_END: i128 = 1_000_000;
@@ -291,7 +291,7 @@ struct PreparedCandidate {
     seed: i64,
     estimated_spawn: Option<Position>,
     gpu_spawn_state: Option<u32>,
-    spawn: Option<NativeSpawn>,
+    spawn: Option<Position>,
 }
 
 struct PrepareJob {
@@ -392,19 +392,15 @@ impl PreparedCandidate {
                     )
                 )
             })?),
-            SpawnPreparation::Exact => Some(
-                self.spawn
-                    .ok_or_else(|| {
-                        anyhow!(
-                            "{}",
-                            tr(
-                                "GPU exact filter candidate missing full spawn",
-                                "GPU 精筛候选缺少完整出生点",
-                            )
-                        )
-                    })?
-                    .position,
-            ),
+            SpawnPreparation::Exact => Some(self.spawn.ok_or_else(|| {
+                anyhow!(
+                    "{}",
+                    tr(
+                        "GPU exact filter candidate missing full spawn",
+                        "GPU 精筛候选缺少完整出生点",
+                    )
+                )
+            })?),
         };
         let (spawn_x, spawn_z) = position
             .map(|position| (position.x, position.z))
@@ -428,7 +424,7 @@ enum WorkerCommand {
     Search(WorkItem),
     Prepare(Arc<PrepareJob>),
     RefineSpawn(Arc<CandidateJob>),
-    EstimateSpawn(Arc<CandidateJob>),
+    PrepareSpawn(Arc<CandidateJob>, SpawnPreparation),
     Evaluate {
         candidates: Vec<PreparedCandidate>,
         matches: Vec<u8>,
@@ -494,6 +490,10 @@ pub fn search(
     settings.validate()?;
     let started = Instant::now();
     let candidate_count = settings.mode.candidate_count();
+    let cpu_prefilter = (!accelerator.is_gpu())
+        .then(|| GpuPlan::compile(&filter))
+        .transpose()?
+        .filter(GpuPlan::has_pre_spawn_stage);
     let worker_count = min(
         settings.threads,
         usize::try_from(candidate_count).unwrap_or(settings.threads),
@@ -508,6 +508,7 @@ pub fn search(
             let (task_sender, task_receiver) = mpsc::channel::<WorkerCommand>();
             let (reply_sender, reply_receiver) = mpsc::channel::<WorkerReply>();
             let filter = Arc::clone(&filter);
+            let cpu_prefilter = cpu_prefilter.as_ref();
             let mode = settings.mode;
             let handle = std::thread::Builder::new()
                 .name(format!("mcseed-worker-{}", worker + 1))
@@ -525,7 +526,7 @@ pub fn search(
                     while let Ok(command) = task_receiver.recv() {
                         let reply = match command {
                             WorkerCommand::Search(work) => WorkerReply::Complete(
-                                search_index_range(work, mode, &filter, &mut native),
+                                search_index_range(work, mode, &filter, cpu_prefilter, &mut native),
                             ),
                             WorkerCommand::Prepare(job) => {
                                 WorkerReply::Prepared(prepare_shared_job(&job, mode, &mut native))
@@ -533,9 +534,9 @@ pub fn search(
                             WorkerCommand::RefineSpawn(job) => {
                                 WorkerReply::Prepared(refine_candidate_job(&job, &mut native))
                             }
-                            WorkerCommand::EstimateSpawn(job) => {
-                                WorkerReply::Prepared(estimate_candidate_job(&job, &mut native))
-                            }
+                            WorkerCommand::PrepareSpawn(job, preparation) => WorkerReply::Prepared(
+                                prepare_spawn_job(&job, preparation, &mut native),
+                            ),
                             WorkerCommand::Evaluate {
                                 candidates,
                                 matches,
@@ -624,7 +625,7 @@ pub fn search(
                     let preparation_started = Instant::now();
                     let needs_spawn = accelerator.needs_spawn();
                     let coarse_stage = accelerator.has_coarse_stage();
-                    let pre_spawn_stage = accelerator.has_pre_spawn_stage();
+                    let pre_spawn_stage = needs_spawn && accelerator.has_pre_spawn_stage();
                     let gpu_spawn_estimator =
                         needs_spawn && coarse_stage && accelerator.has_gpu_spawn_estimator();
                     let preparation = if pre_spawn_stage || gpu_spawn_estimator {
@@ -741,11 +742,20 @@ pub fn search(
                         } else {
                             let estimation_job =
                                 Arc::new(CandidateJob::new(survivors, active_workers));
+                            let precision = if coarse_stage {
+                                SpawnPreparation::Estimate
+                            } else {
+                                // The legacy random walk must continue from locateBiome's RNG.
+                                SpawnPreparation::Exact
+                            };
                             for (worker, sender) in
                                 task_senders.iter().take(active_workers).enumerate()
                             {
                                 sender
-                                    .send(WorkerCommand::EstimateSpawn(Arc::clone(&estimation_job)))
+                                    .send(WorkerCommand::PrepareSpawn(
+                                        Arc::clone(&estimation_job),
+                                        precision,
+                                    ))
                                     .with_context(|| {
                                         if is_zh() {
                                             format!(
@@ -792,7 +802,11 @@ pub fn search(
                             }
                         }
                         merge_rejected_candidates(&mut prepared_chunks, rejected_chunks);
-                        gpu_timings.spawn_estimation += estimation_started.elapsed();
+                        if coarse_stage {
+                            gpu_timings.spawn_estimation += estimation_started.elapsed();
+                        } else {
+                            gpu_timings.spawn_refinement += estimation_started.elapsed();
+                        }
                         true
                     } else {
                         if gpu_spawn_estimator {
@@ -935,45 +949,24 @@ pub fn search(
                         candidates.sort_unstable_by_key(|candidate| candidate.index);
                     }
                     let exact_started = Instant::now();
-                    let matches = if coarse_filtered {
-                        let survivor_count = prepared_chunks
-                            .iter()
-                            .flatten()
-                            .filter(|candidate| candidate.spawn.is_some())
-                            .count();
-                        let mut survivor_indexes = Vec::with_capacity(survivor_count);
-                        let mut exact_candidates = Vec::with_capacity(survivor_count);
-                        for (index, candidate) in prepared_chunks.iter().flatten().enumerate() {
-                            if candidate.spawn.is_some() {
-                                survivor_indexes.push(index);
-                                exact_candidates
-                                    .push(candidate.gpu_candidate(SpawnPreparation::Exact)?);
-                            }
-                        }
-                        let exact_matches = accelerator.filter(&exact_candidates)?;
-                        if exact_matches.len() != exact_candidates.len() {
-                            bail!(
-                                "{}",
-                                tr(
-                                    "GPU exact filter result count mismatches coarse survivor count",
-                                    "GPU 精筛结果数量与粗筛幸存者数量不一致",
-                                )
-                            );
-                        }
-                        let mut matches = vec![0; batch_candidate_count];
-                        for (index, placement_match) in
-                            survivor_indexes.into_iter().zip(exact_matches)
-                        {
-                            matches[index] = placement_match;
-                        }
-                        matches
+                    let matches = if coarse_filtered || pre_spawn_filtered {
+                        filter_exact_survivors(
+                            &mut accelerator,
+                            &prepared_chunks,
+                            batch_candidate_count,
+                        )?
                     } else {
                         let gpu_candidates = prepared_chunks
                             .iter()
                             .flatten()
                             .map(|candidate| candidate.gpu_candidate(preparation))
                             .collect::<Result<Vec<_>>>()?;
-                        let matches = accelerator.filter(&gpu_candidates)?;
+                        let matches = if needs_spawn {
+                            accelerator.filter(&gpu_candidates)?
+                        } else {
+                            // All predicates are independent, so this is also the final mask.
+                            accelerator.filter_pre_spawn(&gpu_candidates)?
+                        };
                         if matches.len() != gpu_candidates.len() {
                             bail!(
                                 "{}",
@@ -985,7 +978,14 @@ pub fn search(
                         }
                         matches
                     };
-                    gpu_timings.exact_filter += exact_started.elapsed();
+                    if needs_spawn {
+                        gpu_timings.exact_filter += exact_started.elapsed();
+                    } else {
+                        gpu_pre_spawn_candidates += matches.len() as u128;
+                        gpu_pre_spawn_survivors +=
+                            matches.iter().map(|value| u128::from(*value)).sum::<u128>();
+                        gpu_timings.pre_spawn_filter += exact_started.elapsed();
+                    }
                     gpu_candidates_checked = gpu_candidates_checked
                         .checked_add(batch_candidate_count as u128)
                         .ok_or_else(|| {
@@ -1215,6 +1215,44 @@ pub fn search(
         }
         coordinator_result
     })
+}
+
+// Rejected entries still count towards the window. Only survivors have a
+// real anchor, so never test the others at (0, 0).
+fn filter_exact_survivors(
+    accelerator: &mut SearchAccelerator,
+    prepared_chunks: &[Vec<PreparedCandidate>],
+    candidate_count: usize,
+) -> Result<Vec<u8>> {
+    let survivor_count = prepared_chunks
+        .iter()
+        .flatten()
+        .filter(|candidate| candidate.spawn.is_some())
+        .count();
+    let mut survivor_indexes = Vec::with_capacity(survivor_count);
+    let mut exact_candidates = Vec::with_capacity(survivor_count);
+    for (index, candidate) in prepared_chunks.iter().flatten().enumerate() {
+        if candidate.spawn.is_some() {
+            survivor_indexes.push(index);
+            exact_candidates.push(candidate.gpu_candidate(SpawnPreparation::Exact)?);
+        }
+    }
+    let exact_matches = accelerator.filter(&exact_candidates)?;
+    if exact_matches.len() != exact_candidates.len() {
+        bail!(
+            "{}",
+            tr(
+                "GPU exact filter result count mismatches survivor count",
+                "GPU 精筛结果数量与幸存者数量不一致",
+            )
+        );
+    }
+    let mut matches = vec![0; candidate_count];
+    for (index, placement_match) in survivor_indexes.into_iter().zip(exact_matches) {
+        matches[index] = placement_match;
+    }
+
+    Ok(matches)
 }
 
 fn prepare_gpu_spawn_pipeline_batch(
@@ -1477,33 +1515,8 @@ fn search_gpu_spawn_pipeline(
         }
 
         let exact_started = Instant::now();
-        let survivor_count = prepared_chunks
-            .iter()
-            .flatten()
-            .filter(|candidate| candidate.spawn.is_some())
-            .count();
-        let mut survivor_indexes = Vec::with_capacity(survivor_count);
-        let mut exact_candidates = Vec::with_capacity(survivor_count);
-        for (index, candidate) in prepared_chunks.iter().flatten().enumerate() {
-            if candidate.spawn.is_some() {
-                survivor_indexes.push(index);
-                exact_candidates.push(candidate.gpu_candidate(SpawnPreparation::Exact)?);
-            }
-        }
-        let exact_matches = accelerator.filter(&exact_candidates)?;
-        if exact_matches.len() != exact_candidates.len() {
-            bail!(
-                "{}",
-                tr(
-                    "GPU exact filter result count mismatches coarse survivor count",
-                    "GPU 精筛结果数量与粗筛幸存者数量不一致",
-                )
-            );
-        }
-        let mut matches = vec![0; current.candidate_count];
-        for (index, placement_match) in survivor_indexes.into_iter().zip(exact_matches) {
-            matches[index] = placement_match;
-        }
+        let matches =
+            filter_exact_survivors(accelerator, &prepared_chunks, current.candidate_count)?;
         current.timings.exact_filter += exact_started.elapsed();
 
         let remaining = settings.results - reports.len();
@@ -1722,16 +1735,20 @@ fn search_index_range(
     work: WorkItem,
     mode: SearchMode,
     filter: &CompiledFilter,
+    prefilter: Option<&GpuPlan>,
     native: &mut NativeContext,
 ) -> Result<WorkResult> {
     let mut reports = Vec::new();
     let mut checked = 0_u128;
     for index in work.start..work.end {
         let seed = mode.seed_at(index)?;
+        checked += 1;
+        if prefilter.is_some_and(|plan| !plan.cpu_pre_spawn_matches(seed)) {
+            continue;
+        }
         native.set_seed(seed);
         let mut evaluation = Evaluation::new(native);
-        let matched = evaluation.evaluate(&filter.root, false)?.matched;
-        checked += 1;
+        let matched = evaluation.evaluate(&filter.search_root, false)?.matched;
         if matched {
             reports.push(IndexedReport {
                 index,
@@ -1767,7 +1784,7 @@ fn prepare_index_range(
             }
             SpawnPreparation::Exact => {
                 native.set_seed(seed);
-                (None, Some(native.spawn_raw()?))
+                (None, Some(native.spawn_anchor(None)?))
             }
         };
         candidates.push(PreparedCandidate {
@@ -1816,22 +1833,29 @@ fn refine_candidate_job(
                     )
                 )
             })?;
-            candidate.spawn = Some(native.spawn_from_estimate(estimate)?);
+            candidate.spawn = Some(native.spawn_anchor(Some(estimate))?);
         }
         refined.extend(candidates);
     }
     Ok(refined)
 }
 
-fn estimate_candidate_job(
+fn prepare_spawn_job(
     job: &CandidateJob,
+    preparation: SpawnPreparation,
     native: &mut NativeContext,
 ) -> Result<Vec<PreparedCandidate>> {
     let mut estimated = Vec::new();
     while let Some(mut candidates) = job.take_chunk()? {
         for candidate in &mut candidates {
             native.set_seed(candidate.seed);
-            candidate.estimated_spawn = Some(native.estimated_spawn()?);
+            match preparation {
+                SpawnPreparation::Estimate => {
+                    candidate.estimated_spawn = Some(native.estimated_spawn()?)
+                }
+                SpawnPreparation::Exact => candidate.spawn = Some(native.spawn_anchor(None)?),
+                SpawnPreparation::None => unreachable!("spawn job requires an anchor"),
+            }
         }
         estimated.extend(candidates);
     }
@@ -2035,12 +2059,11 @@ fn evaluate_prepared_range(
             }
         }
         native.set_seed(candidate.seed);
-        let spawn = candidate
-            .spawn
-            .map(|spawn| spawn.into_info(filter.version))
-            .transpose()?;
-        let mut evaluation = Evaluation::with_spawn(native, spawn);
-        let matched = evaluation.evaluate(&filter.root, false)?.matched;
+        if let Some(anchor) = candidate.spawn {
+            native.set_spawn_anchor(anchor);
+        }
+        let mut evaluation = Evaluation::new(native);
+        let matched = evaluation.evaluate(&filter.search_root, false)?.matched;
         if matched {
             reports.push(IndexedReport {
                 index: candidate.index,
@@ -2056,13 +2079,9 @@ fn evaluate_prepared_range(
 
 impl<'a> Evaluation<'a> {
     fn new(native: &'a mut NativeContext) -> Self {
-        Self::with_spawn(native, None)
-    }
-
-    fn with_spawn(native: &'a mut NativeContext, spawn: Option<SpawnInfo>) -> Self {
         Self {
             native,
-            spawn,
+            spawn: None,
             end_gateway: None,
             stronghold_portals: Vec::new(),
         }
@@ -2501,16 +2520,13 @@ impl<'a> Evaluation<'a> {
         match anchor {
             Anchor::Origin => Ok((0, 0)),
             Anchor::Coordinates { x, z } => Ok((x, z)),
-            Anchor::Spawn => {
-                let spawn = self.spawn()?;
-                Ok((spawn.position.x, spawn.position.z))
-            }
-            Anchor::NetherSpawn => {
-                let spawn = self.spawn()?;
-                Ok((
-                    project_to_nether(spawn.position.x),
-                    project_to_nether(spawn.position.z),
-                ))
+            Anchor::Spawn | Anchor::NetherSpawn => {
+                let pos = self.native.spawn_anchor(None)?;
+                if matches!(anchor, Anchor::NetherSpawn) {
+                    Ok((project_to_nether(pos.x), project_to_nether(pos.z)))
+                } else {
+                    Ok((pos.x, pos.z))
+                }
             }
             Anchor::EndGateway => {
                 let exit = self.first_end_gateway_exit()?;
@@ -2609,7 +2625,6 @@ mod tests {
         partition_candidates, scan_limit,
     };
     use crate::domain::Position;
-    use crate::native::NativeSpawn;
 
     #[test]
     fn gpu_candidates_require_the_requested_spawn_precision() {
@@ -2630,13 +2645,10 @@ mod tests {
         assert_eq!((estimated.spawn_x, estimated.spawn_z), (24, -40));
         assert!(candidate.gpu_candidate(SpawnPreparation::Exact).is_err());
 
-        candidate.spawn = Some(NativeSpawn {
-            position: Position {
-                x: 16,
-                y: Some(70),
-                z: -32,
-            },
-            biome_id: 1,
+        candidate.spawn = Some(Position {
+            x: 16,
+            y: None,
+            z: -32,
         });
         let exact = candidate
             .gpu_candidate(SpawnPreparation::Exact)
@@ -2677,6 +2689,63 @@ mod tests {
             .collect::<Vec<_>>();
         rejected_indexes.sort_unstable();
         assert_eq!(rejected_indexes, [0, 2, 5, 6, 8, 9, 11]);
+    }
+
+    #[test]
+    fn mixed_anchors_match_unfiltered_reports_across_legacy_batches() {
+        use crate::accelerator::SearchAccelerator;
+        use crate::config::CompiledFilter;
+        use crate::native::Version;
+
+        for name in ["1.7.10", "1.8.9", "1.12.2", "1.16.5"] {
+            let version = Version::resolve(name).unwrap();
+            let specs = serde_json::from_str(
+                r#"[
+                {"type":"structure_near","any_of":["village"],"radius":768},
+                {"type":"all","conditions":[
+                    {"type":"structure_near","any_of":["fortress"],"radius":384},
+                    {"type":"structure_near","any_of":["fortress"],"radius":192,
+                     "anchor":{"x":-128,"z":96}}
+                ]}
+            ]"#,
+            )
+            .unwrap();
+            let filter = Arc::new(CompiledFilter::compile(version, specs).unwrap());
+            let expected = (-32..32)
+                .map(|seed| super::evaluate_seed(seed, &filter).unwrap())
+                .filter(|report| report.matched)
+                .collect::<Vec<_>>();
+            assert!(!expected.is_empty() && expected.len() < 64);
+            for accelerator in [AcceleratorKind::Cpu, AcceleratorKind::Auto] {
+                let settings = SearchSettings {
+                    mode: SearchMode::Sequential {
+                        start: -32,
+                        end: 32,
+                    },
+                    results: 64,
+                    threads: 3,
+                    batch_size: 11,
+                    accelerator,
+                    gpu_device: None,
+                    progress: false,
+                };
+                let backend = SearchAccelerator::prepare(accelerator, None, &filter).unwrap();
+                let gpu = backend.is_gpu();
+                let result = super::search(Arc::clone(&filter), &settings, backend).unwrap();
+                assert_eq!(result.checked, 64);
+                assert_eq!(
+                    serde_json::to_vec(&result.reports).unwrap(),
+                    serde_json::to_vec(&expected).unwrap(),
+                    "{name} {accelerator:?}"
+                );
+                if gpu {
+                    assert_eq!(result.gpu_pre_spawn_candidates, 64);
+                    assert!((1..64).contains(&result.gpu_pre_spawn_survivors));
+                    assert_eq!(result.gpu_coarse_candidates > 0, name == "1.16.5");
+                    assert_eq!(result.gpu_outer_coarse_candidates, 0);
+                }
+            }
+        }
     }
 
     #[test]

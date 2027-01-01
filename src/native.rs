@@ -21,6 +21,7 @@ struct RawVersion {
     gpu_spawn_algorithm: i32,
     gpu_stronghold: i32,
     gpu_end_gateway: i32,
+    legacy_village: i32,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -37,6 +38,8 @@ pub struct Version {
     pub gpu_spawn: bool,
     pub gpu_stronghold: bool,
     pub gpu_end_gateway: bool,
+    #[serde(skip)]
+    pub legacy_village: bool,
     pub default: bool,
 }
 
@@ -60,6 +63,7 @@ impl Version {
             gpu_spawn: raw.gpu_spawn_algorithm != 0,
             gpu_stronghold: raw.gpu_stronghold != 0,
             gpu_end_gateway: raw.gpu_end_gateway != 0,
+            legacy_village: raw.legacy_village != 0,
             default: id == unsafe { mcseed_default_version_id() },
         }
     }
@@ -150,6 +154,7 @@ unsafe extern "C" {
     fn mcseed_context_create_for_version(version_id: c_int) -> *mut RawContext;
     fn mcseed_context_destroy(context: *mut RawContext);
     fn mcseed_context_set_seed(context: *mut RawContext, seed: c_ulonglong);
+    fn mcseed_context_set_spawn_anchor(context: *mut RawContext, x: c_int, z: c_int);
     fn mcseed_spawn(context: *mut RawContext, spawn: *mut RawHit, biome_id: *mut c_int) -> c_int;
     fn mcseed_spawn_from_estimate(
         context: *mut RawContext,
@@ -249,7 +254,6 @@ unsafe extern "C" {
         hit: *mut RawPieceHit,
     ) -> c_int;
 
-    #[cfg(test)]
     fn mcseed_gpu_reference_filter(
         candidates: *const GpuCandidate,
         candidate_count: usize,
@@ -259,7 +263,6 @@ unsafe extern "C" {
         predicate_count: usize,
         matches: *mut u8,
     );
-    #[cfg(test)]
     fn mcseed_gpu_reference_pair_filter(
         candidates: *const GpuCandidate,
         candidate_count: usize,
@@ -544,30 +547,36 @@ impl NativeContext {
         })
     }
 
-    pub(crate) fn spawn_from_estimate(&mut self, estimate: Position) -> Result<NativeSpawn> {
-        let mut raw_hit = RawHit::default();
-        let mut biome_id = -1;
+    pub(crate) fn set_spawn_anchor(&mut self, position: Position) {
+        unsafe { mcseed_context_set_spawn_anchor(self.raw.as_ptr(), position.x, position.z) };
+    }
+
+    pub(crate) fn spawn_anchor(&mut self, estimate: Option<Position>) -> Result<Position> {
+        let mut hit = RawHit::default();
         let status = unsafe {
-            mcseed_spawn_from_estimate(
-                self.raw.as_ptr(),
-                estimate.x,
-                estimate.z,
-                &mut raw_hit,
-                &mut biome_id,
-            )
+            match estimate {
+                Some(pos) => mcseed_spawn_from_estimate(
+                    self.raw.as_ptr(),
+                    pos.x,
+                    pos.z,
+                    &mut hit,
+                    std::ptr::null_mut(),
+                ),
+                None => mcseed_spawn(self.raw.as_ptr(), &mut hit, std::ptr::null_mut()),
+            }
         };
-        ensure_status(
-            status,
-            tr("refine spawn from estimate", "从估算点细化出生点"),
-        )?;
-        Ok(NativeSpawn {
-            position: Position {
-                x: raw_hit.x,
-                y: Some(raw_hit.y),
-                z: raw_hit.z,
-            },
-            biome_id,
+        ensure_status(status, tr("compute spawn anchor", "计算出生点水平坐标"))?;
+        Ok(Position {
+            x: hit.x,
+            y: None,
+            z: hit.z,
         })
+    }
+
+    #[cfg(test)]
+    fn spawn_from_estimate(&mut self, estimate: Position) -> Result<NativeSpawn> {
+        self.spawn_anchor(Some(estimate))?;
+        self.spawn_raw()
     }
 
     pub fn spawn(&mut self) -> Result<SpawnInfo> {
@@ -1152,6 +1161,44 @@ pub(crate) fn gpu_spawn_config(version: Version) -> Result<Option<GpuSpawnConfig
     }
 }
 
+pub(crate) fn pre_spawn_matches(
+    seed: i64,
+    configs: &[GpuStructureConfig],
+    predicates: &[GpuPredicate],
+    pairs: &[GpuPairPredicate],
+) -> bool {
+    let candidate = GpuCandidate {
+        seed: seed as u64,
+        ..Default::default()
+    };
+    let mut retained = 1;
+    unsafe {
+        if !predicates.is_empty() {
+            mcseed_gpu_reference_filter(
+                &candidate,
+                1,
+                configs.as_ptr(),
+                configs.len(),
+                predicates.as_ptr(),
+                predicates.len(),
+                &mut retained,
+            );
+        }
+        if retained != 0 && !pairs.is_empty() {
+            mcseed_gpu_reference_pair_filter(
+                &candidate,
+                1,
+                configs.as_ptr(),
+                configs.len(),
+                pairs.as_ptr(),
+                pairs.len(),
+                &mut retained,
+            );
+        }
+    }
+    retained != 0
+}
+
 #[cfg(test)]
 pub(crate) fn gpu_reference_filter(
     candidates: &[GpuCandidate],
@@ -1465,6 +1512,31 @@ mod tests {
                 (dx * dx + dz * dz) as u64 <= radius_squared,
                 "seed {seed} 的出生点细化超出严格边界"
             );
+        }
+    }
+
+    #[test]
+    fn layer_spawn_stays_inside_both_envelopes_and_refines_without_rng() {
+        let version = Version::resolve("1.16.5").unwrap();
+        let refinement = i64::from(spawn_refinement_radius(version).unwrap().unwrap());
+        let origin = i64::from(spawn_origin_radius(version).unwrap().unwrap());
+        assert_eq!((refinement, origin), (380, 742));
+        assert!(gpu_spawn_config(version).unwrap().is_none());
+        let mut context = NativeContext::new(version).unwrap();
+        for seed in -1024..1024 {
+            context.set_seed(seed);
+            let estimate = context.estimated_spawn().unwrap();
+            let spawn = context.spawn_raw().unwrap();
+            let x = i64::from(spawn.position.x);
+            let z = i64::from(spawn.position.z);
+            let dx = x - i64::from(estimate.x);
+            let dz = z - i64::from(estimate.z);
+            assert!(x * x + z * z < origin * origin, "seed {seed}");
+            assert!(dx * dx + dz * dz < refinement * refinement, "seed {seed}");
+            context.set_seed(seed);
+            let refined = context.spawn_from_estimate(estimate).unwrap();
+            assert_eq!(refined.position, spawn.position, "seed {seed}");
+            assert_eq!(refined.biome_id, spawn.biome_id, "seed {seed}");
         }
     }
 

@@ -72,12 +72,23 @@ The corresponding JSON fields live under `search`:
 | 1.21.4, 1.21.11, 26.2 | GPU, squared distance bias | GPU | GPU |
 | 1.19.4, 1.20.1, 1.20.6, 1.21.1 | GPU, quartic bias | GPU | GPU |
 | 1.18.2 | GPU, quartic bias | CPU | GPU |
-| 1.12.2, 1.16.5 | CPU | CPU | GPU |
+| 1.16.5 | CPU with GPU origin and estimate envelopes | CPU | GPU |
+| 1.12.2 | CPU with random walk | CPU | GPU |
 | 1.7.10, 1.8.9 | CPU | CPU | unavailable |
 
 The eight releases with GPU spawn estimation share six climate noises, target ranges and two search passes. Let `d` be the squared climate penalty and `r² = x² + z²`. Through 1.21.1, the score is `d + floor((r² / 2500²)² × 10⁸)`. Later releases use `d × 2048² + r²`. The GPU applies the selected formula to both pruning bounds and final scores.
 
-Before 1.18, the CPU computes the full spawn with the original biome-search RNG. The GPU can still filter supported placements such as village starts, without applying modern spawn bounds. Fortress and bastion placements before 1.18 stay on the CPU. Through 1.18.2, stronghold biome searches consume the ring RNG, so they must run in sequence on the CPU.
+All registered versions support GPU fortress placement. Through 1.15 the kernel reproduces the attempt seed, skips one draw, checks `nextInt(3) == 0` and draws `nextInt(8) + 4` for each axis. In 1.16.1 through 1.17, fortresses and bastions share the rejection-sampled `getRegPos` sequence. The next `nextInt(5)` selects a fortress below 2 and a bastion otherwise. Starting in 1.18, the CPU also checks biome competition. Overworld strongholds use a separate ring algorithm. Through 1.18.2 their biome searches consume the ring RNG and run sequentially on the CPU.
+
+### Short-circuiting before spawn
+
+The CPU and GPU first test required placements at the origin, fixed coordinates and the nominal End gateway with its conservative margin. Only survivors need spawn work. A GPU plan with exclusively independent anchors filters placements once.
+
+- In 1.7.10, 1.8.9 and 1.12.2 the CPU continues the random walk with the RNG left by `locateBiome`. For purely spawn-dependent queries, it computes each seed's actual X/Z before the final GPU placement pass.
+- In 1.16.5, Cubiomes uses its 1.13–1.17 search. Each axis of `locateBiome(0, 63, 0, 256)` lies in [−256, 256] on a four-block grid, including the fallback of 8. Chunk alignment subtracts at most 12, the spiral moves [−15, 16] chunks, and samples add 0, 4, 8 or 12. Refinement therefore shifts each axis by [−252, 268], including the chunk-centre fallback. Final coordinates have magnitude at most 524 per axis. The horizontal bounds are `ceil(√2 × 268) = 380` from the estimate and `ceil(√2 × 524) = 742` from the origin. Projecting with `ceil(r / 8) + 2` gives 50 and 95 in the Nether. The GPU tests origin envelopes and pairs, the CPU estimates spawn, the GPU checks estimate envelopes and the CPU refines survivors. The version still reports `gpu_spawn: false`.
+- With a proven envelope, one `spawn` structure and one `nether_spawn` structure suffice for a pair. The planner ranks potential shared Overworld placements by scan area and region density, projecting with floor division by eight. It skips dense optional pair scans while retaining individual tests and exact validation.
+
+`find` compiles a separate order for short-circuiting conjunctions. It prioritizes inexpensive fixed anchors, small structure searches and cheap pieces. When the gateway search radius exceeds the exit margin, real terrain validation follows inexpensive starts and legacy village checks, ahead of Jigsaw villages and broad biome scans. Workers initialize dimensions on demand and defer spawn height and biome until a condition or report needs them. Reports keep their original groups and order.
 
 ### Village searches
 
@@ -155,7 +166,7 @@ cargo clippy --all-targets --offline --features cuda -- -D warnings
 cargo clippy --all-targets --offline --features rocm -- -D warnings
 ```
 
-The CLI tests compare CPU and GPU results for village starts and blacksmiths across all 12 releases. Device tests check spawn estimates for 260 seeds per release with GPU spawn support, placement masks, stronghold pruning and cross-batch parity. The optional test checks 10,004 seeds each for 26.2 and 1.18.2.
+The CLI tests compare CPU and GPU results for village starts and blacksmiths across all 12 releases. Native tests compare 14 seeds × 17×17 regions per supported region placement. Native and Rust tests check both 1.16.5 bounds on 1,024 and 2,048 seeds respectively. Device tests compare placement masks for 4,096 seeds per supported structure across all releases, and check spawn estimates for 260 seeds per release with GPU spawn support, stronghold pruning and cross-batch parity. The optional test checks 10,004 seeds each for 26.2 and 1.18.2.
 
 ```bash
 cargo test --release --features rocm \

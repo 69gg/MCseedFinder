@@ -34,13 +34,16 @@ McSeedContext *mcseed_context_create(void);
 McSeedContext *mcseed_context_create_for_version(int32_t version_id);
 void mcseed_context_destroy(McSeedContext *context);
 void mcseed_context_set_seed(McSeedContext *context, uint64_t seed);
+/** Restore the exact horizontal spawn previously computed for this seed. */
+void mcseed_context_set_spawn_anchor(McSeedContext *context, int32_t x, int32_t z);
 
+/** A null biome_id requests only X/Z, deferring height and biome until needed. */
 int32_t mcseed_spawn(
     McSeedContext *context,
     McSeedHit *spawn,
     int32_t *biome_id
 );
-/** Refine a caller-provided modern spawn estimate without estimating it again. */
+/** Refine a caller-provided estimate (1.13+, independent of locateBiome RNG). */
 int32_t mcseed_spawn_from_estimate(
     McSeedContext *context,
     int32_t estimate_x,

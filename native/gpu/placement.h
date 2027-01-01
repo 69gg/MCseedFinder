@@ -93,6 +93,17 @@ MCSEED_GPU_INLINE McSeedGpuPosition mcseed_gpu_first_end_gateway_nominal(
     return position;
 }
 
+MCSEED_GPU_INLINE uint64_t mcseed_gpu_region_seed(
+    const McSeedGpuStructureConfig *config, uint64_t world_seed,
+    int32_t region_x, int32_t region_z
+)
+{
+    return mcseed_gpu_java_set_seed(world_seed +
+        (uint64_t)(int64_t)region_x * UINT64_C(341873128712) +
+        (uint64_t)(int64_t)region_z * UINT64_C(132897987541) +
+        (uint64_t)(int64_t)config->salt);
+}
+
 MCSEED_GPU_INLINE McSeedGpuPosition mcseed_gpu_feature_position(
     const McSeedGpuStructureConfig *config,
     uint64_t world_seed,
@@ -102,15 +113,12 @@ MCSEED_GPU_INLINE McSeedGpuPosition mcseed_gpu_feature_position(
 {
     const uint64_t multiplier = UINT64_C(0x5deece66d);
     const uint64_t mask = (UINT64_C(1) << 48) - 1;
-    uint64_t seed = world_seed + (uint64_t)(int64_t)region_x * UINT64_C(341873128712) +
-        (uint64_t)(int64_t)region_z * UINT64_C(132897987541) +
-        (uint64_t)(int64_t)config->salt;
+    uint64_t seed = mcseed_gpu_region_seed(config, world_seed, region_x, region_z);
     uint64_t range = (uint64_t)(uint32_t)config->chunk_range;
     uint64_t offset_x;
     uint64_t offset_z;
     McSeedGpuPosition position;
 
-    seed ^= multiplier;
     seed = (seed * multiplier + UINT64_C(0xb)) & mask;
     if ((range & (range - 1)) != 0) {
         offset_x = (seed >> 17) % range;
@@ -138,15 +146,12 @@ MCSEED_GPU_INLINE McSeedGpuPosition mcseed_gpu_large_position(
 {
     const uint64_t multiplier = UINT64_C(0x5deece66d);
     const uint64_t mask = (UINT64_C(1) << 48) - 1;
-    uint64_t seed = world_seed + (uint64_t)(int64_t)region_x * UINT64_C(341873128712) +
-        (uint64_t)(int64_t)region_z * UINT64_C(132897987541) +
-        (uint64_t)(int64_t)config->salt;
+    uint64_t seed = mcseed_gpu_region_seed(config, world_seed, region_x, region_z);
     uint64_t range = (uint64_t)(uint32_t)config->chunk_range;
     uint64_t offset_x;
     uint64_t offset_z;
     McSeedGpuPosition position;
 
-    seed ^= multiplier;
     seed = (seed * multiplier + UINT64_C(0xb)) & mask;
     offset_x = (seed >> 17) % range;
     seed = (seed * multiplier + UINT64_C(0xb)) & mask;
@@ -165,18 +170,15 @@ MCSEED_GPU_INLINE McSeedGpuPosition mcseed_gpu_large_position(
     return position;
 }
 
-MCSEED_GPU_INLINE int mcseed_gpu_outpost_selected(
-    uint64_t world_seed,
-    McSeedGpuPosition position
+/* setAttemptSeed takes chunk coordinates, then mixes their region indices. */
+MCSEED_GPU_INLINE uint64_t mcseed_gpu_attempt_seed(
+    uint64_t world_seed, int32_t region_x, int32_t region_z
 )
 {
-    int32_t chunk_x = position.x >> 4;
-    int32_t chunk_z = position.z >> 4;
-    world_seed ^= (uint64_t)(int64_t)(chunk_x >> 4) ^
-        ((uint64_t)(int64_t)(chunk_z >> 4) << 4);
+    world_seed ^= (uint64_t)(int64_t)region_x ^ ((uint64_t)(int64_t)region_z << 4);
     world_seed = mcseed_gpu_java_set_seed(world_seed);
     (void)mcseed_gpu_java_next(&world_seed, 31);
-    return mcseed_gpu_java_next_int(&world_seed, 5) == 0;
+    return world_seed;
 }
 
 MCSEED_GPU_INLINE int mcseed_gpu_bastion_selected(
@@ -201,10 +203,7 @@ MCSEED_GPU_INLINE int mcseed_gpu_treasure_position(
     McSeedGpuPosition *position
 )
 {
-    uint64_t seed = (uint64_t)(int64_t)region_x * UINT64_C(341873128712) +
-        (uint64_t)(int64_t)region_z * UINT64_C(132897987541) + world_seed +
-        (uint64_t)(int64_t)config->salt;
-    seed = mcseed_gpu_java_set_seed(seed);
+    uint64_t seed = mcseed_gpu_region_seed(config, world_seed, region_x, region_z);
     position->x = (int32_t)((int64_t)region_x * 16 + 9);
     position->z = (int32_t)((int64_t)region_z * 16 + 9);
     return mcseed_gpu_java_next(&seed, 24) <= 167772;
@@ -234,9 +233,32 @@ MCSEED_GPU_INLINE int mcseed_gpu_position_for_region(
                 return 0;
         }
         return 1;
-    case MCSEED_GPU_PLACEMENT_OUTPOST:
+    case MCSEED_GPU_PLACEMENT_OUTPOST: {
         *position = mcseed_gpu_feature_position(config, world_seed, region_x, region_z);
-        return mcseed_gpu_outpost_selected(world_seed, *position);
+        uint64_t random = mcseed_gpu_attempt_seed(world_seed, position->x >> 8, position->z >> 8);
+        return mcseed_gpu_java_next_int(&random, 5) == 0;
+    }
+    case MCSEED_GPU_PLACEMENT_FORTRESS_115: {
+        uint64_t random = mcseed_gpu_attempt_seed(world_seed, region_x, region_z);
+        int valid = mcseed_gpu_java_next_int(&random, 3) == 0;
+        int offset = (config->region_size - config->chunk_range) / 2;
+        position->x = (int32_t)(((int64_t)region_x * config->region_size + offset +
+            mcseed_gpu_java_next_int(&random, config->chunk_range)) * 16);
+        position->z = (int32_t)(((int64_t)region_z * config->region_size + offset +
+            mcseed_gpu_java_next_int(&random, config->chunk_range)) * 16);
+        return valid;
+    }
+    case MCSEED_GPU_PLACEMENT_FORTRESS_116:
+    case MCSEED_GPU_PLACEMENT_BASTION_116: {
+        /* getRegPos uses rejection sampling and continues the same RNG for the type. */
+        uint64_t random = mcseed_gpu_region_seed(config, world_seed, region_x, region_z);
+        position->x = (int32_t)(((int64_t)region_x * config->region_size +
+            mcseed_gpu_java_next_int(&random, config->chunk_range)) * 16);
+        position->z = (int32_t)(((int64_t)region_z * config->region_size +
+            mcseed_gpu_java_next_int(&random, config->chunk_range)) * 16);
+        int fortress = mcseed_gpu_java_next_int(&random, 5) < 2;
+        return fortress == (config->kind == MCSEED_GPU_PLACEMENT_FORTRESS_116);
+    }
     case MCSEED_GPU_PLACEMENT_TREASURE:
         return mcseed_gpu_treasure_position(
             config, world_seed, region_x, region_z, position

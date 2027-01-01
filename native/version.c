@@ -16,6 +16,7 @@
     .gpu_spawn_algorithm = spawn, \
     .gpu_stronghold = generator > MC_1_19_2, \
     .gpu_end_gateway = generator >= MC_1_9, \
+    .legacy_village = generator <= MC_1_13, \
 }
 
 static const McSeedVersion VERSIONS[] = {

@@ -150,6 +150,7 @@ pub struct CoordinateAnchor {
 pub struct CompiledFilter {
     pub version: Version,
     pub root: CompiledCondition,
+    pub search_root: CompiledCondition,
 }
 
 #[derive(Debug, Clone)]
@@ -241,10 +242,19 @@ impl CompiledFilter {
             .into_iter()
             .map(|spec| compile_condition(version, spec))
             .collect::<Result<Vec<_>>>()?;
-        sort_by_cost(&mut conditions);
+        sort_for_report(&mut conditions);
+        let root = CompiledCondition::All(conditions);
+        // The report tree retains Phase 1's stable display order, including
+        // nested groups. Only the short-circuit path can flatten conjunctions.
+        let costs = SearchCosts {
+            gateway_margin: native::end_gateway_gpu_margin(version)?,
+            legacy_village: version.legacy_village,
+        };
+        let search_root = costs.search_order(root.clone());
         Ok(Self {
             version,
-            root: CompiledCondition::All(conditions),
+            root,
+            search_root,
         })
     }
 }
@@ -558,7 +568,7 @@ fn compile_condition(version: Version, specification: ConditionSpec) -> Result<C
                 .into_iter()
                 .map(|spec| compile_condition(version, spec))
                 .collect::<Result<Vec<_>>>()?;
-            sort_by_cost(&mut compiled);
+            sort_for_report(&mut compiled);
             Ok(CompiledCondition::All(compiled))
         }
         ConditionSpec::Any { conditions } => {
@@ -575,7 +585,7 @@ fn compile_condition(version: Version, specification: ConditionSpec) -> Result<C
                 .into_iter()
                 .map(|spec| compile_condition(version, spec))
                 .collect::<Result<Vec<_>>>()?;
-            sort_by_cost(&mut compiled);
+            sort_for_report(&mut compiled);
             Ok(CompiledCondition::Any(compiled))
         }
         ConditionSpec::Not { condition } => Ok(CompiledCondition::Not(Box::new(
@@ -904,11 +914,11 @@ fn resolve_eye_range(
     Ok((minimum, maximum))
 }
 
-fn sort_by_cost(conditions: &mut [CompiledCondition]) {
-    conditions.sort_by_key(condition_cost);
+fn sort_for_report(conditions: &mut [CompiledCondition]) {
+    conditions.sort_by_key(report_order);
 }
 
-fn condition_cost(condition: &CompiledCondition) -> u8 {
+fn report_order(condition: &CompiledCondition) -> u8 {
     match condition {
         CompiledCondition::SpawnBiome { .. } => 1,
         CompiledCondition::StructureNear { targets, .. } => {
@@ -928,9 +938,108 @@ fn condition_cost(condition: &CompiledCondition) -> u8 {
         CompiledCondition::StrongholdEyes { .. } => 5,
         CompiledCondition::BiomeNear { .. } => 3,
         CompiledCondition::All(children) | CompiledCondition::Any(children) => {
-            children.iter().map(condition_cost).min().unwrap_or(1)
+            children.iter().map(report_order).min().unwrap_or(1)
         }
-        CompiledCondition::Not(child) => condition_cost(child),
+        CompiledCondition::Not(child) => report_order(child),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SearchCost {
+    FixedStructure,
+    FixedPiece,
+    SpawnBiome,
+    Structure,
+    Piece,
+    LegacyVillage,
+    GatewayTerrain,
+    Village,
+    Stronghold,
+    BiomeScan,
+}
+
+struct SearchCosts {
+    gateway_margin: Option<u32>,
+    legacy_village: bool,
+}
+
+impl SearchCosts {
+    fn search_order(&self, condition: CompiledCondition) -> CompiledCondition {
+        use CompiledCondition::{All, Any, Not};
+        match condition {
+            All(children) => {
+                let mut required = Vec::with_capacity(children.len());
+                for child in children.into_iter().map(|child| self.search_order(child)) {
+                    match child {
+                        All(nested) => required.extend(nested),
+                        other => required.push(other),
+                    }
+                }
+                required.sort_by_key(|child| self.search_cost(child));
+                All(required)
+            }
+            Any(children) => Any(children
+                .into_iter()
+                .map(|child| self.search_order(child))
+                .collect()),
+            Not(child) => Not(Box::new(self.search_order(*child))),
+            leaf => leaf,
+        }
+    }
+
+    fn search_cost(&self, condition: &CompiledCondition) -> (SearchCost, u32) {
+        use SearchCost::*;
+        // The nominal gateway envelope already ran before spawn. Wide searches
+        // usually pass that test. Resolve the real 33x33 exit after cheap starts.
+        let wide_gateway = |anchor: &Anchor, radius: u32| {
+            matches!(anchor, Anchor::EndGateway)
+                && self.gateway_margin.is_some_and(|margin| radius > margin)
+        };
+        let fixed = |anchor: &Anchor| !matches!(anchor, Anchor::Spawn | Anchor::NetherSpawn);
+        match condition {
+            CompiledCondition::StructureNear {
+                anchor,
+                targets,
+                radius,
+                ..
+            } => {
+                let cost = if targets.iter().any(|t| t.name == "stronghold") {
+                    Stronghold
+                } else if wide_gateway(anchor, *radius) {
+                    GatewayTerrain
+                } else if fixed(anchor) {
+                    FixedStructure
+                } else {
+                    Structure
+                };
+                (cost, *radius)
+            }
+            CompiledCondition::StructurePieceNear {
+                anchor,
+                parent,
+                radius,
+                ..
+            } => {
+                let cost = match parent.name.as_str() {
+                    "stronghold" => Stronghold,
+                    "village" if self.legacy_village => LegacyVillage,
+                    "village" => Village,
+                    _ if wide_gateway(anchor, *radius) => GatewayTerrain,
+                    _ if fixed(anchor) => FixedPiece,
+                    _ => Piece,
+                };
+                (cost, *radius)
+            }
+            CompiledCondition::SpawnBiome { .. } => (SpawnBiome, 0),
+            CompiledCondition::StrongholdEyes { .. } => (Stronghold, 0),
+            CompiledCondition::BiomeNear { radius, .. } => (BiomeScan, *radius),
+            CompiledCondition::All(children) | CompiledCondition::Any(children) => children
+                .iter()
+                .map(|child| self.search_cost(child))
+                .max()
+                .unwrap_or((SpawnBiome, 0)),
+            CompiledCondition::Not(child) => self.search_cost(child),
+        }
     }
 }
 
@@ -1021,6 +1130,74 @@ mod tests {
         let hip: FileConfig =
             serde_json::from_str(r#"{"search":{"accelerator":"hip"}}"#).expect("HIP 别名应有效");
         assert_eq!(hip.search.accelerator, Some(AcceleratorKind::Rocm));
+    }
+
+    #[test]
+    fn search_order_separates_cheap_anchors_and_expensive_layouts_from_report_order() {
+        use CompiledCondition::*;
+        let specs = conditions_from_flags(
+            &["plains".into()],
+            &["overworld:cherry_grove:1024:64".into()],
+            &[
+                "village:384".into(),
+                "fortress:128".into(),
+                "end_city:96".into(),
+            ],
+            &[
+                "village:blacksmith:512".into(),
+                "fortress:blaze_spawner:256".into(),
+            ],
+            &["2..5".into()],
+        )
+        .unwrap();
+        let filter = CompiledFilter::compile(Version::default(), specs).unwrap();
+        let (All(search), All(display)) = (filter.search_root, filter.root) else {
+            panic!()
+        };
+        assert!(matches!(
+            search.as_slice(),
+            [
+                StructureNear {
+                    anchor: Anchor::EndGateway,
+                    ..
+                },
+                SpawnBiome { .. },
+                StructureNear {
+                    anchor: Anchor::NetherSpawn,
+                    ..
+                },
+                StructureNear {
+                    anchor: Anchor::Spawn,
+                    ..
+                },
+                StructurePieceNear { radius: 256, .. },
+                StructurePieceNear { radius: 512, .. },
+                StrongholdEyes { .. },
+                BiomeNear { .. }
+            ]
+        ));
+        assert!(matches!(
+            display.as_slice(),
+            [
+                SpawnBiome { .. },
+                StructureNear {
+                    anchor: Anchor::Spawn,
+                    ..
+                },
+                StructureNear {
+                    anchor: Anchor::NetherSpawn,
+                    ..
+                },
+                StructureNear {
+                    anchor: Anchor::EndGateway,
+                    ..
+                },
+                BiomeNear { .. },
+                StructurePieceNear { radius: 512, .. },
+                StructurePieceNear { radius: 256, .. },
+                StrongholdEyes { .. },
+            ]
+        ));
     }
 
     #[test]

@@ -21,6 +21,7 @@ typedef struct McSeedVersion {
     int32_t gpu_spawn_algorithm;
     int32_t gpu_stronghold;
     int32_t gpu_end_gateway;
+    int32_t legacy_village;
 } McSeedVersion;
 
 int32_t mcseed_version_count(void);
