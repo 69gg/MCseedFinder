@@ -8,7 +8,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
 use crate::accelerator::{AcceleratorInfo, AcceleratorKind, SearchAccelerator};
-use crate::config::{Anchor, CompiledCondition, CompiledFilter, MINECRAFT_VERSION};
+use crate::config::{Anchor, CompiledCondition, CompiledFilter};
 use crate::domain::{Dimension, Position, SpawnInfo, project_to_nether};
 use crate::i18n::{is_zh, tr};
 use crate::native::{self, GpuCandidate, NativeContext, NativeHit, NativePieceHit, NativeSpawn};
@@ -89,7 +89,9 @@ impl SearchSettings {
                     if is_zh() {
                         bail!("--max-attempts 不能超过完整 64 位种子空间 {FULL_SEED_SPACE}");
                     } else {
-                        bail!("--max-attempts cannot exceed full 64-bit seed space {FULL_SEED_SPACE}");
+                        bail!(
+                            "--max-attempts cannot exceed full 64-bit seed space {FULL_SEED_SPACE}"
+                        );
                     }
                 }
             }
@@ -128,10 +130,8 @@ impl SearchSettings {
 impl SearchMode {
     fn candidate_count(self) -> u128 {
         match self {
-            Self::Sequential { start, end } => {
-                u128::try_from(end - start)
-                    .expect("validated sequential seed range length must fit in u128")
-            }
+            Self::Sequential { start, end } => u128::try_from(end - start)
+                .expect("validated sequential seed range length must fit in u128"),
             Self::Random { max_attempts, .. } => max_attempts,
         }
     }
@@ -328,7 +328,10 @@ impl PrepareJob {
         let mut next = self.next.lock().map_err(|_| {
             anyhow!(
                 "{}",
-                tr("GPU prepare task queue lock poisoned", "GPU 准备任务队列锁已损坏")
+                tr(
+                    "GPU prepare task queue lock poisoned",
+                    "GPU 准备任务队列锁已损坏"
+                )
             )
         })?;
         if *next >= self.end {
@@ -362,7 +365,10 @@ impl CandidateJob {
         let mut candidates = self.candidates.lock().map_err(|_| {
             anyhow!(
                 "{}",
-                tr("GPU spawn task queue lock poisoned", "GPU 出生点任务队列锁已损坏")
+                tr(
+                    "GPU spawn task queue lock poisoned",
+                    "GPU 出生点任务队列锁已损坏"
+                )
             )
         })?;
         if candidates.is_empty() {
@@ -474,7 +480,7 @@ struct ConditionOutcome {
 }
 
 pub fn evaluate_seed(seed: i64, filter: &CompiledFilter) -> Result<SeedReport> {
-    let mut native = NativeContext::new()?;
+    let mut native = NativeContext::new(filter.version)?;
     native.set_seed(seed);
     let mut evaluation = Evaluation::new(&mut native);
     evaluation.report(seed, filter)
@@ -506,7 +512,7 @@ pub fn search(
             let handle = std::thread::Builder::new()
                 .name(format!("mcseed-worker-{}", worker + 1))
                 .spawn_scoped(scope, move || {
-                    let mut native = match NativeContext::new() {
+                    let mut native = match NativeContext::new(filter.version) {
                         Ok(native) => native,
                         Err(error) => {
                             let _ = reply_sender.send(WorkerReply::Ready(Err(error)));
@@ -985,7 +991,10 @@ pub fn search(
                         .ok_or_else(|| {
                             anyhow!(
                                 "{}",
-                                tr("GPU checked candidate count overflow", "GPU 已检查候选数溢出")
+                                tr(
+                                    "GPU checked candidate count overflow",
+                                    "GPU 已检查候选数溢出"
+                                )
                             )
                         })?;
                     gpu_survivors = gpu_survivors
@@ -993,7 +1002,10 @@ pub fn search(
                         .ok_or_else(|| {
                             anyhow!(
                                 "{}",
-                                tr("GPU survivor candidate count overflow", "GPU 保留候选数溢出")
+                                tr(
+                                    "GPU survivor candidate count overflow",
+                                    "GPU 保留候选数溢出"
+                                )
                             )
                         })?;
 
@@ -1047,10 +1059,7 @@ pub fn search(
                             }
                         };
                         checked = checked.checked_add(result.checked).ok_or_else(|| {
-                            anyhow!(
-                                "{}",
-                                tr("checked seed count overflow", "已检查种子数溢出")
-                            )
+                            anyhow!("{}", tr("checked seed count overflow", "已检查种子数溢出"))
                         })?;
                         batch_reports.extend(result.reports);
                     }
@@ -1106,10 +1115,7 @@ pub fn search(
                             }
                         };
                         checked = checked.checked_add(result.checked).ok_or_else(|| {
-                            anyhow!(
-                                "{}",
-                                tr("checked seed count overflow", "已检查种子数溢出")
-                            )
+                            anyhow!("{}", tr("checked seed count overflow", "已检查种子数溢出"))
                         })?;
                         batch_reports.extend(result.reports);
                     }
@@ -1553,10 +1559,7 @@ fn search_gpu_spawn_pipeline(
                 }
             };
             checked = checked.checked_add(result.checked).ok_or_else(|| {
-                anyhow!(
-                    "{}",
-                    tr("checked seed count overflow", "已检查种子数溢出")
-                )
+                anyhow!("{}", tr("checked seed count overflow", "已检查种子数溢出"))
             })?;
             batch_reports.extend(result.reports);
         }
@@ -1574,7 +1577,10 @@ fn search_gpu_spawn_pipeline(
             .ok_or_else(|| {
                 anyhow!(
                     "{}",
-                    tr("GPU checked candidate count overflow", "GPU 已检查候选数溢出")
+                    tr(
+                        "GPU checked candidate count overflow",
+                        "GPU 已检查候选数溢出"
+                    )
                 )
             })?;
         gpu_survivors = gpu_survivors
@@ -1582,7 +1588,10 @@ fn search_gpu_spawn_pipeline(
             .ok_or_else(|| {
                 anyhow!(
                     "{}",
-                    tr("GPU survivor candidate count overflow", "GPU 保留候选数溢出")
+                    tr(
+                        "GPU survivor candidate count overflow",
+                        "GPU 保留候选数溢出"
+                    )
                 )
             })?;
         gpu_pre_spawn_candidates = gpu_pre_spawn_candidates
@@ -1634,7 +1643,10 @@ fn search_gpu_spawn_pipeline(
             .ok_or_else(|| {
                 anyhow!(
                     "{}",
-                    tr("GPU coarse filter candidate count overflow", "GPU 粗筛候选数溢出")
+                    tr(
+                        "GPU coarse filter candidate count overflow",
+                        "GPU 粗筛候选数溢出"
+                    )
                 )
             })?;
         gpu_coarse_survivors = gpu_coarse_survivors
@@ -2023,7 +2035,10 @@ fn evaluate_prepared_range(
             }
         }
         native.set_seed(candidate.seed);
-        let spawn = candidate.spawn.map(NativeSpawn::into_info).transpose()?;
+        let spawn = candidate
+            .spawn
+            .map(|spawn| spawn.into_info(filter.version))
+            .transpose()?;
         let mut evaluation = Evaluation::with_spawn(native, spawn);
         let matched = evaluation.evaluate(&filter.root, false)?.matched;
         if matched {
@@ -2057,12 +2072,15 @@ impl<'a> Evaluation<'a> {
         let filter_report = self.evaluate(&filter.root, true)?.report.ok_or_else(|| {
             anyhow!(
                 "{}",
-                tr("internal error: missing condition report", "内部错误：缺少条件报告")
+                tr(
+                    "internal error: missing condition report",
+                    "内部错误：缺少条件报告"
+                )
             )
         })?;
         let spawn = self.spawn()?.clone();
         Ok(SeedReport {
-            version: MINECRAFT_VERSION,
+            version: filter.version.name,
             seed,
             matched: filter_report.matched,
             spawn,
@@ -2160,7 +2178,7 @@ impl<'a> Evaluation<'a> {
                     hits: scan
                         .hits
                         .iter()
-                        .map(|hit| biome_hit(*dimension, hit, anchor_x, anchor_z))
+                        .map(|hit| biome_hit(self.native.version, *dimension, hit, anchor_x, anchor_z))
                         .collect(),
                     children: Vec::new(),
                 });
@@ -2429,7 +2447,8 @@ impl<'a> Evaluation<'a> {
                 let report = collect.then(|| ConditionReport {
                     condition: "not".to_owned(),
                     matched,
-                    description: tr("child condition must not match", "子条件必须不成立").to_owned(),
+                    description: tr("child condition must not match", "子条件必须不成立")
+                        .to_owned(),
                     observed_count: None,
                     count_is_lower_bound: false,
                     hits: Vec::new(),
@@ -2447,7 +2466,10 @@ impl<'a> Evaluation<'a> {
         self.spawn.as_ref().ok_or_else(|| {
             anyhow!(
                 "{}",
-                tr("internal error: spawn cache is empty", "内部错误：出生点缓存为空")
+                tr(
+                    "internal error: spawn cache is empty",
+                    "内部错误：出生点缓存为空"
+                )
             )
         })
     }
@@ -2542,9 +2564,15 @@ fn count_description(found: u64, lower_bound: bool, minimum: u64, maximum: Optio
     }
 }
 
-fn biome_hit(dimension: Dimension, hit: &NativeHit, anchor_x: i32, anchor_z: i32) -> HitReport {
+fn biome_hit(
+    version: native::Version,
+    dimension: Dimension,
+    hit: &NativeHit,
+    anchor_x: i32,
+    anchor_z: i32,
+) -> HitReport {
     HitReport {
-        name: native::biome_name(hit.id).unwrap_or_else(|| format!("biome_{}", hit.id)),
+        name: native::biome_name(version, hit.id).unwrap_or_else(|| format!("biome_{}", hit.id)),
         dimension,
         position: hit.position,
         parent_position: None,

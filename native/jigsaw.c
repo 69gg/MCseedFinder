@@ -757,8 +757,15 @@ source_connector_done:
 
 const McJigsawData *mcjigsaw_village_data(const char *version)
 {
-    if (version && strcmp(version, MCSEED_VERSION_NAME) == 0)
-        return &MCJIGSAW_VILLAGE_DATA_26_2;
+    static const McJigsawData *const datasets[] = {
+        &MCJIGSAW_VILLAGE_DATA_26_2,
+    };
+    if (!version)
+        return NULL;
+    for (size_t i = 0; i < sizeof(datasets) / sizeof(*datasets); i++) {
+        if (strcmp(version, datasets[i]->version) == 0)
+            return datasets[i];
+    }
     return NULL;
 }
 
@@ -803,6 +810,9 @@ int32_t mcjigsaw_generate(
 
     if (!environment || !data || !height_function || !pieces || capacity == 0 ||
         style < 0 || style >= MCJIGSAW_STYLE_COUNT)
+        return -1;
+    const McSeedVersion *version = mcseed_version_at(mcseed_version_id_from_name(data->version));
+    if (!version)
         return -1;
     if (capacity > MCJIGSAW_PIECE_CAPACITY)
         capacity = MCJIGSAW_PIECE_CAPACITY;
@@ -852,11 +862,11 @@ int32_t mcjigsaw_generate(
     global_region.min_z = center_z - MCJIGSAW_MAX_HORIZONTAL_DISTANCE;
     global_region.max_z = center_z + MCJIGSAW_MAX_HORIZONTAL_DISTANCE;
     global_region.min_y = bottom_y - MCJIGSAW_MAX_VERTICAL_DISTANCE;
-    if (global_region.min_y < -64)
-        global_region.min_y = -64;
+    if (global_region.min_y < version->y_min)
+        global_region.min_y = version->y_min;
     global_region.max_y = bottom_y + MCJIGSAW_MAX_VERTICAL_DISTANCE;
-    if (global_region.max_y > 319)
-        global_region.max_y = 319;
+    if (global_region.max_y > version->y_max)
+        global_region.max_y = version->y_max;
     if (!new_space(environment, global_region, &global_space) ||
         !occupy_space(environment, global_space, center_box) ||
         !try_placing_children(environment, 0, global_space, 0)) {

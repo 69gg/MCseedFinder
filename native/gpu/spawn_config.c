@@ -181,7 +181,7 @@ static int mcseed_append_spawn_noise(
     return 1;
 }
 
-int32_t mcseed_gpu_spawn_config(McSeedGpuSpawnConfig *config)
+int32_t mcseed_gpu_spawn_config(int32_t version_id, McSeedGpuSpawnConfig *config)
 {
     static const int64_t targets[MCSEED_GPU_SPAWN_TARGET_COUNT][2] = {
         {-10000, 10000},
@@ -194,14 +194,23 @@ int32_t mcseed_gpu_spawn_config(McSeedGpuSpawnConfig *config)
     };
     uint32_t index;
 
-    if (!config)
+    const McSeedVersion *version = mcseed_version_at(version_id);
+    if (!config || !version)
         return -1;
     memset(config, 0, sizeof(*config));
-    if (MCSEED_GPU_SPAWN_ALGORITHM !=
-        MCSEED_GPU_SPAWN_MULTI_NOISE_ORIGIN_BIAS)
+    /* Cubiomes init_climate_seed shares all six noise profiles. Only
+     * applySpawnOriginBias changes between the two search algorithms. */
+    switch (version->gpu_spawn_algorithm) {
+    case MCSEED_GPU_SPAWN_MULTI_NOISE_ORIGIN_BIAS:
+        config->fitness_scale = 2048ULL * 2048ULL;
+        break;
+    case MCSEED_GPU_SPAWN_MULTI_NOISE_QUARTIC:
+        config->fitness_scale = 2500ULL * 2500ULL;
+        break;
+    default:
         return 0;
-
-    config->algorithm = MCSEED_GPU_SPAWN_ALGORITHM;
+    }
+    config->algorithm = version->gpu_spawn_algorithm;
     config->noise_count = MCSEED_GPU_SPAWN_NOISE_COUNT;
     config->outer_radius = 2048;
     config->outer_step = 512;
@@ -209,7 +218,6 @@ int32_t mcseed_gpu_spawn_config(McSeedGpuSpawnConfig *config)
     config->inner_step = 32;
     /* (x & ~15) + 8 moves each axis by at most 8 blocks. */
     config->output_rounding_radius = 12;
-    config->fitness_scale = 2048ULL * 2048ULL;
     memcpy(config->targets, targets, sizeof(targets));
 
     for (index = 0; index < MCSEED_GPU_SPAWN_NOISE_COUNT; index++) {

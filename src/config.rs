@@ -9,9 +9,8 @@ use serde::Deserialize;
 use crate::accelerator::AcceleratorKind;
 use crate::domain::Dimension;
 use crate::i18n::{is_zh, tr};
-use crate::native::{self, BiomeInfo, StructureInfo};
+use crate::native::{self, BiomeInfo, StructureInfo, Version};
 
-pub const MINECRAFT_VERSION: &str = env!("MCSEED_MINECRAFT_VERSION");
 pub const MAX_RADIUS: u32 = 30_000_000;
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -149,6 +148,7 @@ pub struct CoordinateAnchor {
 
 #[derive(Debug, Clone)]
 pub struct CompiledFilter {
+    pub version: Version,
     pub root: CompiledCondition,
 }
 
@@ -232,32 +232,18 @@ pub fn load_file(path: Option<&Path>) -> Result<FileConfig> {
             format!("invalid JSON in config file {}", path.display())
         }
     })?;
-    if config.version != MINECRAFT_VERSION {
-        if is_zh() {
-            bail!(
-                "配置要求 Minecraft {}，本程序只实现 {}",
-                config.version,
-                MINECRAFT_VERSION
-            );
-        } else {
-            bail!(
-                "config targets Minecraft {}, but this build implements {}",
-                config.version,
-                MINECRAFT_VERSION
-            );
-        }
-    }
     Ok(config)
 }
 
 impl CompiledFilter {
-    pub fn compile(specifications: Vec<ConditionSpec>) -> Result<Self> {
+    pub fn compile(version: Version, specifications: Vec<ConditionSpec>) -> Result<Self> {
         let mut conditions = specifications
             .into_iter()
-            .map(compile_condition)
+            .map(|spec| compile_condition(version, spec))
             .collect::<Result<Vec<_>>>()?;
         sort_by_cost(&mut conditions);
         Ok(Self {
+            version,
             root: CompiledCondition::All(conditions),
         })
     }
@@ -418,10 +404,10 @@ fn parse_stronghold_eyes(value: &str) -> Result<ConditionSpec> {
     }
 }
 
-fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> {
+fn compile_condition(version: Version, specification: ConditionSpec) -> Result<CompiledCondition> {
     match specification {
         ConditionSpec::SpawnBiome { any_of } => {
-            let targets = resolve_biomes(any_of)?;
+            let targets = resolve_biomes(version, any_of)?;
             require_dimension(
                 tr("spawn biome", "出生生物群系"),
                 &targets,
@@ -451,15 +437,15 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
                     )
                 );
             }
-            let targets = resolve_biomes(any_of)?;
+            let targets = resolve_biomes(version, any_of)?;
             let inferred_dimension = common_biome_dimension(&targets)?;
             let dimension = dimension.unwrap_or(inferred_dimension);
             require_dimension(tr("biome", "生物群系"), &targets, dimension)?;
-            let (y_min, y_max) = resolve_y_range(dimension, y, y_min, y_max)?;
+            let (y_min, y_max) = resolve_y_range(version, dimension, y, y_min, y_max)?;
             Ok(CompiledCondition::BiomeNear {
                 dimension,
                 targets,
-                anchor: compile_anchor(anchor, dimension)?,
+                anchor: compile_anchor(version, anchor, dimension)?,
                 radius,
                 y_min,
                 y_max,
@@ -477,7 +463,7 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
         } => {
             validate_radius(radius)?;
             validate_counts(min_count, max_count)?;
-            let targets = resolve_structures(any_of)?;
+            let targets = resolve_structures(version, any_of)?;
             let inferred_dimension = common_structure_dimension(&targets)?;
             let dimension = dimension.unwrap_or(inferred_dimension);
             for target in &targets {
@@ -502,7 +488,7 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
             Ok(CompiledCondition::StructureNear {
                 dimension,
                 targets,
-                anchor: compile_anchor(anchor, dimension)?,
+                anchor: compile_anchor(version, anchor, dimension)?,
                 radius,
                 min_count,
                 max_count,
@@ -518,7 +504,7 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
         } => {
             validate_radius(radius)?;
             validate_counts(min_count, max_count)?;
-            let parent = native::structure_by_name(&structure)?;
+            let parent = native::structure_by_name(version, &structure)?;
             if any_of.is_empty() {
                 bail!(
                     "{}",
@@ -531,13 +517,13 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
             let mut seen = HashSet::new();
             let selectors = any_of
                 .into_iter()
-                .map(|name| native::piece_selector(parent.id, &name))
+                .map(|name| native::piece_selector(version, parent.id, &name))
                 .collect::<Result<Vec<_>>>()?
                 .into_iter()
                 .filter(|name| seen.insert(name.clone()))
                 .collect::<Vec<_>>();
             Ok(CompiledCondition::StructurePieceNear {
-                anchor: compile_anchor(anchor, parent.dimension)?,
+                anchor: compile_anchor(version, anchor, parent.dimension)?,
                 parent,
                 selectors,
                 radius,
@@ -553,7 +539,7 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
         } => {
             let (min_eyes, max_eyes) = resolve_eye_range(eyes, min_eyes, max_eyes)?;
             Ok(CompiledCondition::StrongholdEyes {
-                anchor: compile_anchor(anchor, Dimension::Overworld)?,
+                anchor: compile_anchor(version, anchor, Dimension::Overworld)?,
                 min_eyes,
                 max_eyes,
             })
@@ -570,7 +556,7 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
             }
             let mut compiled = conditions
                 .into_iter()
-                .map(compile_condition)
+                .map(|spec| compile_condition(version, spec))
                 .collect::<Result<Vec<_>>>()?;
             sort_by_cost(&mut compiled);
             Ok(CompiledCondition::All(compiled))
@@ -587,18 +573,18 @@ fn compile_condition(specification: ConditionSpec) -> Result<CompiledCondition> 
             }
             let mut compiled = conditions
                 .into_iter()
-                .map(compile_condition)
+                .map(|spec| compile_condition(version, spec))
                 .collect::<Result<Vec<_>>>()?;
             sort_by_cost(&mut compiled);
             Ok(CompiledCondition::Any(compiled))
         }
         ConditionSpec::Not { condition } => Ok(CompiledCondition::Not(Box::new(
-            compile_condition(*condition)?,
+            compile_condition(version, *condition)?,
         ))),
     }
 }
 
-fn resolve_biomes(names: Vec<String>) -> Result<Vec<BiomeInfo>> {
+fn resolve_biomes(version: Version, names: Vec<String>) -> Result<Vec<BiomeInfo>> {
     if names.is_empty() {
         bail!(
             "{}",
@@ -608,13 +594,13 @@ fn resolve_biomes(names: Vec<String>) -> Result<Vec<BiomeInfo>> {
     deduplicate(
         names
             .into_iter()
-            .map(|name| native::biome_by_name(&name))
+            .map(|name| native::biome_by_name(version, &name))
             .collect::<Result<Vec<_>>>()?,
         |entry| entry.id,
     )
 }
 
-fn resolve_structures(names: Vec<String>) -> Result<Vec<StructureInfo>> {
+fn resolve_structures(version: Version, names: Vec<String>) -> Result<Vec<StructureInfo>> {
     if names.is_empty() {
         bail!(
             "{}",
@@ -624,7 +610,7 @@ fn resolve_structures(names: Vec<String>) -> Result<Vec<StructureInfo>> {
     deduplicate(
         names
             .into_iter()
-            .map(|name| native::structure_by_name(&name))
+            .map(|name| native::structure_by_name(version, &name))
             .collect::<Result<Vec<_>>>()?,
         |entry| entry.id,
     )
@@ -674,7 +660,12 @@ fn require_dimension(label: &str, targets: &[BiomeInfo], dimension: Dimension) -
 fn common_biome_dimension(targets: &[BiomeInfo]) -> Result<Dimension> {
     let dimension = targets
         .first()
-        .ok_or_else(|| anyhow!("{}", tr("biome list cannot be empty", "生物群系列表不能为空")))?
+        .ok_or_else(|| {
+            anyhow!(
+                "{}",
+                tr("biome list cannot be empty", "生物群系列表不能为空")
+            )
+        })?
         .dimension;
     require_dimension(tr("biome", "生物群系"), targets, dimension)?;
     Ok(dimension)
@@ -683,7 +674,12 @@ fn common_biome_dimension(targets: &[BiomeInfo]) -> Result<Dimension> {
 fn common_structure_dimension(targets: &[StructureInfo]) -> Result<Dimension> {
     let dimension = targets
         .first()
-        .ok_or_else(|| anyhow!("{}", tr("structure list cannot be empty", "结构列表不能为空")))?
+        .ok_or_else(|| {
+            anyhow!(
+                "{}",
+                tr("structure list cannot be empty", "结构列表不能为空")
+            )
+        })?
         .dimension;
     for target in targets {
         if target.dimension != dimension {
@@ -705,12 +701,30 @@ fn common_structure_dimension(targets: &[StructureInfo]) -> Result<Dimension> {
     Ok(dimension)
 }
 
-fn compile_anchor(anchor: Option<AnchorSpec>, dimension: Dimension) -> Result<Anchor> {
+fn compile_anchor(
+    version: Version,
+    anchor: Option<AnchorSpec>,
+    dimension: Dimension,
+) -> Result<Anchor> {
     let anchor = match anchor {
         Some(AnchorSpec::Named(AnchorName::Origin)) => Anchor::Origin,
         Some(AnchorSpec::Named(AnchorName::Spawn)) => Anchor::Spawn,
         Some(AnchorSpec::Named(AnchorName::NetherSpawn)) => Anchor::NetherSpawn,
-        Some(AnchorSpec::Named(AnchorName::EndGateway)) => Anchor::EndGateway,
+        Some(AnchorSpec::Named(AnchorName::EndGateway)) => {
+            if !version.end_gateway {
+                if is_zh() {
+                    bail!(
+                        "Minecraft {} 不支持末地折跃门锚点 end_gateway，请使用 origin",
+                        version.name
+                    );
+                }
+                bail!(
+                    "Minecraft {} does not support end_gateway. Use origin instead",
+                    version.name
+                );
+            }
+            Anchor::EndGateway
+        }
         Some(AnchorSpec::Coordinates(value)) => {
             if value.x.unsigned_abs() > MAX_RADIUS || value.z.unsigned_abs() > MAX_RADIUS {
                 if is_zh() {
@@ -735,23 +749,26 @@ fn compile_anchor(anchor: Option<AnchorSpec>, dimension: Dimension) -> Result<An
         None => match dimension {
             Dimension::Overworld => Anchor::Spawn,
             Dimension::Nether => Anchor::NetherSpawn,
-            Dimension::End => Anchor::EndGateway,
+            Dimension::End if version.end_gateway => Anchor::EndGateway,
+            Dimension::End => Anchor::Origin,
         },
     };
     Ok(anchor)
 }
 
 fn resolve_y_range(
+    version: Version,
     dimension: Dimension,
     y: Option<i32>,
     y_min: Option<i32>,
     y_max: Option<i32>,
 ) -> Result<(i32, i32)> {
-    let default_y = match dimension {
-        Dimension::Overworld => 64,
-        Dimension::Nether => 64,
-        Dimension::End => 64,
+    let (world_minimum, world_maximum) = match dimension {
+        Dimension::Overworld => (version.y_min, version.y_max),
+        Dimension::Nether => (0, 127),
+        Dimension::End => (0, 255),
     };
+    let default_y = 64.clamp(world_minimum, world_maximum);
     let (minimum, maximum) = if let Some(y) = y {
         (y, y)
     } else {
@@ -768,11 +785,6 @@ fn resolve_y_range(
             bail!("invalid Y range: {minimum} is greater than {maximum}");
         }
     }
-    let (world_minimum, world_maximum) = match dimension {
-        Dimension::Overworld => (-64, 319),
-        Dimension::Nether => (0, 127),
-        Dimension::End => (0, 255),
-    };
     if minimum < world_minimum || maximum > world_maximum {
         if is_zh() {
             bail!(
@@ -834,7 +846,9 @@ fn parse_eye_count(value: &str, specification: &str) -> Result<u8> {
         if is_zh() {
             format!("要塞眼数 {specification:?} 中的 {value:?} 不是 0..12 的整数")
         } else {
-            format!("value {value:?} in stronghold eyes {specification:?} is not an integer in 0..=12")
+            format!(
+                "value {value:?} in stronghold eyes {specification:?} is not an integer in 0..=12"
+            )
         }
     })?;
     if count > 12 {
@@ -956,7 +970,7 @@ fn parse_i32(value: &str, label: &str, specification: &str) -> Result<i32> {
 }
 
 fn default_version() -> String {
-    MINECRAFT_VERSION.to_owned()
+    Version::default().name.to_owned()
 }
 
 const fn default_min_count() -> u64 {
@@ -967,6 +981,7 @@ const fn default_min_count() -> u64 {
 mod tests {
     use super::{Anchor, CompiledCondition, CompiledFilter, FileConfig, conditions_from_flags};
     use crate::accelerator::AcceleratorKind;
+    use crate::native::Version;
 
     #[test]
     fn rejects_unknown_json_fields() {
@@ -989,8 +1004,9 @@ mod tests {
             r#"{"conditions":[{"type":"stronghold_eyes","eyes":2,"min_eyes":1}]}"#,
         )
         .expect("JSON 语法有效");
-        let error = CompiledFilter::compile(file.conditions)
-            .expect_err("exact eye count and range cannot be set together");
+        let error =
+            CompiledFilter::compile(Version::resolve(&file.version).unwrap(), file.conditions)
+                .expect_err("exact eye count and range cannot be set together");
         assert!(error.to_string().contains("cannot set both"));
     }
 
@@ -1017,7 +1033,7 @@ mod tests {
             &["2..5".to_owned()],
         )
         .expect("CLI 条件应可解析");
-        let filter = CompiledFilter::compile(specs).expect("条件应可编译");
+        let filter = CompiledFilter::compile(Version::default(), specs).expect("条件应可编译");
         let CompiledCondition::All(conditions) = filter.root else {
             panic!("根条件应为 all");
         };
@@ -1049,7 +1065,8 @@ mod tests {
             &[],
         )
         .expect("末地 CLI 条件应可解析");
-        let filter = CompiledFilter::compile(specifications).expect("末地条件应可编译");
+        let filter =
+            CompiledFilter::compile(Version::default(), specifications).expect("末地条件应可编译");
         let CompiledCondition::All(conditions) = filter.root else {
             panic!("根条件应为 all");
         };
@@ -1073,7 +1090,9 @@ mod tests {
             ]}"#,
         )
         .expect("显式末地锚点应可解析");
-        let explicit = CompiledFilter::compile(file.conditions).expect("显式末地锚点应可编译");
+        let explicit =
+            CompiledFilter::compile(Version::resolve(&file.version).unwrap(), file.conditions)
+                .expect("显式末地锚点应可编译");
         let CompiledCondition::All(conditions) = explicit.root else {
             panic!("根条件应为 all");
         };
@@ -1101,6 +1120,33 @@ mod tests {
     }
 
     #[test]
+    fn biome_y_limits_and_end_anchors_follow_each_version() {
+        use crate::domain::Dimension;
+        for version in Version::all() {
+            for (dimension, lo, hi) in [
+                (Dimension::Overworld, version.y_min, version.y_max),
+                (Dimension::Nether, 0, 127),
+                (Dimension::End, 0, 255),
+            ] {
+                let range = |min, max| super::resolve_y_range(version, dimension, None, min, max);
+                assert_eq!(range(None, None).unwrap(), (64, 64));
+                assert_eq!(range(Some(lo), Some(hi)).unwrap(), (lo, hi));
+                assert!(range(Some(lo - 1), None).is_err());
+                assert!(range(None, Some(hi + 1)).is_err());
+            }
+            let anchor = super::compile_anchor(version, None, Dimension::End).unwrap();
+            assert_eq!(matches!(anchor, Anchor::EndGateway), version.end_gateway);
+            for alias in ["end_gateway", "end_gateway_exit"] {
+                let anchor = serde_json::from_value(serde_json::json!(alias)).unwrap();
+                assert_eq!(
+                    super::compile_anchor(version, Some(anchor), Dimension::End).is_ok(),
+                    version.end_gateway
+                );
+            }
+        }
+    }
+
+    #[test]
     fn all_tracked_examples_parse_and_compile() {
         let examples = [
             include_str!("../examples/village_and_nether.json"),
@@ -1112,7 +1158,8 @@ mod tests {
         ];
         for json in examples {
             let file: FileConfig = serde_json::from_str(json).expect("示例 JSON 应有效");
-            CompiledFilter::compile(file.conditions).expect("示例条件应可编译");
+            CompiledFilter::compile(Version::resolve(&file.version).unwrap(), file.conditions)
+                .expect("示例条件应可编译");
         }
     }
 }

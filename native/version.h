@@ -1,38 +1,42 @@
 #ifndef MCSEED_VERSION_H
 #define MCSEED_VERSION_H
 
-/*
- * Active version profile. Keep version-specific generated data in native/generated/
- * and add its registry branch in jigsaw.c when enabling another profile.
- */
-#define MCSEED_VERSION_NAME "26.2"
-#define MCSEED_CUBIOMES_VERSION MC_26_2
-/* Capability profile consumed by native/gpu/spawn_config.c; no version-string checks. */
-#define MCSEED_GPU_SPAWN_ALGORITHM 1
+#include <stdint.h>
 
-/*
- * Modern concentric-rings stronghold profile. The GPU only evaluates a
- * conservative envelope around these approximate positions; Cubiomes still
- * performs the biome-adjusted final verification on the CPU.
- */
-#define MCSEED_GPU_STRONGHOLD_ALGORITHM 1
-#define MCSEED_STRONGHOLD_DISTANCE 32
-#define MCSEED_STRONGHOLD_SPREAD 3
-#define MCSEED_STRONGHOLD_COUNT 128
-#define MCSEED_STRONGHOLD_LOCATE_MARGIN 128
-#define MCSEED_STRONGHOLD_GPU_MATH_MARGIN 16
+#ifdef __cplusplus
+extern "C" {
+#endif
 
-/*
- * First post-dragon End gateway profile. The exact CPU path follows terrain
- * to the linked outer-island gateway. The GPU uses the seed-selected gateway
- * direction at the nominal 1024-block distance. The 320-block margin covers
- * 16 ray steps (256), a chunk corner plus the 33x33 height scan (<44), and
- * 20 blocks of cross-device trigonometric/flooring slack.
- */
-#define MCSEED_GPU_END_GATEWAY_ALGORITHM 1
-#define MCSEED_END_GATEWAY_COUNT 20
-#define MCSEED_END_GATEWAY_RING_RADIUS 96
-#define MCSEED_END_GATEWAY_LINK_DISTANCE 1024
-#define MCSEED_END_GATEWAY_GPU_MARGIN 320
+/* IDs index this binary's immutable registry. Persist the name, not the ID
+ * or Cubiomes enum: separate releases may share the same generator. */
+typedef struct McSeedVersion {
+    const char *name;
+    int32_t mc;
+    int32_t y_min;
+    int32_t y_max;
+    int32_t stronghold_count;
+    int32_t stronghold_distance;
+    int32_t stronghold_spread;
+    int32_t end_gateway;
+    int32_t gpu_spawn_algorithm;
+    int32_t gpu_stronghold;
+    int32_t gpu_end_gateway;
+} McSeedVersion;
 
+int32_t mcseed_version_count(void);
+int32_t mcseed_default_version_id(void);
+const McSeedVersion *mcseed_version_at(int32_t version_id);
+int32_t mcseed_version_id_from_name(const char *name);
+
+enum {
+    MCSEED_MAX_STRONGHOLDS = 128,
+    MCSEED_STRONGHOLD_LOCATE_MARGIN = 128,
+    MCSEED_STRONGHOLD_GPU_MATH_MARGIN = 16,
+    /* 16 ray steps, chunk corner, 33x33 scan and device rounding slack. */
+    MCSEED_END_GATEWAY_GPU_MARGIN = 320,
+};
+
+#ifdef __cplusplus
+}
+#endif
 #endif

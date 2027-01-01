@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-A pure command-line seed finder currently targeting Minecraft Java Edition **26.2**. It filters seeds by spawn biome, nearby biomes, structures across all three dimensions, and specific pieces inside structures—such as village blacksmiths and house variants, shipwreck types, buried treasure chests, preset Eyes of Ender in the nearest stronghold portal, or End ships. Searches use multithreaded CPU by default and optionally accelerate on Linux x86_64 with CUDA or ROCm/HIP.
+One command-line binary supports 12 Minecraft Java Edition releases. The default is **26.2**. It filters seeds by spawn biome, nearby biomes, structures across all three dimensions, and specific pieces inside structures—such as village blacksmiths and house variants, shipwreck types, buried treasure chests, preset Eyes of Ender in the nearest stronghold portal, or End ships. Searches use multithreaded CPU by default and optionally accelerate on Linux x86_64 with CUDA or ROCm/HIP.
 
 The world generation core lives alongside the project under `vendor/cubiomes/` and is compiled statically at build time. Building, running, and testing never read `sources/`, Minecraft JARs, game installation directories, or any other Git-ignored inputs.
 
@@ -43,6 +43,31 @@ MCSEED_LANG=zh mcseed-finder find --random --count 5 --structure-near village:51
 ```
 
 Accepted values are `en` (default) and `zh`.
+
+## Choosing a Minecraft version
+
+Supported releases include `26.2`, `1.21.11`, `1.21.4`, `1.21.1`, `1.20.6`, `1.20.1`, `1.19.4`, `1.18.2`, `1.16.5`, `1.12.2`, `1.8.9`, `1.7.10`.
+
+```bash
+mcseed-finder list versions --json
+mcseed-finder --mc-version 1.7.10 list structures
+mcseed-finder check 0 --mc-version 1.12.2 --stronghold-eyes 0..12 --format jsonl
+mcseed-finder find --mc-version 1.20.1 --structure-near village:512 --count 3
+```
+
+The global `--mc-version` option works before or after `find`, `check`, or `list`. It takes precedence over the top-level JSON field `"version": "1.20.1"`. Omitting both selects `26.2`. The `-V` and `--version` flags print the program version. JSONL reports retain the selected release name, including `1.20.1`, which shares Cubiomes' `MC_1_20_6` generator with `1.20.6`.
+
+`list versions --json` returns one object per release with `name`, `default`, Overworld `y_min` and `y_max`, stronghold count, distance and spread, `end_gateway`, `gpu_spawn`, `gpu_stronghold` and `gpu_end_gateway`. The GPU flags describe algorithm support. Backend availability also depends on the build and hardware.
+
+| Minecraft | Overworld Y (inclusive) | Strongholds | Default End anchor |
+|---|---|---:|---|
+| 1.18.2 through 26.2 | -64 to 319 | 128 | `end_gateway` |
+| 1.12.2 and 1.16.5 | 0 to 255 | 128 | `end_gateway` |
+| 1.7.10 and 1.8.9 | 0 to 255 | 3 | `origin` |
+
+`biome_near` defaults to Y=64 in every dimension. The Nether accepts 0 through 127 and the End accepts 0 through 255. Releases without gateways reject both `end_gateway` and `end_gateway_exit`.
+
+`list biomes`, `list structures` and `list pieces` use the selected registry. Every release supports village start searches. Only 26.2 currently has village piece data. On other releases, `list pieces --structure village --json` returns `[]` and village piece filters fail validation.
 
 ## Common Commands
 
@@ -130,7 +155,7 @@ mcseed-finder find \
   --progress
 ```
 
-The GPU first runs a spawn-free colocation prefilter on shared-spawn structure predicates, then executes exact spawn estimation in batches: each seed is processed by a 256-thread workgroup with climate noise octaves and two-stage candidate coordinates computed in parallel on the device. Spawn-anchored predicates are then coarse-filtered with strictly expanded radii; modern concentric-ring strongholds also compute 128 approximate positions and safe error envelopes on the GPU. The CPU runs surface spawn refinement only for coarse survivors while the GPU processes the next batch, followed by exact-radius GPU prefiltering. Multithreaded CPU workers still perform full verification for biome lookup, terrain, and Jigsaw pieces, so approximate positions or placement candidates are never reported directly as matches.
+For 1.18.2 and later, the GPU first runs a spawn-free colocation prefilter on shared-spawn structure predicates, then executes exact spawn estimation in batches: each seed is processed by a 256-thread workgroup with climate noise octaves and two-stage candidate coordinates computed in parallel on the device. Spawn-anchored predicates are then coarse-filtered with strictly expanded radii; strongholds from 1.19.4 onward also compute 128 approximate positions and safe error envelopes on the GPU. The CPU runs surface spawn refinement only for coarse survivors while the GPU processes the next batch, followed by exact-radius GPU prefiltering. Multithreaded CPU workers still perform full verification for biome lookup, terrain, and Jigsaw pieces, so approximate positions or placement candidates are never reported directly as matches.
 
 Search nearby biomes:
 
@@ -152,7 +177,7 @@ CLI filter rules:
 
 - `--spawn-biome BIOME[,BIOME]`: comma-separated entries mean "any of".
 - `--biome-near DIMENSION:BIOME[,BIOME]:RADIUS[:Y|Y_MIN..Y_MAX]`.
-- `--structure-near STRUCTURE[,STRUCTURE]:RADIUS`: the structure determines its dimension; Overworld defaults to spawn, Nether defaults to `floor(spawn / 8)`, and End defaults to the outer-island exit of the first gateway created after the first Ender Dragon kill.
+- `--structure-near STRUCTURE[,STRUCTURE]:RADIUS`: the structure determines its dimension; Overworld defaults to spawn, Nether defaults to `floor(spawn / 8)`, and the End uses the first gateway exit where available, otherwise the origin.
 - `--piece-near STRUCTURE:PIECE[,PIECE]:RADIUS`: comma-separated entries mean "any piece"; `--substructure-near` is an alias. Radius is measured against the parent structure origin, and hits report both the piece coordinates and parent origin.
 - `--stronghold-eyes EYES|MIN..MAX`: selects the nearest stronghold to the anchor following vanilla Eye of Ender rules and filters on preset eyes in the portal frame; `--end-portal-eyes` is an alias.
 - Repeatable CLI flags combine with logical AND.
@@ -163,7 +188,7 @@ CLI filter rules:
 - `--threads N` controls parallelism and defaults to `available_parallelism`. Worker threads and their worldgen contexts are reused throughout the search; in GPU mode, `--threads` mainly affects surface spawn refinement and final verification of coarse survivors, with dynamic sharding allowing idle cores to pick up long-tail chunks.
 - `--batch-size` controls GPU batching, progress refresh, and stop-check granularity (default `4096`). The spawn pipeline caches noise states for outer candidates, so very large batches substantially increase VRAM usage without guaranteeing higher throughput; benchmark short fixed-seed runs at `10000`, `20000`, `40000`, etc. On a 10 GB RX 6750 GRE, heavy spawn-aware combinations peaked around `40000`, while `120000` was slightly slower with higher stop latency.
 - `--accelerator auto|cpu|cuda|rocm` selects the search backend. `auto` is the default; explicitly selecting `cuda` or `rocm` fails loudly if the backend was not compiled, no device is available, or no predicates can be safely offloaded.
-- `--gpu-device INDEX` selects the GPU device (default `0`); it cannot be combined with `--accelerator cpu`. The active version declares GPU spawn capability via `native/version.h`, so unsupported future profiles safely fall back to CPU without hardcoding version strings in Rust.
+- `--gpu-device INDEX` selects the GPU device (default `0`); it cannot be combined with `--accelerator cpu`. The active version declares GPU spawn capability via `native/version.c`, so unsupported future profiles safely fall back to CPU without hardcoding version strings in Rust.
 - `--format jsonl` produces newline-delimited JSON for downstream tools. `check` on mismatch and `find` with zero matches exit with code `1`; argument or runtime errors exit with code `2`.
 
 ## JSON Configuration
@@ -255,21 +280,21 @@ Supported conditions:
 - `all` / `any`: field `conditions`, arbitrarily nestable.
 - `not`: field `condition`.
 
-`anchor` can be `origin`, `spawn`, `nether_spawn`, `end_gateway`, or custom coordinates such as `{"x": 1200, "z": -300}`. `end_gateway` refers to the outer-island exit linked to the first main-island End gateway created after the first Ender Dragon kill (alias `end_gateway_exit`). End conditions default to it when `anchor` is omitted; specify `origin` to anchor at `(0, 0)`. Use `min_count: 0, max_count: 0` to express "must not appear within radius". Config parsing uses strict field validation (`deny_unknown_fields`), so typos fail immediately.
+`anchor` can be `origin`, `spawn`, `nether_spawn`, `end_gateway`, or custom coordinates such as `{"x": 1200, "z": -300}`. `end_gateway` refers to the outer-island exit linked to the first main-island End gateway created after the first Ender Dragon kill (alias `end_gateway_exit`). End conditions use this anchor where available and default to `origin` otherwise. Explicit `origin` always selects `(0, 0)`. Use `min_count: 0, max_count: 0` to express "must not appear within radius". Config parsing uses strict field validation (`deny_unknown_fields`), so typos fail immediately.
 
 ## Scope & Accuracy
 
 `list structures` lists all 22 built-in structure families of 26.2: `village`, `desert_pyramid`, `igloo`, `jungle_pyramid`, `swamp_hut`, `outpost`, `ancient_city`, `monument`, `mansion`, `buried_treasure`, `mineshaft`, `ruined_portal`, `ruined_portal_nether`, `shipwreck`, `ocean_ruin`, `fortress`, `bastion_remnant`, `nether_fossil`, `end_city`, `stronghold`, `trail_ruins`, and `trial_chambers` (with separate Overworld and Nether names for ruined portals).
 
 - Biome scans iterate Minecraft's 4×4×4 noise biome cells; circular radii use horizontal block distance. Multi-Y ranges inspect every intersecting biome cell.
-- Spawn lookup uses the 26.2 climate fitness search and approximate surface check; the spawn biome is sampled at block resolution at the computed approximate surface Y so underground cave biomes are not mistaken for surface spawn. Because full block chunks are not generated, rare seeds may differ slightly in final surface block position.
+- Spawn lookup uses climate fitness from 1.18 onward and a biome search with the original RNG state on earlier releases. After surface refinement, the spawn biome is sampled at block resolution at the computed approximate surface Y so underground cave biomes are not mistaken for surface spawn. Because full block chunks are not generated, rare seeds may differ slightly in final surface block position.
 - Most structures run random placement, biome checks, and implemented terrain availability checks. Desert pyramids, jungle temples, and woodland mansions use approximate surface height checks; ruined portals and Nether fossils may still fail in-game due to full chunk terrain. `list structures` shows the accuracy tier per entry.
 - Village pieces use template pool weights, bounding boxes, and Jigsaw connectors extracted from vanilla data for the target version, reproducing legacy RNG, connection priority, rotation, collision, fallback pools, and max depth. Horizontal layout and RNG sequences match 26.2; `WORLD_SURFACE_WG` uses the compiled terrain-noise approximation, so Y coordinates or downstream branches may differ in extreme terrain. `list pieces` reports this accuracy per entry.
-- `stronghold_eyes` iterates the 128 concentric-ring strongholds in vanilla order, selects the nearest by chunk-center distance to the anchor, and reproduces portal-room chunk decoration RNG. In JSON output, `eye_count` is `0..12` and `eye_mask` is the 12-bit frame mask representing initial world generation before player interaction.
+- `stronghold_eyes` checks 3 strongholds before 1.9 and 128 thereafter. It selects the nearest by chunk-center distance and uses Cubiomes for portal-room generation. For 1.12.2 and earlier the bridge uses an unsalted population seed. Treat these legacy eye counts as estimates. In JSON output, `eye_count` is `0..12` and `eye_mask` is the 12-bit frame mask representing initial world generation before player interaction.
 - `end_gateway` reproduces the seed-determined order of all 20 main-island End gateways, picks the first one created after the initial dragon kill, and walks End island/surface noise to find its linked outer-island gateway coordinates—including the vanilla temporary-island fallback if all 16 ray steps find no usable chunk. Distance comparisons use the outer-island gateway's horizontal coordinates; the remaining 19 gateways from dragon respawns do not participate in this anchor.
 - Searches target the default world type; Large Biomes, datapack-altered worldgen, and custom dimensions are not supported.
 
-Currently queryable structure pieces:
+Available pieces in 26.2 include the following groups. Other releases expose only supported parent structures and registered pieces.
 
 - Villages: `blacksmith`, `house`, `profession_house`, `residential`, all villager professions (accepting both profession and building names such as `librarian`/`library`, `cleric`/`temple`), farms, animal pens, stables, small/medium/large houses, meeting points, streets, decorations, zombie village groups, plus 491 exact template/feature names.
 - Shipwrecks: `full`, `front`, `back`, `with_mast`, `intact`, `damaged` groups and all 20 template variants; buried treasure supports `buried_treasure/chest`.
@@ -279,9 +304,9 @@ Currently queryable structure pieces:
 
 You don't need to guess names: run `mcseed-finder list pieces --structure STRUCTURE` to see every supported group and exact piece name.
 
-GPU prefiltering covers the 20 random-region placement structure families in the registry plus modern concentric-ring strongholds; mineshafts stay on the CPU. Queries requiring spawn use a staged pipeline: first a strict origin-envelope prefilter, then a 64-thread outer spawn kernel eliminating seeds via the 649/84-block version bounds and same-anchor cross-dimension geometry, and finally full inner spawn estimation only for survivors—never unsafely assuming spawn is `(0, 0)`. The stronghold GPU stage evaluates only vanilla approximate rings expanded by the biome-locate margin and device math slack, leaving exact locating to Cubiomes on the CPU. `end_gateway` anchors reproduce the seed-selected first gateway direction on the GPU and expand the radius by the version profile's strict error envelope, while the CPU still computes the true outer-island terrain exit. The planner automatically extracts required positive `structure_near` predicates, required parent structures for positive `structure_piece_near`, and colocation pairs sharing a spawn anchor. `any`, `not`, and upper-bound-only exclusions are never unsafely offloaded; non-offloadable predicates always remain on the exact CPU path.
+In 26.2, GPU prefiltering covers the 20 random-region placement structure families in the registry plus modern concentric-ring strongholds; mineshafts stay on the CPU. Queries requiring spawn use a staged pipeline: first a strict origin-envelope prefilter, then a 64-thread outer spawn kernel eliminating seeds via the 649/84-block version bounds and same-anchor cross-dimension geometry, and finally full inner spawn estimation only for survivors—never unsafely assuming spawn is `(0, 0)`. The stronghold GPU stage evaluates only vanilla approximate rings expanded by the biome-locate margin and device math slack, leaving exact locating to Cubiomes on the CPU. `end_gateway` anchors reproduce the seed-selected first gateway direction on the GPU and expand the radius by the version profile's strict error envelope, while the CPU still computes the true outer-island terrain exit. The planner automatically extracts required positive `structure_near` predicates, required parent structures for positive `structure_piece_near`, and colocation pairs sharing a spawn anchor. `any`, `not`, and upper-bound-only exclusions are never unsafely offloaded; non-offloadable predicates always remain on the exact CPU path.
 
-For long-term playthrough seeds, save witness coordinates with `check` and do one final confirmation in vanilla 26.2.
+For long-term playthrough seeds, save witness coordinates with `check` and do one final confirmation in the selected vanilla release.
 
 ## Testing
 
@@ -299,7 +324,11 @@ cargo test --offline --features rocm
 
 ## Extending Minecraft Versions
 
-The active version profile is centralized in `native/version.h`; Rust's reported version, GPU spawn algorithm, and concentric-ring stronghold parameters all read from it. Village data lives per version under `native/generated/`, and the Jigsaw query interface takes a version tag. To add a version, validate the corresponding Cubiomes version, explicitly select a compatible GPU capability profile, and generate compact metadata from a legally obtained client JAR:
+Register a release in `VERSIONS` in `native/version.c`. The first entry supplies the default. `mcseed_version_id_from_name` and `mcseed_version_at` provide the runtime ID and profile. Use `mcseed_context_create_for_version` for one immutable release per worker. Persist the public release name. Verify Cubiomes and GPU parity before enabling any new estimator.
+
+For modern villages, add the generated include and register its `McJigsawData` in `mcjigsaw_village_data` in `native/jigsaw.c`. The lookup uses the exact dataset name. For villages up to 1.13, register separate selectors and a generator in `village_provider` in `native/bridge.c`. The generator fills `village_buffer` and returns a piece count. The bridge handles parent scans, matching and reporting.
+
+To regenerate modern metadata from a legally obtained client JAR, use the extraction tool.
 
 ```bash
 python3 tools/extract_jigsaw.py \

@@ -16,9 +16,11 @@ esac
 
 cd "$project_root"
 
+# Use the same Java integer wrapping as build.rs for pre-1.18 biome layers.
 # Cubiomes intentionally stores ABI-compatible RNG callbacks behind generic function pointers.
 clang \
     -std=c11 \
+    -fwrapv \
     -O1 \
     -g \
     -Wall \
@@ -31,6 +33,8 @@ clang \
     -fno-sanitize=function \
     -I native \
     -I vendor/cubiomes \
+    native/version.c \
+    native/gpu/spawn_config.c \
     native/bridge.c \
     native/gpu/reference.c \
     native/jigsaw.c \

@@ -121,7 +121,7 @@ typedef struct McJigsawPiece {
 typedef int32_t (*McJigsawHeightFunction)(void *context, int32_t x, int32_t z);
 typedef struct McJigsawWorkspace McJigsawWorkspace;
 
-/** Return the checked-in village dataset for a version, or NULL if unavailable. */
+/** Look up an exact public release name. Missing datasets never fall back. */
 const McJigsawData *mcjigsaw_village_data(const char *version);
 
 /** Allocate reusable, thread-confined scratch storage for Jigsaw generation. */
@@ -129,6 +129,7 @@ McJigsawWorkspace *mcjigsaw_workspace_create(void);
 void mcjigsaw_workspace_destroy(McJigsawWorkspace *workspace);
 
 /**
+ * The dataset version selects the registered Overworld Y bounds.
  * Generate a village's Jigsaw pieces using the same legacy RNG and queue order
  * as Java Edition. The callback must return WORLD_SURFACE_WG's first free Y.
  *

@@ -258,7 +258,8 @@ static int mcseed_gpu_prepare_spawn_estimator(
     uint32_t inner_count;
     if (!spawn_config)
         return 1;
-    if (spawn_config->algorithm != MCSEED_GPU_SPAWN_MULTI_NOISE_ORIGIN_BIAS ||
+    if ((spawn_config->algorithm != MCSEED_GPU_SPAWN_MULTI_NOISE_ORIGIN_BIAS &&
+         spawn_config->algorithm != MCSEED_GPU_SPAWN_MULTI_NOISE_QUARTIC) ||
         spawn_config->noise_count != MCSEED_GPU_SPAWN_NOISE_COUNT ||
         spawn_config->perlin_count == 0 ||
         spawn_config->perlin_count > MCSEED_GPU_SPAWN_MAX_PERLINS ||

@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "gpu/abi.h"
+#include "version.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +31,7 @@ typedef struct McSeedPieceHit {
 } McSeedPieceHit;
 
 McSeedContext *mcseed_context_create(void);
+McSeedContext *mcseed_context_create_for_version(int32_t version_id);
 void mcseed_context_destroy(McSeedContext *context);
 void mcseed_context_set_seed(McSeedContext *context, uint64_t seed);
 
@@ -52,9 +54,9 @@ int32_t mcseed_estimated_spawn(McSeedContext *context, McSeedHit *spawn);
 /** Slow reference path used to verify optimized spawn estimation. */
 int32_t mcseed_estimated_spawn_reference(McSeedContext *context, McSeedHit *spawn);
 /** Return 1 and the strict estimate-to-final horizontal bound when available. */
-int32_t mcseed_spawn_refinement_radius(uint32_t *radius);
+int32_t mcseed_spawn_refinement_radius(int32_t version_id, uint32_t *radius);
 /** Return 1 and a strict origin-to-final-spawn horizontal bound when available. */
-int32_t mcseed_spawn_origin_radius(uint32_t *radius);
+int32_t mcseed_spawn_origin_radius(int32_t version_id, uint32_t *radius);
 
 /** Return the linked outer-island exit of the first post-dragon End gateway. */
 int32_t mcseed_first_end_gateway_exit(
@@ -62,33 +64,34 @@ int32_t mcseed_first_end_gateway_exit(
     McSeedHit *exit
 );
 /** Return 1 and the strict nominal-to-exact GPU gateway anchor bound. */
-int32_t mcseed_end_gateway_gpu_margin(uint32_t *radius);
+int32_t mcseed_end_gateway_gpu_margin(int32_t version_id, uint32_t *radius);
 
-int32_t mcseed_biome_count(void);
-const char *mcseed_biome_name_at(int32_t index);
-int32_t mcseed_biome_id_at(int32_t index);
-int32_t mcseed_biome_dimension_at(int32_t index);
-int32_t mcseed_biome_id_from_name(const char *name);
-const char *mcseed_biome_name_from_id(int32_t id);
+int32_t mcseed_biome_count(int32_t version_id);
+const char *mcseed_biome_name_at(int32_t version_id, int32_t index);
+int32_t mcseed_biome_id_at(int32_t version_id, int32_t index);
+int32_t mcseed_biome_dimension_at(int32_t version_id, int32_t index);
+int32_t mcseed_biome_id_from_name(int32_t version_id, const char *name);
+const char *mcseed_biome_name_from_id(int32_t version_id, int32_t id);
 
-int32_t mcseed_structure_count(void);
-const char *mcseed_structure_name_at(int32_t index);
-int32_t mcseed_structure_id_at(int32_t index);
-int32_t mcseed_structure_dimension_at(int32_t index);
-int32_t mcseed_structure_accuracy_at(int32_t index);
-int32_t mcseed_structure_id_from_name(const char *name);
+int32_t mcseed_structure_count(int32_t version_id);
+const char *mcseed_structure_name_at(int32_t version_id, int32_t index);
+int32_t mcseed_structure_id_at(int32_t version_id, int32_t index);
+int32_t mcseed_structure_dimension_at(int32_t version_id, int32_t index);
+int32_t mcseed_structure_accuracy_at(int32_t version_id, int32_t index);
+int32_t mcseed_structure_id_from_name(int32_t version_id, const char *name);
 /** Return 1 when the structure has a conservative GPU placement prefilter. */
 int32_t mcseed_structure_gpu_config(
+    int32_t version_id,
     int32_t structure_id,
     McSeedGpuStructureConfig *config
 );
 
-int32_t mcseed_piece_count(void);
-const char *mcseed_piece_name_at(int32_t index);
-int32_t mcseed_piece_structure_id_at(int32_t index);
-int32_t mcseed_piece_accuracy_at(int32_t index);
-int32_t mcseed_piece_is_group_at(int32_t index);
-int32_t mcseed_piece_selector_valid(int32_t structure_id, const char *name);
+int32_t mcseed_piece_count(int32_t version_id);
+const char *mcseed_piece_name_at(int32_t version_id, int32_t index);
+int32_t mcseed_piece_structure_id_at(int32_t version_id, int32_t index);
+int32_t mcseed_piece_accuracy_at(int32_t version_id, int32_t index);
+int32_t mcseed_piece_is_group_at(int32_t version_id, int32_t index);
+int32_t mcseed_piece_selector_valid(int32_t version_id, int32_t structure_id, const char *name);
 
 int32_t mcseed_find_biomes(
     McSeedContext *context,

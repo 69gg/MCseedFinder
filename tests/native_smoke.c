@@ -49,8 +49,9 @@ static void assert_btree262_indices_are_in_bounds(void)
     }
 }
 
-static void assert_gpu_placements_match_cubiomes(void)
+static void assert_gpu_placements_match_cubiomes(int32_t version_id)
 {
+    const McSeedVersion *version = mcseed_version_at(version_id);
     static const PlacementCase CASES[] = {
         {"pillager_outpost", Outpost},
         {"mansion", Mansion},
@@ -88,26 +89,32 @@ static void assert_gpu_placements_match_cubiomes(void)
     size_t case_index;
     size_t accelerated_count = 0;
     int32_t registry_index;
-    for (registry_index = 0; registry_index < mcseed_structure_count(); registry_index++) {
+    for (registry_index = 0; registry_index < mcseed_structure_count(version_id); registry_index++) {
         McSeedGpuStructureConfig config;
-        int32_t structure_id = mcseed_structure_id_at(registry_index);
+        int32_t structure_id = mcseed_structure_id_at(version_id, registry_index);
         assert(structure_id >= 0);
-        if (mcseed_structure_gpu_config(structure_id, &config) == 1 &&
+        if (mcseed_structure_gpu_config(version_id, structure_id, &config) == 1 &&
             config.kind != MCSEED_GPU_PLACEMENT_STRONGHOLD)
             accelerated_count++;
     }
-    assert(sizeof(CASES) / sizeof(CASES[0]) == accelerated_count);
+    size_t tested_count = 0;
 
     for (case_index = 0; case_index < sizeof(CASES) / sizeof(CASES[0]); case_index++) {
         const PlacementCase *placement_case = &CASES[case_index];
         McSeedGpuStructureConfig gpu_config;
         StructureConfig feature_config = {0};
-        int32_t structure_id = mcseed_structure_id_from_name(placement_case->name);
+        int32_t structure_id = mcseed_structure_id_from_name(version_id, placement_case->name);
         int saw_valid = 0;
         int saw_invalid = 0;
         size_t seed_index;
-        assert(structure_id >= 0);
-        assert(mcseed_structure_gpu_config(structure_id, &gpu_config) == 1);
+        if (structure_id < 0)
+            continue;
+        if (!mcseed_structure_gpu_config(version_id, structure_id, &gpu_config)) {
+            assert(version->mc < MC_1_18);
+            assert(placement_case->cubiomes_type == Fortress || placement_case->cubiomes_type == Bastion);
+            continue;
+        }
+        tested_count++;
         feature_config.salt = gpu_config.salt;
         feature_config.regionSize = (int8_t)gpu_config.region_size;
         feature_config.chunkRange = (int8_t)gpu_config.chunk_range;
@@ -138,7 +145,7 @@ static void assert_gpu_placements_match_cubiomes(void)
                     } else {
                         cubiomes_valid = getStructurePos(
                             placement_case->cubiomes_type,
-                            MCSEED_CUBIOMES_VERSION,
+                            version->mc,
                             SEEDS[seed_index],
                             region_x,
                             region_z,
@@ -163,10 +170,12 @@ static void assert_gpu_placements_match_cubiomes(void)
             (gpu_config.flags & MCSEED_GPU_PLACEMENT_END_DISTANCE) != 0)
             assert(saw_invalid);
     }
+    assert(tested_count == accelerated_count);
 }
 
-static void assert_first_end_gateway_anchor_is_conservative(void)
+static void assert_first_end_gateway_anchor_is_conservative(int32_t version_id)
 {
+    const McSeedVersion *version = mcseed_version_at(version_id);
     static const uint64_t SEEDS[] = {
         UINT64_C(0),
         UINT64_MAX,
@@ -177,14 +186,14 @@ static void assert_first_end_gateway_anchor_is_conservative(void)
         UINT64_C(0x0123456789abcdef),
         UINT64_C(0xfedcba9876543210),
     };
-    McSeedContext *context = mcseed_context_create();
+    McSeedContext *context = mcseed_context_create_for_version(version_id);
     Generator generator;
     uint32_t margin = 0;
     size_t seed_index;
     assert(context != NULL);
-    assert(mcseed_end_gateway_gpu_margin(&margin) == 1);
+    assert(mcseed_end_gateway_gpu_margin(version_id, &margin) == 1);
     assert(margin == MCSEED_END_GATEWAY_GPU_MARGIN);
-    setupGenerator(&generator, MCSEED_CUBIOMES_VERSION, 0);
+    setupGenerator(&generator, version->mc, 0);
 
     for (seed_index = 0; seed_index < sizeof(SEEDS) / sizeof(SEEDS[0]); seed_index++) {
         Pos gateways[MCSEED_END_GATEWAY_COUNT];
@@ -197,7 +206,7 @@ static void assert_first_end_gateway_anchor_is_conservative(void)
 
         applySeed(&generator, DIM_END, SEEDS[seed_index]);
         initSurfaceNoise(&surface_noise, DIM_END, SEEDS[seed_index]);
-        getFixedEndGateways(MCSEED_CUBIOMES_VERSION, SEEDS[seed_index], gateways);
+        getFixedEndGateways(version->mc, SEEDS[seed_index], gateways);
         expected = getLinkedGatewayPos(
             &generator.en,
             &surface_noise,
@@ -239,9 +248,9 @@ static void assert_end_gateway_ray_and_empty_island_regressions(void)
         Pos tentative;
         Pos chunk;
         Pos linked;
-        setEndSeed(&end_noise, MCSEED_CUBIOMES_VERSION, seed);
+        setEndSeed(&end_noise, MC_26_2, seed);
         initSurfaceNoise(&surface_noise, DIM_END, seed);
-        getFixedEndGateways(MCSEED_CUBIOMES_VERSION, seed, gateways);
+        getFixedEndGateways(MC_26_2, seed, gateways);
         assert(gateways[0].x == CASES[case_index].source.x);
         assert(gateways[0].z == CASES[case_index].source.z);
         chunk = getLinkedGatewayChunk(
@@ -303,10 +312,10 @@ static uint64_t brute_force_strongholds(
     StrongholdIter iterator;
     uint64_t found = 0;
     int index;
-    setupGenerator(&generator, MCSEED_CUBIOMES_VERSION, 0);
+    setupGenerator(&generator, MC_26_2, 0);
     applySeed(&generator, DIM_OVERWORLD, seed);
-    initFirstStronghold(&iterator, MCSEED_CUBIOMES_VERSION, seed);
-    for (index = 0; index < MCSEED_STRONGHOLD_COUNT; index++) {
+    initFirstStronghold(&iterator, MC_26_2, seed);
+    for (index = 0; index < MCSEED_MAX_STRONGHOLDS; index++) {
         if (nextStronghold(&iterator, &generator) <= 0)
             break;
         if (!test_within_radius(
@@ -343,8 +352,8 @@ static void assert_pruned_stronghold_scan_matches_brute_force(int32_t stronghold
     size_t case_index;
     assert(context != NULL);
     for (case_index = 0; case_index < sizeof(CASES) / sizeof(CASES[0]); case_index++) {
-        McSeedHit expected[MCSEED_STRONGHOLD_COUNT] = {{0}};
-        McSeedHit actual[MCSEED_STRONGHOLD_COUNT] = {{0}};
+        McSeedHit expected[MCSEED_MAX_STRONGHOLDS] = {{0}};
+        McSeedHit actual[MCSEED_MAX_STRONGHOLDS] = {{0}};
         uint64_t expected_count = brute_force_strongholds(
             (uint64_t)CASES[case_index].seed,
             CASES[case_index].anchor_x,
@@ -364,7 +373,7 @@ static void assert_pruned_stronghold_scan_matches_brute_force(int32_t stronghold
             CASES[case_index].radius,
             UINT64_MAX,
             actual,
-            MCSEED_STRONGHOLD_COUNT,
+            MCSEED_MAX_STRONGHOLDS,
             &actual_count,
             &limit_reached
         ) == 0);
@@ -387,7 +396,7 @@ static void assert_village_centers_match_cubiomes_variant(void)
         snowy_tundra,
         taiga,
     };
-    const McJigsawData *data = mcjigsaw_village_data(MCSEED_VERSION_NAME);
+    const McJigsawData *data = mcjigsaw_village_data("26.2");
     McJigsawWorkspace *workspace = mcjigsaw_workspace_create();
     McJigsawPiece pieces[MCJIGSAW_PIECE_CAPACITY];
     int style;
@@ -406,7 +415,7 @@ static void assert_village_centers_match_cubiomes_variant(void)
             assert(getVariant(
                 &variant,
                 Village,
-                MCSEED_CUBIOMES_VERSION,
+                MC_26_2,
                 seed,
                 x,
                 z,
@@ -437,8 +446,85 @@ static void assert_village_centers_match_cubiomes_variant(void)
     mcjigsaw_workspace_destroy(workspace);
 }
 
+static void assert_version_worldgen(int32_t version_id)
+{
+    const McSeedVersion *version = mcseed_version_at(version_id);
+    McSeedContext *context = mcseed_context_create_for_version(version_id);
+    McSeedGpuSpawnConfig spawn_config;
+    McSeedGpuStructureConfig config;
+    McSeedHit spawn, hit;
+    McSeedPieceHit portal, room;
+    Generator generator;
+    int32_t biome, limited;
+    uint64_t found;
+    uint32_t radius;
+    const char *selector = "portal_room";
+    const int32_t stronghold = mcseed_structure_id_from_name(version_id, "stronghold");
+    const int32_t village = mcseed_structure_id_from_name(version_id, "village");
+
+    assert(context && version && stronghold > 0 && village > 0);
+    assert(mcseed_version_id_from_name(version->name) == version_id);
+    assert(mcseed_gpu_spawn_config(version_id, &spawn_config) == (version->mc >= MC_1_18));
+    assert(spawn_config.algorithm == (uint32_t)version->gpu_spawn_algorithm);
+    assert(mcseed_spawn_refinement_radius(version_id, &radius) == (version->mc >= MC_1_18));
+    assert(mcseed_spawn_origin_radius(version_id, &radius) == (version->mc >= MC_1_18));
+    assert(mcseed_structure_gpu_config(version_id, stronghold, &config) == version->gpu_stronghold);
+    assert(mcseed_end_gateway_gpu_margin(version_id, &radius) == version->gpu_end_gateway);
+    assert((mcseed_structure_id_from_name(version_id, "nether_fossil") > 0) ==
+           (version->mc >= MC_1_16_1));
+    assert((mcseed_structure_id_from_name(version_id, "minecraft:ocean_monument") > 0) ==
+           (version->mc >= MC_1_8));
+    assert(mcseed_piece_selector_valid(version_id, village, "blacksmith") ==
+           (mcjigsaw_village_data(version->name) != NULL));
+    setupGenerator(&generator, version->mc, 0);
+    for (int seed = -1; seed <= 1; seed++) {
+        mcseed_context_set_seed(context, seed);
+        applySeed(&generator, DIM_OVERWORLD, seed);
+        Pos estimate = estimateSpawn(&generator, NULL);
+        assert(mcseed_estimated_spawn(context, &hit) == 0);
+        assert(hit.x == estimate.x && hit.z == estimate.z);
+        Pos expected = getSpawn(&generator);
+        assert(mcseed_spawn(context, &spawn, &biome) == 0);
+        assert(spawn.x == expected.x && spawn.z == expected.z);
+        assert(spawn.y >= version->y_min && spawn.y <= version->y_max);
+        assert(biome == getBiomeAt(&generator, 1, spawn.x, spawn.y, spawn.z));
+        assert(mcseed_biome_name_from_id(version_id, biome));
+        int target = getBiomeAt(&generator, 4, spawn.x >> 2, spawn.y >> 2, spawn.z >> 2);
+        assert(mcseed_find_biomes(context, DIM_OVERWORLD, &target, 1, spawn.x, spawn.z,
+            0, spawn.y, spawn.y, 1, &hit, 1, &found, &limited) == 0);
+        assert(found == 1 && hit.id == target && hit.y == spawn.y);
+    }
+    if (!version->end_gateway)
+        assert(mcseed_first_end_gateway_exit(context, &hit) < 0);
+    if (version->mc < MC_1_18)
+        assert(mcseed_spawn_from_estimate(context, 0, 0, &spawn, &biome) < 0);
+
+    mcseed_context_set_seed(context, 0);
+    assert(mcseed_nearest_stronghold_portal(context, 0, 0, &portal) == 0);
+    assert(portal.eye_mask >= 0 && portal.eye_mask <= 0xfff);
+    assert(mcseed_find_structure_pieces(context, stronghold, &selector, 1,
+        portal.parent_x, portal.parent_z, 0, 1, &room, 1, &found, &limited) == 0);
+    assert(found == 1 && room.eye_mask == portal.eye_mask);
+    assert(room.x == portal.x && room.z == portal.z);
+    if (version->mc < MC_1_18) {
+        assert(mcseed_find_structure(context, stronghold, 0, 0, 30000, UINT64_MAX,
+            NULL, 0, &found, &limited) == 0);
+        assert(found == (uint64_t)version->stronghold_count);
+        static const char *const families[] = {"fortress", "village", "desert_pyramid", "mineshaft"};
+        for (size_t i = 0; i < sizeof(families) / sizeof(*families); i++) {
+            int id = mcseed_structure_id_from_name(version_id, families[i]);
+            assert(id > 0);
+            assert(mcseed_find_structure(context, id, 0, 0, 8192, 1,
+                &hit, 1, &found, &limited) == 0);
+            assert(found == 1 && hit.id == id);
+        }
+    }
+    mcseed_context_destroy(context);
+}
+
 int main(void)
 {
+    const int32_t version_id = mcseed_default_version_id();
     McSeedContext *context;
     McSeedContext *direct_spawn_context;
     McSeedHit spawn;
@@ -457,20 +543,35 @@ int main(void)
     uint32_t spawn_origin_radius;
 
     assert_btree262_indices_are_in_bounds();
-    assert_gpu_placements_match_cubiomes();
-    assert_first_end_gateway_anchor_is_conservative();
+    assert(mcseed_version_count() == 12);
+    assert(strcmp(mcseed_version_at(version_id)->name, "26.2") == 0);
+    int32_t early = mcseed_version_id_from_name("1.20.1");
+    int32_t late = mcseed_version_id_from_name("1.20.6");
+    assert(early != late);
+    assert(mcseed_version_at(early)->mc == MC_1_20_6);
+    assert(mcseed_version_at(late)->mc == MC_1_20_6);
+    assert(!mcjigsaw_village_data("unknown"));
+    assert(mcseed_context_create_for_version(-1) == NULL);
+    assert(mcseed_version_at(mcseed_version_count()) == NULL);
+    assert(mcseed_version_id_from_name("missing") < 0);
+    for (int32_t id = 0; id < mcseed_version_count(); id++) {
+        assert_version_worldgen(id);
+        assert_gpu_placements_match_cubiomes(id);
+        if (mcseed_version_at(id)->end_gateway)
+            assert_first_end_gateway_anchor_is_conservative(id);
+    }
     assert_end_gateway_ray_and_empty_island_regressions();
     assert_village_centers_match_cubiomes_variant();
-    assert(mcseed_biome_count() > 50);
-    assert(mcseed_structure_count() == 22);
-    assert(mcseed_piece_count() > 500);
-    assert(mcseed_biome_id_from_name("sulfur_caves") >= 0);
-    forest_id = mcseed_biome_id_from_name("forest");
-    village_id = mcseed_structure_id_from_name("village");
-    shipwreck_id = mcseed_structure_id_from_name("shipwreck");
-    stronghold_id = mcseed_structure_id_from_name("stronghold");
-    treasure_id = mcseed_structure_id_from_name("buried_treasure");
-    fossil_id = mcseed_structure_id_from_name("nether_fossil");
+    assert(mcseed_biome_count(version_id) > 50);
+    assert(mcseed_structure_count(version_id) == 22);
+    assert(mcseed_piece_count(version_id) > 500);
+    assert(mcseed_biome_id_from_name(version_id, "sulfur_caves") >= 0);
+    forest_id = mcseed_biome_id_from_name(version_id, "forest");
+    village_id = mcseed_structure_id_from_name(version_id, "village");
+    shipwreck_id = mcseed_structure_id_from_name(version_id, "shipwreck");
+    stronghold_id = mcseed_structure_id_from_name(version_id, "stronghold");
+    treasure_id = mcseed_structure_id_from_name(version_id, "buried_treasure");
+    fossil_id = mcseed_structure_id_from_name(version_id, "nether_fossil");
     assert(forest_id >= 0);
     assert(village_id >= 0);
     assert(shipwreck_id >= 0);
@@ -478,10 +579,10 @@ int main(void)
     assert(treasure_id >= 0);
     assert(fossil_id >= 0);
     assert_pruned_stronghold_scan_matches_brute_force(stronghold_id);
-    assert(mcseed_piece_selector_valid(village_id, "blacksmith"));
-    assert(mcseed_piece_selector_valid(village_id, "village/plains/houses/plains_weaponsmith_1"));
-    assert(mcseed_piece_selector_valid(shipwreck_id, "full"));
-    assert(mcseed_piece_selector_valid(treasure_id, "buried_treasure/chest"));
+    assert(mcseed_piece_selector_valid(version_id, village_id, "blacksmith"));
+    assert(mcseed_piece_selector_valid(version_id, village_id, "village/plains/houses/plains_weaponsmith_1"));
+    assert(mcseed_piece_selector_valid(version_id, shipwreck_id, "full"));
+    assert(mcseed_piece_selector_valid(version_id, treasure_id, "buried_treasure/chest"));
 
     context = mcseed_context_create();
     assert(context != NULL);
@@ -500,9 +601,9 @@ int main(void)
         assert(mcseed_estimated_spawn(context, &estimated) == 0);
         assert(estimated.x == reference_estimated.x &&
             estimated.z == reference_estimated.z);
-        assert(mcseed_spawn_refinement_radius(&spawn_refinement_radius) == 1);
+        assert(mcseed_spawn_refinement_radius(version_id, &spawn_refinement_radius) == 1);
         assert(spawn_refinement_radius == 125);
-        assert(mcseed_spawn_origin_radius(&spawn_origin_radius) == 1);
+        assert(mcseed_spawn_origin_radius(version_id, &spawn_origin_radius) == 1);
         assert(spawn_origin_radius == 2697);
         assert(mcseed_spawn(context, &spawn, &biome_id) == 0);
         dx = (int64_t)spawn.x - estimated.x;
@@ -541,7 +642,7 @@ int main(void)
         McSeedGpuPredicate predicate = {0, 1, 1024, MCSEED_GPU_ANCHOR_SPAWN, 0, 0, 1};
         McSeedGpuCandidate candidate = {0, spawn.x, spawn.z};
         uint8_t placement_match = 0;
-        assert(mcseed_structure_gpu_config(village_id, &config) == 1);
+        assert(mcseed_structure_gpu_config(version_id, village_id, &config) == 1);
         mcseed_gpu_reference_filter(
             &candidate, 1, &config, 1, &predicate, 1, &placement_match
         );

@@ -16,12 +16,13 @@ use serde_json::json;
 
 use crate::accelerator::{AcceleratorKind, SearchAccelerator};
 use crate::cli::{Cli, Command, FilterArgs, ListKind};
-use crate::config::{CompiledFilter, FileConfig, conditions_from_flags, load_file};
+use crate::config::{CompiledFilter, SearchFileConfig, conditions_from_flags, load_file};
 use crate::engine::{
     DEFAULT_BATCH_SIZE, DEFAULT_END, DEFAULT_RESULTS, DEFAULT_START, FULL_SEED_SPACE, SearchMode,
     SearchSettings, default_thread_count, evaluate_seed, generate_random_search_seed, search,
 };
 use crate::i18n::tr;
+use crate::native::Version;
 
 fn main() -> ExitCode {
     let initial_language = i18n::detect_initial_language();
@@ -45,7 +46,7 @@ fn run(initial_language: i18n::Language) -> Result<bool> {
 
     match cli.command {
         Command::Find(arguments) => {
-            let (file, filter) = load_filter(&arguments.filters)?;
+            let (file, filter) = load_filter(&arguments.filters, cli.mc_version.as_deref())?;
             let settings = search_settings(&arguments, &file)?;
             let accelerator =
                 SearchAccelerator::prepare(settings.accelerator, settings.gpu_device, &filter)?;
@@ -58,34 +59,49 @@ fn run(initial_language: i18n::Language) -> Result<bool> {
             Ok(!outcome.reports.is_empty())
         }
         Command::Check(arguments) => {
-            let (_, filter) = load_filter(&arguments.filters)?;
+            let (_, filter) = load_filter(&arguments.filters, cli.mc_version.as_deref())?;
             let report = evaluate_seed(arguments.seed, &filter)?;
             output::write_seed(&report, arguments.format)?;
             Ok(report.matched)
         }
         Command::List(arguments) => {
+            let version = cli
+                .mc_version
+                .as_deref()
+                .map(Version::resolve)
+                .transpose()?
+                .unwrap_or_default();
             match arguments.kind {
+                ListKind::Versions => {
+                    reject_piece_list_filter(arguments.structure.as_deref())?;
+                    output::write_versions(arguments.json)?;
+                }
                 ListKind::Biomes => {
                     reject_piece_list_filter(arguments.structure.as_deref())?;
-                    list_biomes(arguments.json)?;
+                    list_biomes(version, arguments.json)?;
                 }
                 ListKind::Structures => {
                     reject_piece_list_filter(arguments.structure.as_deref())?;
-                    list_structures(arguments.json)?;
+                    list_structures(version, arguments.json)?;
                 }
-                ListKind::Pieces => list_pieces(arguments.json, arguments.structure.as_deref())?,
+                ListKind::Pieces => {
+                    list_pieces(version, arguments.json, arguments.structure.as_deref())?
+                }
             }
             Ok(true)
         }
     }
 }
 
-fn search_settings(arguments: &crate::cli::FindArgs, file: &FileConfig) -> Result<SearchSettings> {
-    let random = arguments.random || file.search.random.unwrap_or(false);
-    let configured_start = arguments.start.or(file.search.start);
-    let configured_end = arguments.end.or(file.search.end);
-    let configured_random_seed = arguments.random_seed.or(file.search.random_seed);
-    let configured_max_attempts = arguments.max_attempts.or(file.search.max_attempts);
+fn search_settings(
+    arguments: &crate::cli::FindArgs,
+    file: &SearchFileConfig,
+) -> Result<SearchSettings> {
+    let random = arguments.random || file.random.unwrap_or(false);
+    let configured_start = arguments.start.or(file.start);
+    let configured_end = arguments.end.or(file.end);
+    let configured_random_seed = arguments.random_seed.or(file.random_seed);
+    let configured_max_attempts = arguments.max_attempts.or(file.max_attempts);
 
     let mode = if random {
         if arguments.start.is_some() || arguments.end.is_some() {
@@ -97,7 +113,7 @@ fn search_settings(arguments: &crate::cli::FindArgs, file: &FileConfig) -> Resul
                 )
             );
         }
-        if !arguments.random && (file.search.start.is_some() || file.search.end.is_some()) {
+        if !arguments.random && (file.start.is_some() || file.end.is_some()) {
             bail!(
                 "{}",
                 tr(
@@ -130,29 +146,33 @@ fn search_settings(arguments: &crate::cli::FindArgs, file: &FileConfig) -> Resul
         mode,
         results: arguments
             .results
-            .or(file.search.results)
+            .or(file.results)
             .unwrap_or(DEFAULT_RESULTS),
         threads: arguments
             .threads
-            .or(file.search.threads)
+            .or(file.threads)
             .unwrap_or_else(default_thread_count),
         batch_size: arguments
             .batch_size
-            .or(file.search.batch_size)
+            .or(file.batch_size)
             .unwrap_or(DEFAULT_BATCH_SIZE),
         accelerator: arguments
             .accelerator
-            .or(file.search.accelerator)
+            .or(file.accelerator)
             .unwrap_or(AcceleratorKind::Auto),
-        gpu_device: arguments.gpu_device.or(file.search.gpu_device),
+        gpu_device: arguments.gpu_device.or(file.gpu_device),
         progress: arguments.progress,
     };
     settings.validate()?;
     Ok(settings)
 }
 
-fn load_filter(arguments: &FilterArgs) -> Result<(FileConfig, CompiledFilter)> {
+fn load_filter(
+    arguments: &FilterArgs,
+    mc_version: Option<&str>,
+) -> Result<(SearchFileConfig, CompiledFilter)> {
     let mut file = load_file(arguments.config.as_deref())?;
+    let version = Version::resolve(mc_version.unwrap_or(&file.version))?;
     file.conditions.extend(conditions_from_flags(
         &arguments.spawn_biome,
         &arguments.biome_near,
@@ -160,12 +180,12 @@ fn load_filter(arguments: &FilterArgs) -> Result<(FileConfig, CompiledFilter)> {
         &arguments.piece_near,
         &arguments.stronghold_eyes,
     )?);
-    let filter = CompiledFilter::compile(file.conditions.clone())?;
-    Ok((file, filter))
+    let filter = CompiledFilter::compile(version, file.conditions)?;
+    Ok((file.search, filter))
 }
 
-fn list_biomes(as_json: bool) -> Result<()> {
-    let mut entries = native::biomes()?;
+fn list_biomes(version: Version, as_json: bool) -> Result<()> {
+    let mut entries = native::biomes(version)?;
     entries.sort_by(|left, right| {
         left.dimension
             .as_raw()
@@ -192,8 +212,8 @@ fn list_biomes(as_json: bool) -> Result<()> {
     Ok(())
 }
 
-fn list_structures(as_json: bool) -> Result<()> {
-    let mut entries = native::structures()?;
+fn list_structures(version: Version, as_json: bool) -> Result<()> {
+    let mut entries = native::structures(version)?;
     entries.sort_by(|left, right| {
         left.dimension
             .as_raw()
@@ -238,10 +258,12 @@ fn reject_piece_list_filter(structure: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn list_pieces(as_json: bool, structure: Option<&str>) -> Result<()> {
-    let selected_structure = structure.map(native::structure_by_name).transpose()?;
-    let structures = native::structures()?;
-    let mut entries = native::pieces()?;
+fn list_pieces(version: Version, as_json: bool, structure: Option<&str>) -> Result<()> {
+    let selected_structure = structure
+        .map(|name| native::structure_by_name(version, name))
+        .transpose()?;
+    let structures = native::structures(version)?;
+    let mut entries = native::pieces(version)?;
     if let Some(parent) = &selected_structure {
         entries.retain(|entry| entry.structure_id == parent.id);
     }

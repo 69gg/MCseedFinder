@@ -1,7 +1,6 @@
 #include "bridge.h"
 
 #include "jigsaw.h"
-#include "version.h"
 
 #include "biomes.h"
 #include "features/stronghold.h"
@@ -100,7 +99,7 @@ static const McSeedStructureInfo STRUCTURES[] = {
 #define MCSEED_PIECE(structure, accuracy, group, piece_name) \
     {structure, accuracy, group, piece_name}
 
-static const McSeedPieceInfo STATIC_PIECES[] = {
+static const McSeedPieceInfo JIGSAW_GROUPS[] = {
     /* Village groups. Exact village template names come from generated data. */
     MCSEED_PIECE(MCSEED_ID_VILLAGE, MCSEED_PIECE_APPROXIMATE_TERRAIN, 1, "blacksmith"),
     MCSEED_PIECE(MCSEED_ID_VILLAGE, MCSEED_PIECE_APPROXIMATE_TERRAIN, 1, "smith"),
@@ -137,7 +136,9 @@ static const McSeedPieceInfo STATIC_PIECES[] = {
     MCSEED_PIECE(MCSEED_ID_VILLAGE, MCSEED_PIECE_APPROXIMATE_TERRAIN, 1, "decor"),
     MCSEED_PIECE(MCSEED_ID_VILLAGE, MCSEED_PIECE_APPROXIMATE_TERRAIN, 1, "feature"),
     MCSEED_PIECE(MCSEED_ID_VILLAGE, MCSEED_PIECE_APPROXIMATE_TERRAIN, 1, "zombie"),
+};
 
+static const McSeedPieceInfo STATIC_PIECES[] = {
     MCSEED_PIECE(MCSEED_ID_DESERT_PYRAMID, MCSEED_PIECE_EXACT, 0, "desert_pyramid/main"),
     MCSEED_PIECE(MCSEED_ID_IGLOO, MCSEED_PIECE_EXACT, 0, "igloo/top"),
     MCSEED_PIECE(MCSEED_ID_IGLOO, MCSEED_PIECE_EXACT, 0, "igloo/middle"),
@@ -268,7 +269,19 @@ static const McSeedPieceInfo STATIC_PIECES[] = {
 
 #undef MCSEED_PIECE
 
+/* Village providers supply their own selectors and fill the context's
+ * village_buffer. The bridge owns filtering, limits and hit reporting. */
+typedef struct McSeedVillageProvider {
+    const McSeedPieceInfo *selectors;
+    size_t selector_count;
+    const McJigsawData *jigsaw;
+    int32_t (*generate)(McSeedContext *context, Pos parent, int biome);
+} McSeedVillageProvider;
+
 struct McSeedContext {
+    McSeedVillageProvider village;
+    int32_t version_id;
+    const McSeedVersion *version;
     Generator overworld;
     Generator nether;
     Generator end;
@@ -284,7 +297,7 @@ struct McSeedContext {
     int32_t spawn_y;
     int32_t spawn_biome;
     Piece *piece_buffer;
-    McJigsawPiece *jigsaw_buffer;
+    McJigsawPiece *village_buffer;
     McJigsawWorkspace *jigsaw_workspace;
     SpawnSearchWorkspace *spawn_search_workspace;
     TerrainNoise terrain;
@@ -380,11 +393,47 @@ static Generator *generator_for_dimension(McSeedContext *context, int32_t dimens
     return generator;
 }
 
-static const McSeedStructureInfo *structure_by_id(int32_t id)
+static int structure_available(const McSeedVersion *version, const McSeedStructureInfo *info)
+{
+    StructureConfig config;
+    if (!version)
+        return 0;
+    switch (info->cubiomes_type) {
+    case Stronghold:
+    case Mineshaft:
+        return 1;
+    case MCSEED_STRUCTURE_NETHER_FOSSIL:
+        return version->mc >= MC_1_16_1;
+    default:
+        return getStructureConfig(info->cubiomes_type, version->mc, &config);
+    }
+}
+
+static int32_t generate_jigsaw_village(McSeedContext *context, Pos parent, int biome);
+
+static McSeedVillageProvider village_provider(const McSeedVersion *version)
+{
+    McSeedVillageProvider provider = {0};
+    if (!version)
+        return provider;
+    if (version->mc <= MC_1_13) {
+        /* Register legacy selectors and generator here, without Jigsaw data. */
+        return provider;
+    }
+    provider.jigsaw = mcjigsaw_village_data(version->name);
+    if (provider.jigsaw) {
+        provider.selectors = JIGSAW_GROUPS;
+        provider.selector_count = sizeof(JIGSAW_GROUPS) / sizeof(*JIGSAW_GROUPS);
+        provider.generate = generate_jigsaw_village;
+    }
+    return provider;
+}
+
+static const McSeedStructureInfo *structure_by_id(const McSeedVersion *version, int32_t id)
 {
     size_t index;
     for (index = 0; index < STRUCTURE_COUNT; index++) {
-        if (STRUCTURES[index].id == id)
+        if (STRUCTURES[index].id == id && structure_available(version, &STRUCTURES[index]))
             return &STRUCTURES[index];
     }
     return NULL;
@@ -406,36 +455,44 @@ static int name_is(const char *name, const char *canonical)
 
 McSeedContext *mcseed_context_create(void)
 {
+    return mcseed_context_create_for_version(mcseed_default_version_id());
+}
+
+McSeedContext *mcseed_context_create_for_version(int32_t version_id)
+{
+    const McSeedVersion *version = mcseed_version_at(version_id);
+    if (!version)
+        return NULL;
     McSeedContext *context = (McSeedContext *)calloc(1, sizeof(*context));
     if (!context)
         return NULL;
+    context->version_id = version_id;
+    context->version = version;
     context->piece_buffer = (Piece *)calloc(
         MCSEED_PIECE_BUFFER_CAPACITY,
         sizeof(*context->piece_buffer)
     );
-    context->jigsaw_buffer = (McJigsawPiece *)calloc(
-        MCSEED_JIGSAW_BUFFER_CAPACITY,
-        sizeof(*context->jigsaw_buffer)
-    );
-    context->jigsaw_workspace = mcjigsaw_workspace_create();
-    context->spawn_search_workspace = createSpawnSearchWorkspace();
-    if (!context->piece_buffer || !context->jigsaw_buffer ||
-        !context->jigsaw_workspace || !context->spawn_search_workspace) {
-        free(context->piece_buffer);
-        free(context->jigsaw_buffer);
-        mcjigsaw_workspace_destroy(context->jigsaw_workspace);
-        freeSpawnSearchWorkspace(context->spawn_search_workspace);
-        free(context);
+    context->village = village_provider(version);
+    if (context->village.generate)
+        context->village_buffer = calloc(
+            MCSEED_JIGSAW_BUFFER_CAPACITY, sizeof(*context->village_buffer)
+        );
+    if (context->village.jigsaw) {
+        context->jigsaw_workspace = mcjigsaw_workspace_create();
+        context->terrain_setup = (uint8_t)setupTerrainNoise(&context->terrain, version->mc, 0);
+    }
+    if (version->mc >= MC_1_18)
+        context->spawn_search_workspace = createSpawnSearchWorkspace();
+    if (!context->piece_buffer ||
+        (context->village.generate && !context->village_buffer) ||
+        (context->village.jigsaw && !context->jigsaw_workspace) ||
+        (version->mc >= MC_1_18 && !context->spawn_search_workspace)) {
+        mcseed_context_destroy(context);
         return NULL;
     }
-    setupGenerator(&context->overworld, MCSEED_CUBIOMES_VERSION, 0);
-    setupGenerator(&context->nether, MCSEED_CUBIOMES_VERSION, 0);
-    setupGenerator(&context->end, MCSEED_CUBIOMES_VERSION, 0);
-    context->terrain_setup = (uint8_t)setupTerrainNoise(
-        &context->terrain,
-        MCSEED_CUBIOMES_VERSION,
-        0
-    );
+    setupGenerator(&context->overworld, version->mc, 0);
+    setupGenerator(&context->nether, version->mc, 0);
+    setupGenerator(&context->end, version->mc, 0);
     return context;
 }
 
@@ -444,7 +501,7 @@ void mcseed_context_destroy(McSeedContext *context)
     if (!context)
         return;
     free(context->piece_buffer);
-    free(context->jigsaw_buffer);
+    free(context->village_buffer);
     mcjigsaw_workspace_destroy(context->jigsaw_workspace);
     freeSpawnSearchWorkspace(context->spawn_search_workspace);
     free(context);
@@ -511,6 +568,10 @@ int32_t mcseed_spawn(McSeedContext *context, McSeedHit *spawn, int32_t *biome_id
             ) != 0)
             height = 64.0f;
         context->spawn_y = (int32_t)lroundf(height);
+        if (generator->mc < MC_1_18)
+            context->spawn_y = (int32_t)clamp_i64(
+                context->spawn_y, context->version->y_min, context->version->y_max
+            );
         biome = getBiomeAt(
             generator,
             1,
@@ -542,7 +603,7 @@ int32_t mcseed_spawn_from_estimate(
 {
     if (!context || !spawn || !biome_id)
         return -1;
-    if (MCSEED_CUBIOMES_VERSION < MC_1_18)
+    if (context->version->mc < MC_1_18)
         return -2;
     context->estimated_spawn.x = estimate_x;
     context->estimated_spawn.z = estimate_z;
@@ -585,14 +646,15 @@ int32_t mcseed_estimated_spawn_reference(McSeedContext *context, McSeedHit *spaw
     return 0;
 }
 
-int32_t mcseed_spawn_refinement_radius(uint32_t *radius)
+int32_t mcseed_spawn_refinement_radius(int32_t version_id, uint32_t *radius)
 {
+    const McSeedVersion *version = mcseed_version_at(version_id);
     uint32_t axis_bound;
     uint32_t squared_bound;
     uint32_t horizontal_bound = 0;
-    if (!radius)
+    if (!version || !radius)
         return -1;
-    if (MCSEED_CUBIOMES_VERSION < MC_1_18)
+    if (version->mc < MC_1_18)
         return 0;
 
     /*
@@ -608,17 +670,18 @@ int32_t mcseed_spawn_refinement_radius(uint32_t *radius)
     return 1;
 }
 
-int32_t mcseed_spawn_origin_radius(uint32_t *radius)
+int32_t mcseed_spawn_origin_radius(int32_t version_id, uint32_t *radius)
 {
+    const McSeedVersion *version = mcseed_version_at(version_id);
     uint32_t refinement_radius;
     int estimate_radius;
     int32_t status;
-    if (!radius)
+    if (!version || !radius)
         return -1;
-    estimate_radius = getSpawnEstimateOriginRadius(MCSEED_CUBIOMES_VERSION);
+    estimate_radius = getSpawnEstimateOriginRadius(version->mc);
     if (estimate_radius <= 0)
         return 0;
-    status = mcseed_spawn_refinement_radius(&refinement_radius);
+    status = mcseed_spawn_refinement_radius(version_id, &refinement_radius);
     if (status != 1)
         return status;
     if ((uint32_t)estimate_radius > UINT32_MAX - refinement_radius)
@@ -633,7 +696,7 @@ int32_t mcseed_first_end_gateway_exit(
 )
 {
     Generator *generator;
-    if (!context || !exit)
+    if (!context || !exit || !context->version->end_gateway)
         return -1;
     generator = generator_for_dimension(context, DIM_END);
     if (!generator)
@@ -643,7 +706,7 @@ int32_t mcseed_first_end_gateway_exit(
         Pos gateways[MCSEED_END_GATEWAY_COUNT];
         SurfaceNoise surface_noise;
         getFixedEndGateways(
-            MCSEED_CUBIOMES_VERSION,
+            context->version->mc,
             context->seed,
             gateways
         );
@@ -664,183 +727,178 @@ int32_t mcseed_first_end_gateway_exit(
     return 0;
 }
 
-int32_t mcseed_end_gateway_gpu_margin(uint32_t *radius)
+int32_t mcseed_end_gateway_gpu_margin(int32_t version_id, uint32_t *radius)
 {
-    if (!radius)
+    const McSeedVersion *version = mcseed_version_at(version_id);
+    if (!version || !radius)
         return -1;
-#if MCSEED_GPU_END_GATEWAY_ALGORITHM == 1
+    if (!version->gpu_end_gateway)
+        return 0;
     *radius = MCSEED_END_GATEWAY_GPU_MARGIN;
     return 1;
-#else
-    return 0;
-#endif
 }
 
-int32_t mcseed_biome_count(void)
+const char *mcseed_biome_name_from_id(int32_t version_id, int32_t id)
 {
-    int32_t id;
+    const McSeedVersion *version = mcseed_version_at(version_id);
+    if (!version || !biomeExists(version->mc, id))
+        return NULL;
+    return biome2str(version->mc, id);
+}
+
+int32_t mcseed_biome_count(int32_t version_id)
+{
     int32_t count = 0;
-    for (id = 0; id <= UINT8_MAX; id++) {
-        if (biomeExists(MCSEED_CUBIOMES_VERSION, id) &&
-            biome2str(MCSEED_CUBIOMES_VERSION, id))
+    for (int32_t id = 0; id <= UINT8_MAX; id++) {
+        if (mcseed_biome_name_from_id(version_id, id))
             count++;
     }
     return count;
 }
 
-static int32_t biome_id_for_index(int32_t index)
+int32_t mcseed_biome_id_at(int32_t version_id, int32_t index)
 {
-    int32_t id;
-    int32_t current = 0;
     if (index < 0)
         return none;
-    for (id = 0; id <= UINT8_MAX; id++) {
-        if (!biomeExists(MCSEED_CUBIOMES_VERSION, id) ||
-            !biome2str(MCSEED_CUBIOMES_VERSION, id))
-            continue;
-        if (current == index)
+    for (int32_t id = 0; id <= UINT8_MAX; id++) {
+        if (mcseed_biome_name_from_id(version_id, id) && index-- == 0)
             return id;
-        current++;
     }
     return none;
 }
 
-const char *mcseed_biome_name_at(int32_t index)
+const char *mcseed_biome_name_at(int32_t version_id, int32_t index)
 {
-    int32_t id = biome_id_for_index(index);
-    return id == none ? NULL : biome2str(MCSEED_CUBIOMES_VERSION, id);
+    return mcseed_biome_name_from_id(version_id, mcseed_biome_id_at(version_id, index));
 }
 
-int32_t mcseed_biome_id_at(int32_t index)
+int32_t mcseed_biome_dimension_at(int32_t version_id, int32_t index)
 {
-    return biome_id_for_index(index);
-}
-
-int32_t mcseed_biome_dimension_at(int32_t index)
-{
-    int32_t id = biome_id_for_index(index);
+    int32_t id = mcseed_biome_id_at(version_id, index);
     return id == none ? DIM_UNDEF : getDimension(id);
 }
 
-int32_t mcseed_biome_id_from_name(const char *name)
+int32_t mcseed_biome_id_from_name(int32_t version_id, const char *name)
 {
-    int32_t id;
     name = without_namespace(name);
     if (!name)
         return none;
-    for (id = 0; id <= UINT8_MAX; id++) {
-        const char *candidate;
-        if (!biomeExists(MCSEED_CUBIOMES_VERSION, id))
-            continue;
-        candidate = biome2str(MCSEED_CUBIOMES_VERSION, id);
+    for (int32_t id = 0; id <= UINT8_MAX; id++) {
+        const char *candidate = mcseed_biome_name_from_id(version_id, id);
         if (candidate && strcmp(name, candidate) == 0)
             return id;
     }
     return none;
 }
 
-const char *mcseed_biome_name_from_id(int32_t id)
+int32_t mcseed_structure_count(int32_t version_id)
 {
-    if (!biomeExists(MCSEED_CUBIOMES_VERSION, id))
+    const McSeedVersion *version = mcseed_version_at(version_id);
+    int32_t count = 0;
+    for (size_t i = 0; i < STRUCTURE_COUNT; i++)
+        count += structure_available(version, &STRUCTURES[i]);
+    return count;
+}
+
+static const McSeedStructureInfo *structure_at(int32_t version_id, int32_t index)
+{
+    const McSeedVersion *version = mcseed_version_at(version_id);
+    if (index < 0)
         return NULL;
-    return biome2str(MCSEED_CUBIOMES_VERSION, id);
+    for (size_t i = 0; i < STRUCTURE_COUNT; i++) {
+        if (structure_available(version, &STRUCTURES[i]) && index-- == 0)
+            return &STRUCTURES[i];
+    }
+    return NULL;
 }
 
-int32_t mcseed_structure_count(void)
+const char *mcseed_structure_name_at(int32_t version_id, int32_t index)
 {
-    return (int32_t)STRUCTURE_COUNT;
+    const McSeedStructureInfo *info = structure_at(version_id, index);
+    return info ? info->name : NULL;
 }
 
-const char *mcseed_structure_name_at(int32_t index)
+int32_t mcseed_structure_id_at(int32_t version_id, int32_t index)
 {
-    if (index < 0 || (size_t)index >= STRUCTURE_COUNT)
-        return NULL;
-    return STRUCTURES[index].name;
+    const McSeedStructureInfo *info = structure_at(version_id, index);
+    return info ? info->id : -1;
 }
 
-int32_t mcseed_structure_id_at(int32_t index)
+int32_t mcseed_structure_dimension_at(int32_t version_id, int32_t index)
 {
-    if (index < 0 || (size_t)index >= STRUCTURE_COUNT)
-        return -1;
-    return STRUCTURES[index].id;
+    const McSeedStructureInfo *info = structure_at(version_id, index);
+    return info ? info->dimension : DIM_UNDEF;
 }
 
-int32_t mcseed_structure_dimension_at(int32_t index)
+int32_t mcseed_structure_accuracy_at(int32_t version_id, int32_t index)
 {
-    if (index < 0 || (size_t)index >= STRUCTURE_COUNT)
-        return DIM_UNDEF;
-    return STRUCTURES[index].dimension;
+    const McSeedStructureInfo *info = structure_at(version_id, index);
+    return info ? info->accuracy : -1;
 }
 
-int32_t mcseed_structure_accuracy_at(int32_t index)
+int32_t mcseed_structure_id_from_name(int32_t version_id, const char *name)
 {
-    if (index < 0 || (size_t)index >= STRUCTURE_COUNT)
-        return -1;
-    return STRUCTURES[index].accuracy;
-}
-
-int32_t mcseed_structure_id_from_name(const char *name)
-{
-    size_t index;
+    static const struct { const char *alias; const char *canonical; } aliases[] = {
+        {"outpost", "pillager_outpost"},
+        {"woodland_mansion", "mansion"},
+        {"jungle_temple", "jungle_pyramid"},
+        {"ocean_monument", "monument"},
+        {"bastion", "bastion_remnant"},
+        {"treasure", "buried_treasure"},
+        {"ruined_portal_n", "ruined_portal_nether"},
+    };
+    const McSeedVersion *version = mcseed_version_at(version_id);
     name = without_namespace(name);
     if (!name)
         return -1;
-    for (index = 0; index < STRUCTURE_COUNT; index++) {
-        if (strcmp(name, STRUCTURES[index].name) == 0)
-            return STRUCTURES[index].id;
+    for (size_t i = 0; i < sizeof(aliases) / sizeof(*aliases); i++) {
+        if (strcmp(name, aliases[i].alias) == 0) {
+            name = aliases[i].canonical;
+            break;
+        }
     }
-
-    if (name_is(name, "outpost"))
-        return 1;
-    if (name_is(name, "woodland_mansion"))
-        return 3;
-    if (name_is(name, "jungle_temple"))
-        return 4;
-    if (name_is(name, "ocean_monument"))
-        return 10;
-    if (name_is(name, "bastion"))
-        return 16;
-    if (name_is(name, "treasure"))
-        return 15;
-    if (name_is(name, "ruined_portal_n"))
-        return 22;
+    for (size_t i = 0; i < STRUCTURE_COUNT; i++) {
+        if (strcmp(name, STRUCTURES[i].name) == 0 &&
+            structure_available(version, &STRUCTURES[i]))
+            return STRUCTURES[i].id;
+    }
     return -1;
 }
 
 int32_t mcseed_structure_gpu_config(
+    int32_t version_id,
     int32_t structure_id,
     McSeedGpuStructureConfig *output
 )
 {
-    const McSeedStructureInfo *info = structure_by_id(structure_id);
+    const McSeedVersion *version = mcseed_version_at(version_id);
+    const McSeedStructureInfo *info = structure_by_id(version, structure_id);
     StructureConfig config;
     int32_t kind;
     int32_t flags = 0;
-    if (!info || !output)
+    if (!version || !output)
         return -1;
     memset(output, 0, sizeof(*output));
+    if (!info)
+        return 0;
 
     if (info->cubiomes_type == Stronghold) {
-#if MCSEED_GPU_STRONGHOLD_ALGORITHM == 1
-        if (MCSEED_CUBIOMES_VERSION <= MC_1_19_2)
+        if (!version->gpu_stronghold)
             return 0;
         output->kind = MCSEED_GPU_PLACEMENT_STRONGHOLD;
-        output->salt = MCSEED_STRONGHOLD_COUNT;
-        output->region_size = MCSEED_STRONGHOLD_DISTANCE;
-        output->chunk_range = MCSEED_STRONGHOLD_SPREAD;
+        output->salt = version->stronghold_count;
+        output->region_size = version->stronghold_distance;
+        output->chunk_range = version->stronghold_spread;
         output->reserved = MCSEED_STRONGHOLD_LOCATE_MARGIN +
             MCSEED_STRONGHOLD_GPU_MATH_MARGIN;
         return 1;
-#else
-        return 0;
-#endif
     } else if (info->cubiomes_type == MCSEED_STRUCTURE_NETHER_FOSSIL) {
         config = NETHER_FOSSIL_CONFIG;
         kind = MCSEED_GPU_PLACEMENT_FEATURE;
     } else {
         if (!getStructureConfig(
                 info->cubiomes_type,
-                MCSEED_CUBIOMES_VERSION,
+                version->mc,
                 &config
             ))
             return 0;
@@ -860,12 +918,12 @@ int32_t mcseed_structure_gpu_config(
             kind = MCSEED_GPU_PLACEMENT_TREASURE;
             break;
         case Fortress:
-            if (MCSEED_CUBIOMES_VERSION < MC_1_18)
+            if (version->mc < MC_1_18)
                 return 0;
             kind = MCSEED_GPU_PLACEMENT_FORTRESS;
             break;
         case Bastion:
-            if (MCSEED_CUBIOMES_VERSION < MC_1_18)
+            if (version->mc < MC_1_18)
                 return 0;
             kind = MCSEED_GPU_PLACEMENT_BASTION;
             break;
@@ -897,100 +955,102 @@ int32_t mcseed_structure_gpu_config(
     return 1;
 }
 
-static const McJigsawElementData *village_element_for_list_index(int32_t requested)
+/* A negative index counts all entries. For a lookup stop at the requested
+ * entry, preserving the stable order of static selectors followed by templates. */
+static int32_t enumerate_pieces(
+    const McSeedVersion *version, int32_t index, McSeedPieceInfo *result
+)
 {
-    const McJigsawData *data = mcjigsaw_village_data(MCSEED_VERSION_NAME);
-    int32_t current = 0;
-    size_t index;
-    if (!data || requested < 0)
-        return NULL;
-    for (index = 0; index < data->element_count; index++) {
-        const McJigsawElementData *element = &data->elements[index];
-        if (element->kind == MCJIGSAW_ELEMENT_EMPTY)
-            continue;
-        if (current == requested)
-            return element;
-        current++;
+    const McSeedVillageProvider village = village_provider(version);
+    const McJigsawData *data = village.jigsaw;
+    int32_t count = (int32_t)village.selector_count;
+    if (index >= 0 && index < count) {
+        *result = village.selectors[index];
+        return count;
     }
-    return NULL;
-}
-
-static int32_t village_element_count(void)
-{
-    int32_t count = 0;
-    while (village_element_for_list_index(count))
-        count++;
+    int32_t previous_parent = -1;
+    int available = 0;
+    for (size_t i = 0; i < STATIC_PIECE_COUNT; i++) {
+        const McSeedPieceInfo *piece = &STATIC_PIECES[i];
+        if (piece->structure_id != previous_parent) {
+            previous_parent = piece->structure_id;
+            available = structure_by_id(version, previous_parent) != NULL;
+        }
+        if (available && count++ == index) {
+            *result = *piece;
+            return count;
+        }
+    }
+    if (data) {
+        for (size_t i = 0; i < data->element_count; i++) {
+            const McJigsawElementData *element = &data->elements[i];
+            if (element->kind == MCJIGSAW_ELEMENT_EMPTY)
+                continue;
+            if (count++ == index) {
+                *result = (McSeedPieceInfo){
+                    MCSEED_ID_VILLAGE, MCSEED_PIECE_APPROXIMATE_TERRAIN, 0, element->name
+                };
+                return count;
+            }
+        }
+    }
     return count;
 }
 
-int32_t mcseed_piece_count(void)
+int32_t mcseed_piece_count(int32_t version_id)
 {
-    return (int32_t)STATIC_PIECE_COUNT + village_element_count();
+    return enumerate_pieces(mcseed_version_at(version_id), -1, NULL);
 }
 
-const char *mcseed_piece_name_at(int32_t index)
+static McSeedPieceInfo piece_at(int32_t version_id, int32_t index)
 {
-    const McJigsawElementData *element;
-    if (index < 0)
-        return NULL;
-    if ((size_t)index < STATIC_PIECE_COUNT)
-        return STATIC_PIECES[index].name;
-    element = village_element_for_list_index(index - (int32_t)STATIC_PIECE_COUNT);
-    return element ? element->name : NULL;
+    McSeedPieceInfo piece = {-1, -1, -1, NULL};
+    if (index >= 0)
+        enumerate_pieces(mcseed_version_at(version_id), index, &piece);
+    return piece;
 }
 
-int32_t mcseed_piece_structure_id_at(int32_t index)
+const char *mcseed_piece_name_at(int32_t version_id, int32_t index)
 {
-    if (index < 0)
-        return -1;
-    if ((size_t)index < STATIC_PIECE_COUNT)
-        return STATIC_PIECES[index].structure_id;
-    return village_element_for_list_index(index - (int32_t)STATIC_PIECE_COUNT)
-        ? MCSEED_ID_VILLAGE
-        : -1;
+    return piece_at(version_id, index).name;
 }
 
-int32_t mcseed_piece_accuracy_at(int32_t index)
+int32_t mcseed_piece_structure_id_at(int32_t version_id, int32_t index)
 {
-    if (index < 0)
-        return -1;
-    if ((size_t)index < STATIC_PIECE_COUNT)
-        return STATIC_PIECES[index].accuracy;
-    return village_element_for_list_index(index - (int32_t)STATIC_PIECE_COUNT)
-        ? MCSEED_PIECE_APPROXIMATE_TERRAIN
-        : -1;
+    return piece_at(version_id, index).structure_id;
 }
 
-int32_t mcseed_piece_is_group_at(int32_t index)
+int32_t mcseed_piece_accuracy_at(int32_t version_id, int32_t index)
 {
-    if (index < 0)
-        return -1;
-    if ((size_t)index < STATIC_PIECE_COUNT)
-        return STATIC_PIECES[index].is_group;
-    return village_element_for_list_index(index - (int32_t)STATIC_PIECE_COUNT) ? 0 : -1;
+    return piece_at(version_id, index).accuracy;
 }
 
-int32_t mcseed_piece_selector_valid(int32_t structure_id, const char *name)
+int32_t mcseed_piece_is_group_at(int32_t version_id, int32_t index)
 {
-    const McJigsawData *data;
-    size_t index;
+    return piece_at(version_id, index).is_group;
+}
+
+int32_t mcseed_piece_selector_valid(int32_t version_id, int32_t structure_id, const char *name)
+{
+    const McSeedVersion *version = mcseed_version_at(version_id);
+    const McSeedVillageProvider village = village_provider(version);
+    const McJigsawData *data = village.jigsaw;
     name = without_namespace(name);
-    if (!name)
+    if (!name || !structure_by_id(version, structure_id))
         return 0;
-    for (index = 0; index < STATIC_PIECE_COUNT; index++) {
-        if (STATIC_PIECES[index].structure_id == structure_id &&
-            strcmp(STATIC_PIECES[index].name, name) == 0)
+    const int is_village = structure_id == MCSEED_ID_VILLAGE;
+    const McSeedPieceInfo *pieces = is_village ? village.selectors : STATIC_PIECES;
+    size_t count = is_village ? village.selector_count : STATIC_PIECE_COUNT;
+    for (size_t i = 0; i < count; i++) {
+        if (pieces[i].structure_id == structure_id && strcmp(pieces[i].name, name) == 0)
             return 1;
     }
-    if (structure_id != MCSEED_ID_VILLAGE)
-        return 0;
-    data = mcjigsaw_village_data(MCSEED_VERSION_NAME);
-    if (!data)
-        return 0;
-    for (index = 0; index < data->element_count; index++) {
-        if (data->elements[index].kind != MCJIGSAW_ELEMENT_EMPTY &&
-            strcmp(data->elements[index].name, name) == 0)
-            return 1;
+    if (is_village && data) {
+        for (size_t i = 0; i < data->element_count; i++) {
+            if (data->elements[i].kind != MCJIGSAW_ELEMENT_EMPTY &&
+                strcmp(data->elements[i].name, name) == 0)
+                return 1;
+        }
     }
     return 0;
 }
@@ -1028,7 +1088,8 @@ int32_t mcseed_find_biomes(
     uint64_t total = 0;
     if (!context || !biome_ids || biome_count == 0 || !found || !limit_reached)
         return -1;
-    if (y_min > y_max)
+    if (y_min > y_max || (dimension == DIM_OVERWORLD &&
+        (y_min < context->version->y_min || y_max > context->version->y_max)))
         return -2;
     *found = 0;
     *limit_reached = 0;
@@ -1137,10 +1198,10 @@ static int32_t find_strongholds(
     int index;
     if (!generator)
         return -3;
-    initFirstStronghold(&iterator, MCSEED_CUBIOMES_VERSION, context->seed);
-    for (index = 0; index < MCSEED_STRONGHOLD_COUNT; index++) {
+    initFirstStronghold(&iterator, context->version->mc, context->seed);
+    for (index = 0; index < context->version->stronghold_count; index++) {
         const Generator *candidate_generator = generator;
-        if (MCSEED_CUBIOMES_VERSION > MC_1_19_2) {
+        if (context->version->mc > MC_1_19_2) {
             uint64_t lower_bound = stronghold_distance_bound_squared(
                 iterator.nextapprox,
                 anchor_x,
@@ -1237,7 +1298,7 @@ int32_t mcseed_find_structure(
     int32_t *limit_reached
 )
 {
-    const McSeedStructureInfo *info = structure_by_id(structure_id);
+    const McSeedStructureInfo *info = structure_by_id(context ? context->version : NULL, structure_id);
     StructureConfig config;
     Generator *generator;
     int64_t region_span, rx_min, rx_max, rz_min, rz_max, rx, rz;
@@ -1260,7 +1321,7 @@ int32_t mcseed_find_structure(
             context, info, anchor_x, anchor_z, radius, limit,
             hits, hit_capacity, found, limit_reached
         );
-    if (!getStructureConfig(info->cubiomes_type, MCSEED_CUBIOMES_VERSION, &config))
+    if (!getStructureConfig(info->cubiomes_type, context->version->mc, &config))
         return -2;
     generator = generator_for_dimension(context, info->dimension);
     if (!generator)
@@ -1283,7 +1344,7 @@ int32_t mcseed_find_structure(
                 continue;
             if (!getStructurePos(
                     info->cubiomes_type,
-                    MCSEED_CUBIOMES_VERSION,
+                    context->version->mc,
                     context->seed,
                     (int32_t)rx,
                     (int32_t)rz,
@@ -1459,7 +1520,7 @@ static int32_t village_surface_height(void *opaque, int32_t x, int32_t z)
     column_01 = terrain_noise_column(context, cell_x, cell_z + 1);
     column_10 = terrain_noise_column(context, cell_x + 1, cell_z);
     column_11 = terrain_noise_column(context, cell_x + 1, cell_z + 1);
-    /* generateColumn returns an index in the 384-block array whose origin is Y=-64. */
+    /* generateColumn returns an index relative to the bottom of the world. */
     height = generateColumn(
         x,
         z,
@@ -1469,7 +1530,7 @@ static int32_t village_surface_height(void *opaque, int32_t x, int32_t z)
         column_10,
         column_11,
         1
-    ) - 64;
+    ) + context->version->y_min;
     /* Sea level is 63; water occupies Y < 63, so the first free Y is 63. */
     return height < 63 ? 63 : height;
 }
@@ -1726,6 +1787,47 @@ static int store_piece_hit(
     return 1;
 }
 
+static int32_t generate_jigsaw_village(McSeedContext *context, Pos parent, int biome)
+{
+    int style = village_style_from_biome(biome);
+    if (style < 0)
+        return -1;
+    return mcjigsaw_generate(
+        context->jigsaw_workspace,
+        context->village.jigsaw,
+        context->seed,
+        parent.x,
+        parent.z,
+        style,
+        village_surface_height,
+        context,
+        context->village_buffer,
+        MCSEED_JIGSAW_BUFFER_CAPACITY
+    );
+}
+
+static int generate_structure_pieces(
+    McSeedContext *context, int type, Pos parent, StructureVariant *variant
+)
+{
+    const int mc = context->version->mc;
+    StructureSaltConfig salt = {0};
+    /* Before 1.13 there is no decorator salt. Cubiomes writes the 1.13
+     * fallback even when the salt lookup returns false. Use the same
+     * unsalted population RNG for proximity scans and nearest portals. */
+    if (mc >= MC_1_13 && type != Swamp_Hut) {
+        int supported = getStructureSaltConfig(type, mc, variant->biome, &salt);
+        if (!supported && type == Stronghold)
+            return -1;
+    }
+    memset(context->piece_buffer, 0,
+        MCSEED_PIECE_BUFFER_CAPACITY * sizeof(*context->piece_buffer));
+    return getStructurePieces(
+        context->piece_buffer, MCSEED_PIECE_BUFFER_CAPACITY, type, salt, variant,
+        mc, context->seed, parent.x, parent.z
+    );
+}
+
 static int evaluate_piece_candidate(
     McSeedContext *context,
     Generator *generator,
@@ -1742,27 +1844,13 @@ static int evaluate_piece_candidate(
 {
     size_t index;
     if (info->id == MCSEED_ID_VILLAGE) {
-        const McJigsawData *data = mcjigsaw_village_data(MCSEED_VERSION_NAME);
-        int style = village_style_from_biome(viable_biome);
-        int32_t count;
-        if (!data || style < 0)
+        if (!context->village.generate)
             return -1;
-        count = mcjigsaw_generate(
-            context->jigsaw_workspace,
-            data,
-            context->seed,
-            parent.x,
-            parent.z,
-            style,
-            village_surface_height,
-            context,
-            context->jigsaw_buffer,
-            MCSEED_JIGSAW_BUFFER_CAPACITY
-        );
+        int32_t count = context->village.generate(context, parent, viable_biome);
         if (count < 0)
             return -2;
         for (index = 0; index < (size_t)count; index++) {
-            const McJigsawPiece *piece = &context->jigsaw_buffer[index];
+            const McJigsawPiece *piece = &context->village_buffer[index];
             if (!any_selector_matches(info->id, selectors, selector_count, piece->name))
                 continue;
             store_piece_hit(
@@ -1785,7 +1873,6 @@ static int evaluate_piece_candidate(
 
     {
         StructureVariant variant;
-        StructureSaltConfig salt_config;
         int variant_biome = viable_biome;
         int count;
         if (info->dimension == DIM_OVERWORLD) {
@@ -1793,7 +1880,7 @@ static int evaluate_piece_candidate(
                 generator,
                 4,
                 (parent.x >> 2) + 2,
-                319 >> 2,
+                context->version->y_max >> 2,
                 (parent.z >> 2) + 2
             );
         } else if (info->dimension == DIM_NETHER) {
@@ -1806,38 +1893,16 @@ static int evaluate_piece_candidate(
             );
         }
         memset(&variant, 0, sizeof(variant));
-        memset(&salt_config, 0, sizeof(salt_config));
         getVariant(
             &variant,
             info->cubiomes_type,
-            MCSEED_CUBIOMES_VERSION,
+            context->version->mc,
             context->seed,
             parent.x,
             parent.z,
             variant_biome
         );
-        getStructureSaltConfig(
-            info->cubiomes_type,
-            MCSEED_CUBIOMES_VERSION,
-            variant.biome,
-            &salt_config
-        );
-        memset(
-            context->piece_buffer,
-            0,
-            MCSEED_PIECE_BUFFER_CAPACITY * sizeof(*context->piece_buffer)
-        );
-        count = getStructurePieces(
-            context->piece_buffer,
-            MCSEED_PIECE_BUFFER_CAPACITY,
-            info->cubiomes_type,
-            salt_config,
-            &variant,
-            MCSEED_CUBIOMES_VERSION,
-            context->seed,
-            parent.x,
-            parent.z
-        );
+        count = generate_structure_pieces(context, info->cubiomes_type, parent, &variant);
         if (count < 0)
             return -3;
         for (index = 0; index < (size_t)count; index++) {
@@ -1925,7 +1990,7 @@ static int nearest_stronghold_position(
     Pos *nearest
 )
 {
-    Pos approximate[MCSEED_STRONGHOLD_COUNT];
+    Pos approximate[MCSEED_MAX_STRONGHOLDS];
     StrongholdIter iterator;
     uint64_t best_upper_bound = UINT64_MAX;
     uint64_t best_distance = UINT64_MAX;
@@ -1933,9 +1998,9 @@ static int nearest_stronghold_position(
     int found = 0;
     int index;
 
-    if (MCSEED_CUBIOMES_VERSION <= MC_1_19_2) {
-        initFirstStronghold(&iterator, MCSEED_CUBIOMES_VERSION, context->seed);
-        for (index = 0; index < MCSEED_STRONGHOLD_COUNT; index++) {
+    if (context->version->mc <= MC_1_19_2) {
+        initFirstStronghold(&iterator, context->version->mc, context->seed);
+        for (index = 0; index < context->version->stronghold_count; index++) {
             uint64_t distance;
             if (nextStronghold(&iterator, generator) <= 0)
                 break;
@@ -1959,8 +2024,8 @@ static int nearest_stronghold_position(
      * so exact biome searches are limited to candidates whose bounding square
      * can still beat the best possible upper bound.
      */
-    initFirstStronghold(&iterator, MCSEED_CUBIOMES_VERSION, context->seed);
-    for (index = 0; index < MCSEED_STRONGHOLD_COUNT; index++) {
+    initFirstStronghold(&iterator, context->version->mc, context->seed);
+    for (index = 0; index < context->version->stronghold_count; index++) {
         uint64_t upper_bound;
         if (nextStronghold(&iterator, NULL) <= 0)
             break;
@@ -1975,7 +2040,7 @@ static int nearest_stronghold_position(
             best_upper_bound = upper_bound;
     }
 
-    initFirstStronghold(&iterator, MCSEED_CUBIOMES_VERSION, context->seed);
+    initFirstStronghold(&iterator, context->version->mc, context->seed);
     for (index = 0; index < approximate_count; index++) {
         uint64_t lower_bound = stronghold_distance_bound_squared(
             approximate[index],
@@ -2014,8 +2079,7 @@ int32_t mcseed_nearest_stronghold_portal(
 )
 {
     Generator *generator;
-    StructureSaltConfig salt_config;
-    StructureVariant variant;
+    StructureVariant variant = {.biome = none};
     Pos nearest;
     int count;
     int index;
@@ -2035,32 +2099,7 @@ int32_t mcseed_nearest_stronghold_portal(
             &nearest)) {
         return -3;
     }
-    memset(&salt_config, 0, sizeof(salt_config));
-    memset(&variant, 0, sizeof(variant));
-    variant.biome = -1;
-    if (!getStructureSaltConfig(
-            Stronghold,
-            MCSEED_CUBIOMES_VERSION,
-            variant.biome,
-            &salt_config)) {
-        return -4;
-    }
-    memset(
-        context->piece_buffer,
-        0,
-        MCSEED_PIECE_BUFFER_CAPACITY * sizeof(*context->piece_buffer)
-    );
-    count = getStructurePieces(
-        context->piece_buffer,
-        MCSEED_PIECE_BUFFER_CAPACITY,
-        Stronghold,
-        salt_config,
-        &variant,
-        MCSEED_CUBIOMES_VERSION,
-        context->seed,
-        nearest.x,
-        nearest.z
-    );
+    count = generate_structure_pieces(context, Stronghold, nearest, &variant);
     if (count < 0)
         return -5;
     for (index = 0; index < count; index++) {
@@ -2097,8 +2136,8 @@ static int32_t find_stronghold_pieces(
     StrongholdIter iterator;
     uint64_t total = 0;
     int index;
-    initFirstStronghold(&iterator, MCSEED_CUBIOMES_VERSION, context->seed);
-    for (index = 0; index < 128; index++) {
+    initFirstStronghold(&iterator, context->version->mc, context->seed);
+    for (index = 0; index < context->version->stronghold_count; index++) {
         int status;
         if (nextStronghold(&iterator, generator) <= 0)
             break;
@@ -2144,7 +2183,7 @@ int32_t mcseed_find_structure_pieces(
     int32_t *limit_reached
 )
 {
-    const McSeedStructureInfo *info = structure_by_id(structure_id);
+    const McSeedStructureInfo *info = structure_by_id(context ? context->version : NULL, structure_id);
     StructureConfig config;
     Generator *generator;
     int64_t region_span;
@@ -2166,7 +2205,7 @@ int32_t mcseed_find_structure_pieces(
     if (limit == 0)
         return 0;
     for (selector_index = 0; selector_index < selector_count; selector_index++) {
-        if (!mcseed_piece_selector_valid(structure_id, selectors[selector_index]))
+        if (!mcseed_piece_selector_valid(context->version_id, structure_id, selectors[selector_index]))
             return -2;
     }
     generator = generator_for_dimension(context, info->dimension);
@@ -2188,7 +2227,7 @@ int32_t mcseed_find_structure_pieces(
             found,
             limit_reached
         );
-    if (!getStructureConfig(info->cubiomes_type, MCSEED_CUBIOMES_VERSION, &config))
+    if (!getStructureConfig(info->cubiomes_type, context->version->mc, &config))
         return -4;
     if (info->cubiomes_type == End_City) {
         initSurfaceNoise(&end_surface_noise, DIM_END, context->seed);
@@ -2210,7 +2249,7 @@ int32_t mcseed_find_structure_pieces(
                 continue;
             if (!getStructurePos(
                     info->cubiomes_type,
-                    MCSEED_CUBIOMES_VERSION,
+                    context->version->mc,
                     context->seed,
                     (int32_t)rx,
                     (int32_t)rz,

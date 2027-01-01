@@ -63,9 +63,25 @@ The corresponding JSON fields live under `search`:
 
 `hip` is also accepted as an input alias for `rocm`.
 
+## Version dispatch
+
+`mcseed-finder list versions --json` reports algorithm capabilities for each release. The following table covers the registered versions. All final checks use the selected CPU generator.
+
+| Versions | Spawn estimator | Stronghold prefilter | Gateway prefilter |
+|---|---|---|---|
+| 1.21.4, 1.21.11, 26.2 | GPU, squared distance bias | GPU | GPU |
+| 1.19.4, 1.20.1, 1.20.6, 1.21.1 | GPU, quartic bias | GPU | GPU |
+| 1.18.2 | GPU, quartic bias | CPU | GPU |
+| 1.12.2, 1.16.5 | CPU | CPU | GPU |
+| 1.7.10, 1.8.9 | CPU | CPU | unavailable |
+
+Cubiomes uses the same six climate noises, targets and two search passes for all eight modern releases. Let `d` be the squared climate penalty and `r² = x² + z²`. Through 1.21.1, the score is `d + floor((r² / 2500²)² × 10⁸)`. Later releases use `d × 2048² + r²`. The GPU applies the selected formula to both pruning bounds and final scores.
+
+Before 1.18, the CPU computes the full spawn with the original biome-search RNG. The GPU can still filter supported placements such as village starts, without applying modern spawn bounds. Fortress and bastion placements before 1.18 stay on the CPU. Through 1.18.2, stronghold biome searches consume the ring RNG, so they must run in sequence on the CPU.
+
 ## Correctness Model
 
-The GPU performs exact spawn estimation and conservative structure-placement filtering; final world predicates are always verified by the native CPU path:
+For versions with GPU spawn support, the search proceeds as follows.
 
 1. The CPU generates seeds in traversal order. The GPU first evaluates positive structure conditions and shared-spawn pair colocation using a strict origin envelope of the spawn algorithm; in the active profile, the Overworld bound is 2697 blocks and the Nether projection bound is 340 blocks. This stage does not evaluate spawn at all.
 2. Spawn cannot simply be assumed to be `(0, 0)`: valid spawns can lie thousands of blocks from the origin. Stage 1 rejects a seed only when no legal spawn could possibly satisfy the conditions, so distant valid spawns are never dropped.
@@ -79,9 +95,9 @@ The GPU performs exact spawn estimation and conservative structure-placement fil
 
 Spawn estimation preserves the active profile's candidate order and single-precision angle/radius stepping, computing strict lower bounds incrementally: distance from origin first, then offset, weirdness, and continentalness, sampling the remaining climate noises only when a candidate can still beat the current best. The inner search chunks up to 256 candidates per step so tighter thresholds propagate across blocks, skipping expensive double-precision evaluations without altering tie-breaking rules.
 
-Noise seeds, octaves, amplitudes, search radii, and fitness rules come from the capability profile selected by `native/version.h`; the Rust scheduler never compares version strings. New versions enable GPU spawn estimation only after explicitly declaring a compatible profile, otherwise keeping the CPU path. HIP builds use `-ffp-contract=off` and CUDA builds use `--fmad=false` to prevent FMA from altering boundary rounding; device tests compare estimated coordinates seed-by-seed against the CPU.
+Noise seeds, octaves, amplitudes, search radii, and fitness rules come from the capability profile selected by `native/version.c`; the Rust scheduler never compares version strings. New versions enable GPU spawn estimation only after explicitly declaring a compatible profile, otherwise keeping the CPU path. HIP builds use `-ffp-contract=off` and CUDA builds use `--fmad=false` to prevent FMA from altering boundary rounding; device tests compare estimated coordinates seed-by-seed against the CPU.
 
-Random-spread placement parameters come from `native/bridge.c`'s structure registry and Cubiomes version configuration; stronghold count, distance, spread, and the first End gateway nominal distance and error envelope come from `native/version.h`. The CPU reference and CUDA/HIP kernels share `native/gpu/placement.h`. Native tests verify every whitelisted random-spread structure against Cubiomes per region, verify true gateway exits fall inside the GPU envelope per seed, compare pruned stronghold scans coordinate-by-coordinate against unpruned 128-ring scans, and compare device kernel masks byte-for-byte against CPU reference masks when a GPU SDK/device is present.
+Random-spread placement parameters come from `native/bridge.c`'s structure registry and Cubiomes version configuration; the bridge passes the selected stronghold ring parameters through the structure config. Shared gateway constants live in `native/gpu/abi.h` and the conservative margin in `native/version.h`. The CPU reference and CUDA/HIP kernels share `native/gpu/placement.h`. Native tests verify every whitelisted random-spread structure against Cubiomes per region, verify true gateway exits fall inside the GPU envelope per seed, compare pruned stronghold scans coordinate-by-coordinate against unpruned 128-ring scans, and compare device kernel masks byte-for-byte against CPU reference masks when a GPU SDK/device is present.
 
 Structure placement uses an explicit whitelist mapping; future structures with unverified placement semantics remain on the CPU rather than guessing compatibility.
 
@@ -124,7 +140,7 @@ cargo clippy --all-targets --offline --features cuda -- -D warnings
 cargo clippy --all-targets --offline --features rocm -- -D warnings
 ```
 
-Note: standard GPU tests use small fixed samples to compare CPU/GPU spawn estimates, random-spread and stronghold envelope masks, stronghold pruning conservativeness, and cross-batch result parity without launching long random searches. An ignored 10,000-seed exact comparison test can be run explicitly for validation:
+Note: standard GPU tests use small fixed samples to compare CPU/GPU spawn estimates, random-spread and stronghold envelope masks, stronghold pruning conservativeness, and cross-batch result parity without launching long random searches. The default device test checks 260 seeds per supported release. The optional test checks 10,004 seeds each for 26.2 and 1.18.2.
 
 ```bash
 cargo test --release --features rocm \

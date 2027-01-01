@@ -3,21 +3,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn minecraft_version() -> String {
-    let header = fs::read_to_string("native/version.h").expect("failed to read native/version.h");
-    header
-        .lines()
-        .find_map(|line| {
-            let value = line
-                .trim()
-                .strip_prefix("#define MCSEED_VERSION_NAME ")?
-                .trim();
-            let value = value.strip_prefix('"')?.strip_suffix('"')?;
-            (!value.is_empty()).then(|| value.to_owned())
-        })
-        .expect("native/version.h is missing MCSEED_VERSION_NAME")
-}
-
 fn collect_c_sources(directory: &Path, sources: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = fs::read_dir(directory)
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", directory.display()))
@@ -89,7 +74,9 @@ fn compile_gpu_backend(target_os: &str, target_arch: &str) {
         return;
     }
     if target_os != "linux" || target_arch != "x86_64" {
-        panic!("GPU acceleration currently supports Linux x86_64 only, got {target_os}/{target_arch}");
+        panic!(
+            "GPU acceleration currently supports Linux x86_64 only, got {target_os}/{target_arch}"
+        );
     }
 
     if cuda {
@@ -138,7 +125,6 @@ fn compile_gpu_backend(target_os: &str, target_arch: &str) {
 }
 
 fn main() {
-    let minecraft_version = minecraft_version();
     let vendor_root = Path::new("vendor/cubiomes");
     let mut sources = Vec::new();
     collect_c_sources(Path::new("native"), &mut sources);
@@ -149,6 +135,8 @@ fn main() {
         .files(&sources)
         .include(vendor_root)
         .std("c11")
+        // Cubiomes legacy biome layers require Java-style wrapping arithmetic.
+        .flag_if_supported("-fwrapv")
         .warnings(false)
         .flag_if_supported("-ffunction-sections")
         .flag_if_supported("-fdata-sections")
@@ -156,7 +144,6 @@ fn main() {
 
     println!("cargo:rerun-if-changed=native");
     println!("cargo:rerun-if-changed=vendor/cubiomes");
-    println!("cargo:rustc-env=MCSEED_MINECRAFT_VERSION={minecraft_version}");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();

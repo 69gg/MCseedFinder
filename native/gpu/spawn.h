@@ -361,6 +361,10 @@ MCSEED_GPU_DEVICE_INLINE uint64_t mcseed_gpu_spawn_origin_bias(
 {
     const uint64_t x_squared = (uint64_t)((int64_t)x * x);
     const uint64_t z_squared = (uint64_t)((int64_t)z * z);
+    if (config->algorithm == MCSEED_GPU_SPAWN_MULTI_NOISE_QUARTIC) {
+        const double s = (double)(x_squared + z_squared) / (double)config->fitness_scale;
+        return (uint64_t)(s * s * 1e8) + distance;
+    }
     return distance * config->fitness_scale + x_squared + z_squared;
 }
 

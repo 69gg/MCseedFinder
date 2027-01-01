@@ -7,6 +7,37 @@ use crate::cli::OutputFormat;
 use crate::engine::{ConditionReport, SearchMode, SearchOutcome, SearchSettings, SeedReport};
 use crate::i18n::{is_zh, tr};
 
+pub fn write_versions(as_json: bool) -> Result<()> {
+    let versions = crate::native::Version::all();
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&versions)?);
+    } else {
+        println!(
+            "{}",
+            tr(
+                "Version   Overworld Y  Strongholds  End gateway  GPU spawn  GPU stronghold  GPU gateway",
+                "版本      主世界 Y     要塞数       末地折跃门   GPU 出生点 GPU 要塞        GPU 折跃门",
+            )
+        );
+        for v in versions {
+            let marker = if v.default { "*" } else { " " };
+            let range = format!("{}..={}", v.y_min, v.y_max);
+            println!(
+                "{:<9} {:<12} {:<12} {:<12} {:<10} {:<15} {}",
+                format!("{}{marker}", v.name),
+                range,
+                v.stronghold_count,
+                v.end_gateway,
+                v.gpu_spawn,
+                v.gpu_stronghold,
+                v.gpu_end_gateway
+            );
+        }
+        println!("{}", tr("* default version", "* 默认版本"));
+    }
+    Ok(())
+}
+
 pub fn write_search_start(settings: &SearchSettings, accelerator: &AcceleratorInfo) {
     if is_zh() {
         eprintln!("搜索后端：{}", accelerator.description());
@@ -38,8 +69,10 @@ pub fn write_seed(report: &SeedReport, format: OutputFormat) -> Result<()> {
     match format {
         OutputFormat::Text => write_seed_text(&mut output, report),
         OutputFormat::Jsonl => {
-            serde_json::to_writer(&mut output, report)
-                .context(tr("failed to serialize JSON output", "无法序列化 JSON 输出"))?;
+            serde_json::to_writer(&mut output, report).context(tr(
+                "failed to serialize JSON output",
+                "无法序列化 JSON 输出",
+            ))?;
             writeln!(output).context(tr("failed to write stdout", "无法写入标准输出"))
         }
     }

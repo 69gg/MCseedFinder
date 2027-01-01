@@ -2,7 +2,6 @@
 #define MCSEED_GPU_PLACEMENT_H
 
 #include "abi.h"
-#include "../version.h"
 
 #include <limits.h>
 #include <math.h>

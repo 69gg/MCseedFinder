@@ -17,6 +17,9 @@ pub struct Cli {
     #[arg(long, global = true, value_enum, value_name = "LANG")]
     pub lang: Option<Language>,
 
+    #[arg(long, global = true, value_name = "VERSION")]
+    pub mc_version: Option<String>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -27,7 +30,7 @@ pub enum Command {
     Find(FindArgs),
     /// Check a single seed and report every condition
     Check(CheckArgs),
-    /// List supported biomes, structures, or structure pieces
+    /// List supported versions, biomes, structures, or structure pieces
     List(ListArgs),
 }
 
@@ -113,15 +116,15 @@ pub struct FilterArgs {
     #[arg(long, value_name = "BIOME[,BIOME]")]
     pub spawn_biome: Vec<String>,
 
-    /// DIMENSION:BIOME[,BIOME]:RADIUS[:Y|Y_MIN..Y_MAX]; End defaults to the first gateway exit
+    /// DIMENSION:BIOME[,BIOME]:RADIUS[:Y|Y_MIN..Y_MAX]; End uses the first gateway exit when available, otherwise origin
     #[arg(long, value_name = "SPEC")]
     pub biome_near: Vec<String>,
 
-    /// STRUCTURE[,STRUCTURE]:RADIUS; End defaults to the first gateway exit, repeatable
+    /// STRUCTURE[,STRUCTURE]:RADIUS; End uses the first gateway exit when available, otherwise origin, repeatable
     #[arg(long, value_name = "SPEC")]
     pub structure_near: Vec<String>,
 
-    /// STRUCTURE:PIECE[,PIECE]:RADIUS; End defaults to the first gateway exit, repeatable
+    /// STRUCTURE:PIECE[,PIECE]:RADIUS; End uses the first gateway exit when available, otherwise origin, repeatable
     #[arg(long, alias = "substructure-near", value_name = "SPEC")]
     pub piece_near: Vec<String>,
 
@@ -146,6 +149,7 @@ pub struct ListArgs {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum ListKind {
+    Versions,
     Biomes,
     Structures,
     Pieces,
@@ -158,7 +162,12 @@ pub enum OutputFormat {
 }
 
 pub fn localized_command(language: Language) -> ClapCommand {
-    let command = Cli::command();
+    let command = Cli::command().mut_arg("mc_version", |arg| {
+        arg.help(crate::i18n::version_help(
+            language,
+            crate::native::Version::default().name,
+        ))
+    });
     match language {
         Language::En => command,
         Language::Zh => localize_zh(command),
@@ -218,7 +227,7 @@ fn localize_zh(command: ClapCommand) -> ClapCommand {
             )
         })
         .mut_subcommand("list", |sub| {
-            sub.about("列出可用的生物群系、结构或子部件名称")
+            sub.about("列出可用的版本、生物群系、结构或子部件名称")
                 .mut_arg("json", |arg| arg.help("输出 JSON"))
                 .mut_arg("structure", |arg| {
                     arg.help("仅列出指定父结构的子结构；只用于 pieces")
@@ -235,13 +244,13 @@ fn localize_filter_args(command: ClapCommand) -> ClapCommand {
             arg.help("允许的出生生物群系，逗号表示“任一”；可重复")
         })
         .mut_arg("biome_near", |arg| {
-            arg.help("DIMENSION:BIOME[,BIOME]:RADIUS[:Y|Y_MIN..Y_MAX]；末地默认锚定首个折跃门外岛出口")
+            arg.help("DIMENSION:BIOME[,BIOME]:RADIUS[:Y|Y_MIN..Y_MAX]；末地默认使用首个折跃门外岛出口，无折跃门时使用原点")
         })
         .mut_arg("structure_near", |arg| {
-            arg.help("STRUCTURE[,STRUCTURE]:RADIUS；末地默认锚定首个折跃门外岛出口，可重复")
+            arg.help("STRUCTURE[,STRUCTURE]:RADIUS；末地默认使用首个折跃门外岛出口，无折跃门时使用原点，可重复")
         })
         .mut_arg("piece_near", |arg| {
-            arg.help("STRUCTURE:PIECE[,PIECE]:RADIUS；末地默认锚定首个折跃门外岛出口，可重复")
+            arg.help("STRUCTURE:PIECE[,PIECE]:RADIUS；末地默认使用首个折跃门外岛出口，无折跃门时使用原点，可重复")
         })
         .mut_arg("stronghold_eyes", |arg| {
             arg.help("最近要塞传送门的已有眼数；例如 3 或 3..12，可重复")

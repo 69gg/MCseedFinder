@@ -9,6 +9,100 @@ use crate::i18n::{is_zh, tr};
 const HIT_CAPACITY: usize = 8;
 
 #[repr(C)]
+struct RawVersion {
+    name: *const c_char,
+    mc: i32,
+    y_min: i32,
+    y_max: i32,
+    stronghold_count: i32,
+    stronghold_distance: i32,
+    stronghold_spread: i32,
+    end_gateway: i32,
+    gpu_spawn_algorithm: i32,
+    gpu_stronghold: i32,
+    gpu_end_gateway: i32,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize)]
+pub struct Version {
+    #[serde(skip)]
+    id: i32,
+    pub name: &'static str,
+    pub y_min: i32,
+    pub y_max: i32,
+    pub stronghold_count: i32,
+    pub stronghold_distance: i32,
+    pub stronghold_spread: i32,
+    pub end_gateway: bool,
+    pub gpu_spawn: bool,
+    pub gpu_stronghold: bool,
+    pub gpu_end_gateway: bool,
+    pub default: bool,
+}
+
+impl Version {
+    fn at(id: i32) -> Self {
+        // The native registry and its names have static storage. Only IDs
+        // obtained from that same registry reach this private constructor.
+        let raw = unsafe { mcseed_version_at(id).as_ref() }.expect("invalid native version ID");
+        let name = unsafe { CStr::from_ptr(raw.name) }
+            .to_str()
+            .expect("invalid version name");
+        Self {
+            id,
+            name,
+            y_min: raw.y_min,
+            y_max: raw.y_max,
+            stronghold_count: raw.stronghold_count,
+            stronghold_distance: raw.stronghold_distance,
+            stronghold_spread: raw.stronghold_spread,
+            end_gateway: raw.end_gateway != 0,
+            gpu_spawn: raw.gpu_spawn_algorithm != 0,
+            gpu_stronghold: raw.gpu_stronghold != 0,
+            gpu_end_gateway: raw.gpu_end_gateway != 0,
+            default: id == unsafe { mcseed_default_version_id() },
+        }
+    }
+
+    pub fn all() -> Vec<Self> {
+        (0..unsafe { mcseed_version_count() })
+            .map(Self::at)
+            .collect()
+    }
+
+    fn list_command(self, kind: &str) -> String {
+        if self.default {
+            format!("mcseed-finder list {kind}")
+        } else {
+            format!("mcseed-finder --mc-version {} list {kind}", self.name)
+        }
+    }
+
+    pub fn resolve(name: &str) -> Result<Self> {
+        let id = CString::new(name).map_or(-1, |name| unsafe {
+            mcseed_version_id_from_name(name.as_ptr())
+        });
+        if id < 0 {
+            if is_zh() {
+                bail!(
+                    "不支持 Minecraft 版本 {name:?}，请运行 `mcseed-finder list versions` 查看可用版本"
+                );
+            }
+            bail!(
+                "unsupported Minecraft version {name:?}. Run `mcseed-finder list versions` for supported versions"
+            );
+        }
+        Ok(Self::at(id))
+    }
+}
+
+impl Default for Version {
+    fn default() -> Self {
+        Self::at(unsafe { mcseed_default_version_id() })
+    }
+}
+
+#[repr(C)]
 struct RawContext {
     _private: [u8; 0],
 }
@@ -49,7 +143,11 @@ impl Default for RawPieceHit {
 }
 
 unsafe extern "C" {
-    fn mcseed_context_create() -> *mut RawContext;
+    fn mcseed_version_count() -> c_int;
+    fn mcseed_default_version_id() -> c_int;
+    fn mcseed_version_at(id: c_int) -> *const RawVersion;
+    fn mcseed_version_id_from_name(name: *const c_char) -> c_int;
+    fn mcseed_context_create_for_version(version_id: c_int) -> *mut RawContext;
     fn mcseed_context_destroy(context: *mut RawContext);
     fn mcseed_context_set_seed(context: *mut RawContext, seed: c_ulonglong);
     fn mcseed_spawn(context: *mut RawContext, spawn: *mut RawHit, biome_id: *mut c_int) -> c_int;
@@ -63,33 +161,41 @@ unsafe extern "C" {
     fn mcseed_estimated_spawn(context: *mut RawContext, spawn: *mut RawHit) -> c_int;
     #[cfg(test)]
     fn mcseed_estimated_spawn_reference(context: *mut RawContext, spawn: *mut RawHit) -> c_int;
-    fn mcseed_spawn_refinement_radius(radius: *mut c_uint) -> c_int;
-    fn mcseed_spawn_origin_radius(radius: *mut c_uint) -> c_int;
+    fn mcseed_spawn_refinement_radius(version_id: c_int, radius: *mut c_uint) -> c_int;
+    fn mcseed_spawn_origin_radius(version_id: c_int, radius: *mut c_uint) -> c_int;
     fn mcseed_first_end_gateway_exit(context: *mut RawContext, exit: *mut RawHit) -> c_int;
-    fn mcseed_end_gateway_gpu_margin(radius: *mut c_uint) -> c_int;
-    fn mcseed_gpu_spawn_config(config: *mut GpuSpawnConfig) -> c_int;
+    fn mcseed_end_gateway_gpu_margin(version_id: c_int, radius: *mut c_uint) -> c_int;
+    fn mcseed_gpu_spawn_config(version_id: c_int, config: *mut GpuSpawnConfig) -> c_int;
 
-    fn mcseed_biome_count() -> c_int;
-    fn mcseed_biome_name_at(index: c_int) -> *const c_char;
-    fn mcseed_biome_id_at(index: c_int) -> c_int;
-    fn mcseed_biome_dimension_at(index: c_int) -> c_int;
-    fn mcseed_biome_id_from_name(name: *const c_char) -> c_int;
-    fn mcseed_biome_name_from_id(id: c_int) -> *const c_char;
+    fn mcseed_biome_count(version_id: c_int) -> c_int;
+    fn mcseed_biome_name_at(version_id: c_int, index: c_int) -> *const c_char;
+    fn mcseed_biome_id_at(version_id: c_int, index: c_int) -> c_int;
+    fn mcseed_biome_dimension_at(version_id: c_int, index: c_int) -> c_int;
+    fn mcseed_biome_id_from_name(version_id: c_int, name: *const c_char) -> c_int;
+    fn mcseed_biome_name_from_id(version_id: c_int, id: c_int) -> *const c_char;
 
-    fn mcseed_structure_count() -> c_int;
-    fn mcseed_structure_name_at(index: c_int) -> *const c_char;
-    fn mcseed_structure_id_at(index: c_int) -> c_int;
-    fn mcseed_structure_dimension_at(index: c_int) -> c_int;
-    fn mcseed_structure_accuracy_at(index: c_int) -> c_int;
-    fn mcseed_structure_id_from_name(name: *const c_char) -> c_int;
-    fn mcseed_structure_gpu_config(structure_id: c_int, config: *mut GpuStructureConfig) -> c_int;
+    fn mcseed_structure_count(version_id: c_int) -> c_int;
+    fn mcseed_structure_name_at(version_id: c_int, index: c_int) -> *const c_char;
+    fn mcseed_structure_id_at(version_id: c_int, index: c_int) -> c_int;
+    fn mcseed_structure_dimension_at(version_id: c_int, index: c_int) -> c_int;
+    fn mcseed_structure_accuracy_at(version_id: c_int, index: c_int) -> c_int;
+    fn mcseed_structure_id_from_name(version_id: c_int, name: *const c_char) -> c_int;
+    fn mcseed_structure_gpu_config(
+        version_id: c_int,
+        structure_id: c_int,
+        config: *mut GpuStructureConfig,
+    ) -> c_int;
 
-    fn mcseed_piece_count() -> c_int;
-    fn mcseed_piece_name_at(index: c_int) -> *const c_char;
-    fn mcseed_piece_structure_id_at(index: c_int) -> c_int;
-    fn mcseed_piece_accuracy_at(index: c_int) -> c_int;
-    fn mcseed_piece_is_group_at(index: c_int) -> c_int;
-    fn mcseed_piece_selector_valid(structure_id: c_int, name: *const c_char) -> c_int;
+    fn mcseed_piece_count(version_id: c_int) -> c_int;
+    fn mcseed_piece_name_at(version_id: c_int, index: c_int) -> *const c_char;
+    fn mcseed_piece_structure_id_at(version_id: c_int, index: c_int) -> c_int;
+    fn mcseed_piece_accuracy_at(version_id: c_int, index: c_int) -> c_int;
+    fn mcseed_piece_is_group_at(version_id: c_int, index: c_int) -> c_int;
+    fn mcseed_piece_selector_valid(
+        version_id: c_int,
+        structure_id: c_int,
+        name: *const c_char,
+    ) -> c_int;
 
     fn mcseed_find_biomes(
         context: *mut RawContext,
@@ -212,6 +318,7 @@ pub(crate) struct GpuCandidate {
 }
 
 pub(crate) const GPU_SPAWN_MULTI_NOISE_ORIGIN_BIAS: u32 = 1;
+const GPU_SPAWN_MULTI_NOISE_QUARTIC: u32 = 2;
 pub(crate) const GPU_SPAWN_NOISE_COUNT: usize = 6;
 pub(crate) const GPU_SPAWN_TARGET_COUNT: usize = 7;
 pub(crate) const GPU_SPAWN_MAX_PERLINS: usize = 48;
@@ -385,8 +492,8 @@ pub(crate) struct NativeSpawn {
 }
 
 impl NativeSpawn {
-    pub fn into_info(self) -> Result<SpawnInfo> {
-        let biome = biome_name(self.biome_id).ok_or_else(|| {
+    pub fn into_info(self, version: Version) -> Result<SpawnInfo> {
+        let biome = biome_name(version, self.biome_id).ok_or_else(|| {
             if is_zh() {
                 anyhow!("出生点返回了未知生物群系 ID {}", self.biome_id)
             } else {
@@ -402,19 +509,20 @@ impl NativeSpawn {
 }
 
 pub struct NativeContext {
+    pub version: Version,
     raw: NonNull<RawContext>,
 }
 
 impl NativeContext {
-    pub fn new() -> Result<Self> {
-        let raw = unsafe { mcseed_context_create() };
+    pub fn new(version: Version) -> Result<Self> {
+        let raw = unsafe { mcseed_context_create_for_version(version.id) };
         let raw = NonNull::new(raw).ok_or_else(|| {
             anyhow!(
                 "{}",
                 tr("failed to allocate world generator", "无法分配世界生成器")
             )
         })?;
-        Ok(Self { raw })
+        Ok(Self { raw, version })
     }
 
     pub fn set_seed(&mut self, seed: i64) {
@@ -463,7 +571,7 @@ impl NativeContext {
     }
 
     pub fn spawn(&mut self) -> Result<SpawnInfo> {
-        self.spawn_raw()?.into_info()
+        self.spawn_raw()?.into_info(self.version)
     }
 
     pub(crate) fn first_end_gateway_exit(&mut self) -> Result<Position> {
@@ -500,7 +608,10 @@ impl NativeContext {
         let status = unsafe { mcseed_estimated_spawn_reference(self.raw.as_ptr(), &mut raw_hit) };
         ensure_status(
             status,
-            tr("estimate spawn with reference algorithm", "使用参考算法估算出生点"),
+            tr(
+                "estimate spawn with reference algorithm",
+                "使用参考算法估算出生点",
+            ),
         )?;
         Ok(Position {
             x: raw_hit.x,
@@ -602,7 +713,10 @@ impl NativeContext {
         if selectors.is_empty() {
             bail!(
                 "{}",
-                tr("piece selector list cannot be empty", "子结构选择器不能为空")
+                tr(
+                    "piece selector list cannot be empty",
+                    "子结构选择器不能为空"
+                )
             );
         }
         let selectors = selectors
@@ -671,7 +785,10 @@ impl NativeContext {
         };
         ensure_status(
             status,
-            tr("locate nearest stronghold portal room", "定位最近要塞传送门房"),
+            tr(
+                "locate nearest stronghold portal room",
+                "定位最近要塞传送门房",
+            ),
         )?;
         native_piece_hit(raw_hit)
     }
@@ -680,10 +797,10 @@ impl NativeContext {
 fn native_piece_hit(hit: RawPieceHit) -> Result<NativePieceHit> {
     let eye_mask = match hit.eye_mask {
         -1 => None,
-        0..=0x0fff => Some(u16::try_from(hit.eye_mask).context(tr(
-            "invalid end portal eye mask",
-            "末地传送门眼框掩码无效",
-        ))?),
+        0..=0x0fff => Some(
+            u16::try_from(hit.eye_mask)
+                .context(tr("invalid end portal eye mask", "末地传送门眼框掩码无效"))?,
+        ),
         value => {
             if is_zh() {
                 bail!("末地传送门眼框掩码超出 12 位范围：{value}");
@@ -714,18 +831,21 @@ impl Drop for NativeContext {
     }
 }
 
-pub fn biomes() -> Result<Vec<BiomeInfo>> {
-    let count = unsafe { mcseed_biome_count() };
+pub fn biomes(version: Version) -> Result<Vec<BiomeInfo>> {
+    let count = unsafe { mcseed_biome_count(version.id) };
     if count < 0 {
-        bail!("{}", tr("failed to read biome registry", "读取生物群系列表失败"));
+        bail!(
+            "{}",
+            tr("failed to read biome registry", "读取生物群系列表失败")
+        );
     }
     (0..count)
         .map(|index| {
-            let id = unsafe { mcseed_biome_id_at(index) };
-            let dimension = unsafe { mcseed_biome_dimension_at(index) };
+            let id = unsafe { mcseed_biome_id_at(version.id, index) };
+            let dimension = unsafe { mcseed_biome_dimension_at(version.id, index) };
             Ok(BiomeInfo {
                 id,
-                name: required_c_string(unsafe { mcseed_biome_name_at(index) })?,
+                name: required_c_string(unsafe { mcseed_biome_name_at(version.id, index) })?,
                 dimension: Dimension::from_raw(dimension).ok_or_else(|| {
                     if is_zh() {
                         anyhow!("生物群系 {id} 的维度无效：{dimension}")
@@ -738,16 +858,19 @@ pub fn biomes() -> Result<Vec<BiomeInfo>> {
         .collect()
 }
 
-pub fn structures() -> Result<Vec<StructureInfo>> {
-    let count = unsafe { mcseed_structure_count() };
+pub fn structures(version: Version) -> Result<Vec<StructureInfo>> {
+    let count = unsafe { mcseed_structure_count(version.id) };
     if count < 0 {
-        bail!("{}", tr("failed to read structure registry", "读取结构列表失败"));
+        bail!(
+            "{}",
+            tr("failed to read structure registry", "读取结构列表失败")
+        );
     }
     (0..count)
         .map(|index| {
-            let id = unsafe { mcseed_structure_id_at(index) };
-            let dimension = unsafe { mcseed_structure_dimension_at(index) };
-            let accuracy = match unsafe { mcseed_structure_accuracy_at(index) } {
+            let id = unsafe { mcseed_structure_id_at(version.id, index) };
+            let dimension = unsafe { mcseed_structure_dimension_at(version.id, index) };
+            let accuracy = match unsafe { mcseed_structure_accuracy_at(version.id, index) } {
                 0 => StructureAccuracy::PlacementAndBiome,
                 1 => StructureAccuracy::ApproximateTerrain,
                 2 => StructureAccuracy::CandidateOnly,
@@ -761,7 +884,7 @@ pub fn structures() -> Result<Vec<StructureInfo>> {
             };
             Ok(StructureInfo {
                 id,
-                name: required_c_string(unsafe { mcseed_structure_name_at(index) })?,
+                name: required_c_string(unsafe { mcseed_structure_name_at(version.id, index) })?,
                 dimension: Dimension::from_raw(dimension).ok_or_else(|| {
                     if is_zh() {
                         anyhow!("结构 {id} 的维度无效：{dimension}")
@@ -775,15 +898,18 @@ pub fn structures() -> Result<Vec<StructureInfo>> {
         .collect()
 }
 
-pub fn pieces() -> Result<Vec<PieceInfo>> {
-    let count = unsafe { mcseed_piece_count() };
+pub fn pieces(version: Version) -> Result<Vec<PieceInfo>> {
+    let count = unsafe { mcseed_piece_count(version.id) };
     if count < 0 {
-        bail!("{}", tr("failed to read piece registry", "读取子结构列表失败"));
+        bail!(
+            "{}",
+            tr("failed to read piece registry", "读取子结构列表失败")
+        );
     }
     (0..count)
         .map(|index| {
-            let structure_id = unsafe { mcseed_piece_structure_id_at(index) };
-            let accuracy = match unsafe { mcseed_piece_accuracy_at(index) } {
+            let structure_id = unsafe { mcseed_piece_structure_id_at(version.id, index) };
+            let accuracy = match unsafe { mcseed_piece_accuracy_at(version.id, index) } {
                 0 => PieceAccuracy::Exact,
                 1 => PieceAccuracy::ApproximateTerrain,
                 2 => PieceAccuracy::Partial,
@@ -795,7 +921,7 @@ pub fn pieces() -> Result<Vec<PieceInfo>> {
                     }
                 }
             };
-            let is_group = match unsafe { mcseed_piece_is_group_at(index) } {
+            let is_group = match unsafe { mcseed_piece_is_group_at(version.id, index) } {
                 0 => false,
                 1 => true,
                 value => {
@@ -808,7 +934,7 @@ pub fn pieces() -> Result<Vec<PieceInfo>> {
             };
             Ok(PieceInfo {
                 structure_id,
-                name: required_c_string(unsafe { mcseed_piece_name_at(index) })?,
+                name: required_c_string(unsafe { mcseed_piece_name_at(version.id, index) })?,
                 accuracy,
                 is_group,
             })
@@ -816,47 +942,50 @@ pub fn pieces() -> Result<Vec<PieceInfo>> {
         .collect()
 }
 
-pub fn biome_by_name(name: &str) -> Result<BiomeInfo> {
+pub fn biome_by_name(version: Version, name: &str) -> Result<BiomeInfo> {
     let normalized = normalize_resource_name(name);
     let c_name = CString::new(normalized.as_str()).context(tr(
         "biome name contains NUL byte",
         "生物群系名称包含 NUL 字符",
     ))?;
-    let id = unsafe { mcseed_biome_id_from_name(c_name.as_ptr()) };
+    let id = unsafe { mcseed_biome_id_from_name(version.id, c_name.as_ptr()) };
     if id < 0 {
+        let command = version.list_command("biomes");
         if is_zh() {
-            bail!("未知生物群系 {name:?}；运行 `mcseed-finder list biomes` 查看名称");
+            bail!("未知生物群系 {name:?}；运行 `{command}` 查看名称");
         } else {
-            bail!("unknown biome {name:?}; run `mcseed-finder list biomes` to list valid names");
+            bail!("unknown biome {name:?}; run `{command}` to list valid names");
         }
     }
-    let info = biomes()?.into_iter().find(|candidate| candidate.id == id).ok_or_else(|| {
-        if is_zh() {
-            anyhow!("生物群系注册表中缺少 ID {id}")
-        } else {
-            anyhow!("biome registry missing ID {id}")
-        }
-    })?;
+    let info = biomes(version)?
+        .into_iter()
+        .find(|candidate| candidate.id == id)
+        .ok_or_else(|| {
+            if is_zh() {
+                anyhow!("生物群系注册表中缺少 ID {id}")
+            } else {
+                anyhow!("biome registry missing ID {id}")
+            }
+        })?;
     Ok(info)
 }
 
-pub fn structure_by_name(name: &str) -> Result<StructureInfo> {
+pub fn structure_by_name(version: Version, name: &str) -> Result<StructureInfo> {
     let normalized = normalize_resource_name(name);
     let c_name = CString::new(normalized.as_str()).context(tr(
         "structure name contains NUL byte",
         "结构名称包含 NUL 字符",
     ))?;
-    let id = unsafe { mcseed_structure_id_from_name(c_name.as_ptr()) };
+    let id = unsafe { mcseed_structure_id_from_name(version.id, c_name.as_ptr()) };
     if id < 0 {
+        let command = version.list_command("structures");
         if is_zh() {
-            bail!("未知结构 {name:?}；运行 `mcseed-finder list structures` 查看名称");
+            bail!("未知结构 {name:?}；运行 `{command}` 查看名称");
         } else {
-            bail!(
-                "unknown structure {name:?}; run `mcseed-finder list structures` to list valid names"
-            );
+            bail!("unknown structure {name:?}; run `{command}` to list valid names");
         }
     }
-    structures()?
+    structures(version)?
         .into_iter()
         .find(|candidate| candidate.id == id)
         .ok_or_else(|| {
@@ -868,9 +997,12 @@ pub fn structure_by_name(name: &str) -> Result<StructureInfo> {
         })
 }
 
-pub(crate) fn gpu_structure_config(structure_id: i32) -> Result<Option<GpuStructureConfig>> {
+pub(crate) fn gpu_structure_config(
+    version: Version,
+    structure_id: i32,
+) -> Result<Option<GpuStructureConfig>> {
     let mut config = GpuStructureConfig::default();
-    match unsafe { mcseed_structure_gpu_config(structure_id, &mut config) } {
+    match unsafe { mcseed_structure_gpu_config(version.id, structure_id, &mut config) } {
         1 => {
             if config.kind <= 0 || config.region_size <= 0 || config.chunk_range <= 0 {
                 if is_zh() {
@@ -902,9 +1034,9 @@ pub(crate) fn gpu_structure_config(structure_id: i32) -> Result<Option<GpuStruct
     }
 }
 
-pub(crate) fn spawn_refinement_radius() -> Result<Option<u32>> {
+pub(crate) fn spawn_refinement_radius(version: Version) -> Result<Option<u32>> {
     let mut radius = 0;
-    match unsafe { mcseed_spawn_refinement_radius(&mut radius) } {
+    match unsafe { mcseed_spawn_refinement_radius(version.id, &mut radius) } {
         1 => Ok(Some(radius)),
         0 => Ok(None),
         status => {
@@ -917,9 +1049,9 @@ pub(crate) fn spawn_refinement_radius() -> Result<Option<u32>> {
     }
 }
 
-pub(crate) fn spawn_origin_radius() -> Result<Option<u32>> {
+pub(crate) fn spawn_origin_radius(version: Version) -> Result<Option<u32>> {
     let mut radius = 0;
-    match unsafe { mcseed_spawn_origin_radius(&mut radius) } {
+    match unsafe { mcseed_spawn_origin_radius(version.id, &mut radius) } {
         1 => Ok(Some(radius)),
         0 => Ok(None),
         status => {
@@ -932,9 +1064,9 @@ pub(crate) fn spawn_origin_radius() -> Result<Option<u32>> {
     }
 }
 
-pub(crate) fn end_gateway_gpu_margin() -> Result<Option<u32>> {
+pub(crate) fn end_gateway_gpu_margin(version: Version) -> Result<Option<u32>> {
     let mut radius = 0;
-    match unsafe { mcseed_end_gateway_gpu_margin(&mut radius) } {
+    match unsafe { mcseed_end_gateway_gpu_margin(version.id, &mut radius) } {
         1 => Ok(Some(radius)),
         0 => Ok(None),
         status => {
@@ -947,12 +1079,14 @@ pub(crate) fn end_gateway_gpu_margin() -> Result<Option<u32>> {
     }
 }
 
-pub(crate) fn gpu_spawn_config() -> Result<Option<GpuSpawnConfig>> {
+pub(crate) fn gpu_spawn_config(version: Version) -> Result<Option<GpuSpawnConfig>> {
     let mut config = GpuSpawnConfig::default();
-    match unsafe { mcseed_gpu_spawn_config(&mut config) } {
+    match unsafe { mcseed_gpu_spawn_config(version.id, &mut config) } {
         1 => {
-            if config.algorithm != GPU_SPAWN_MULTI_NOISE_ORIGIN_BIAS
-                || config.noise_count as usize != GPU_SPAWN_NOISE_COUNT
+            if !matches!(
+                config.algorithm,
+                GPU_SPAWN_MULTI_NOISE_ORIGIN_BIAS | GPU_SPAWN_MULTI_NOISE_QUARTIC
+            ) || config.noise_count as usize != GPU_SPAWN_NOISE_COUNT
                 || config.perlin_count as usize > GPU_SPAWN_MAX_PERLINS
                 || config.perlin_count == 0
                 || config.outer_step == 0
@@ -1060,34 +1194,33 @@ pub(crate) fn gpu_reference_pair_filter(
     matches
 }
 
-pub fn piece_selector(structure_id: i32, name: &str) -> Result<String> {
+pub fn piece_selector(version: Version, structure_id: i32, name: &str) -> Result<String> {
     let normalized = normalize_resource_name(name);
     let c_name = CString::new(normalized.as_str()).context(tr(
         "piece selector contains NUL byte",
         "子结构名称包含 NUL 字符",
     ))?;
-    let valid = unsafe { mcseed_piece_selector_valid(structure_id, c_name.as_ptr()) };
+    let valid = unsafe { mcseed_piece_selector_valid(version.id, structure_id, c_name.as_ptr()) };
     if valid == 0 {
-        let structure = structures()?
+        let command = version.list_command("pieces");
+        let structure = structures(version)?
             .into_iter()
             .find(|candidate| candidate.id == structure_id)
             .map(|candidate| candidate.name)
             .unwrap_or_else(|| structure_id.to_string());
         if is_zh() {
-            bail!(
-                "结构 {structure} 不支持子结构选择器 {name:?}；运行 `mcseed-finder list pieces` 查看名称"
-            );
+            bail!("结构 {structure} 不支持子结构选择器 {name:?}；运行 `{command}` 查看名称");
         } else {
             bail!(
-                "structure {structure} does not support piece selector {name:?}; run `mcseed-finder list pieces` to list valid names"
+                "structure {structure} does not support piece selector {name:?}; run `{command}` to list valid names"
             );
         }
     }
     Ok(normalized)
 }
 
-pub fn biome_name(id: i32) -> Option<String> {
-    optional_c_string(unsafe { mcseed_biome_name_from_id(id) })
+pub fn biome_name(version: Version, id: i32) -> Option<String> {
+    optional_c_string(unsafe { mcseed_biome_name_from_id(version.id, id) })
 }
 
 fn normalize_resource_name(value: &str) -> String {
@@ -1157,6 +1290,7 @@ fn optional_c_string(pointer: *const c_char) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::Version;
     use super::{
         GPU_SPAWN_MAX_PERLINS, GpuCandidate, GpuPairPredicate, GpuPredicate, GpuSpawnConfig,
         GpuSpawnNoise, GpuSpawnPerlin, GpuStructureConfig, NativeContext, PieceAccuracy,
@@ -1167,14 +1301,66 @@ mod tests {
 
     #[test]
     fn registries_include_26_2_additions_and_all_structure_families() {
-        let sulfur = biome_by_name("minecraft:sulfur-caves").expect("硫磺洞穴应受支持");
+        let sulfur =
+            biome_by_name(Version::default(), "minecraft:sulfur-caves").expect("硫磺洞穴应受支持");
         assert_eq!(sulfur.name, "sulfur_caves");
         assert_eq!(sulfur.dimension, Dimension::Overworld);
 
-        let fossil = structure_by_name("nether_fossil").expect("下界化石应受支持");
+        let fossil =
+            structure_by_name(Version::default(), "nether_fossil").expect("下界化石应受支持");
         assert_eq!(fossil.dimension, Dimension::Nether);
-        assert_eq!(structures().expect("结构列表").len(), 22);
-        assert!(biomes().expect("生物群系列表").len() > 50);
+        assert_eq!(structures(Version::default()).expect("结构列表").len(), 22);
+        assert!(biomes(Version::default()).expect("生物群系列表").len() > 50);
+    }
+
+    #[test]
+    fn legacy_stronghold_and_portal_scans_stop_after_three() {
+        for name in ["1.7.10", "1.8.9"] {
+            let version = Version::resolve(name).unwrap();
+            let mut context = NativeContext::new(version).unwrap();
+            let id = structure_by_name(version, "stronghold").unwrap().id;
+            context.set_seed(0);
+            let starts = context.find_structure(id, 0, 0, 30000, 4, true).unwrap();
+            assert_eq!(starts.found, 3);
+            let rooms = context
+                .find_structure_pieces(id, &["portal_room".into()], 0, 0, 30000, 4, true)
+                .unwrap();
+            assert_eq!(rooms.found, 3);
+            for (start, room) in starts.hits.iter().zip(&rooms.hits) {
+                assert_eq!(start.position, room.parent_position);
+                let portal = context
+                    .nearest_stronghold_portal(start.position.x, start.position.z)
+                    .unwrap();
+                assert_eq!(portal.position, room.position);
+                assert_eq!(portal.eye_mask, room.eye_mask);
+            }
+        }
+    }
+
+    #[test]
+    fn version_contexts_keep_distinct_spawn_algorithms_and_biome_names() {
+        let mut contexts = Version::all()
+            .into_iter()
+            .map(|v| NativeContext::new(v).unwrap())
+            .collect::<Vec<_>>();
+        for seed in [1, -1, 1] {
+            for ctx in &mut contexts {
+                let v = ctx.version;
+                ctx.set_seed(seed);
+                let estimate = ctx.estimated_spawn().unwrap();
+                assert_eq!(estimate, ctx.estimated_spawn_reference().unwrap());
+                assert_eq!(gpu_spawn_config(v).unwrap().is_some(), v.gpu_spawn);
+                let spawn = ctx.spawn().unwrap();
+                assert_eq!(biome_by_name(v, &spawn.biome).unwrap().id, spawn.biome_id);
+                if v.gpu_spawn && seed == 1 {
+                    let expected = match v.name {
+                        "26.2" | "1.21.11" | "1.21.4" => (160, 160),
+                        _ => (112, 176),
+                    };
+                    assert_eq!((spawn.position.x, spawn.position.z), expected, "{}", v.name);
+                }
+            }
+        }
     }
 
     #[test]
@@ -1190,7 +1376,7 @@ mod tests {
 
     #[test]
     fn active_version_exposes_a_complete_gpu_spawn_profile() {
-        let config = gpu_spawn_config()
+        let config = gpu_spawn_config(Version::default())
             .expect("GPU 出生点配置")
             .expect("当前版本应支持 GPU 出生点估算");
         assert_eq!(config.perlin_count, 46);
@@ -1212,12 +1398,12 @@ mod tests {
     #[test]
     fn active_version_exposes_a_cached_first_end_gateway_exit() {
         assert_eq!(
-            end_gateway_gpu_margin()
+            end_gateway_gpu_margin(Version::default())
                 .expect("末地折跃门 GPU 能力")
                 .expect("当前版本应支持末地折跃门 GPU 包络"),
             320
         );
-        let mut context = NativeContext::new().expect("末地生成器");
+        let mut context = NativeContext::new(Version::default()).expect("末地生成器");
         context.set_seed(0);
         let first = context.first_end_gateway_exit().expect("首个外岛出口");
         let cached = context.first_end_gateway_exit().expect("缓存的外岛出口");
@@ -1231,14 +1417,15 @@ mod tests {
 
     #[test]
     fn estimated_spawn_bound_contains_the_final_spawn() {
-        let radius = spawn_refinement_radius()
+        let radius = spawn_refinement_radius(Version::default())
             .expect("出生点细化能力")
             .expect("当前版本应提供严格细化半径");
         assert_eq!(radius, 125);
         let radius_squared = u64::from(radius) * u64::from(radius);
-        let mut context = NativeContext::new().expect("生成器");
-        let mut direct_context = NativeContext::new().expect("直接出生点生成器");
-        let mut supplied_context = NativeContext::new().expect("外部估算点生成器");
+        let mut context = NativeContext::new(Version::default()).expect("生成器");
+        let mut direct_context = NativeContext::new(Version::default()).expect("直接出生点生成器");
+        let mut supplied_context =
+            NativeContext::new(Version::default()).expect("外部估算点生成器");
         for seed in -16_i64..16 {
             context.set_seed(seed);
             let reference = context
@@ -1283,12 +1470,12 @@ mod tests {
 
     #[test]
     fn origin_bound_contains_the_final_spawn() {
-        let radius = spawn_origin_radius()
+        let radius = spawn_origin_radius(Version::default())
             .expect("出生点原点边界能力")
             .expect("当前版本应提供严格原点边界");
         assert_eq!(radius, 2_697);
         let radius_squared = u64::from(radius) * u64::from(radius);
-        let mut context = NativeContext::new().expect("生成器");
+        let mut context = NativeContext::new(Version::default()).expect("生成器");
         for seed in -32_i64..32 {
             context.set_seed(seed);
             let spawn = context.spawn_raw().expect("最终出生点");
@@ -1304,7 +1491,7 @@ mod tests {
     #[test]
     #[ignore = "有限规模性能与正确性验证；不纳入日常测试"]
     fn optimized_spawn_estimate_matches_reference_for_ten_thousand_seeds() {
-        let mut context = NativeContext::new().expect("生成器");
+        let mut context = NativeContext::new(Version::default()).expect("生成器");
         for seed in 0_i64..10_000 {
             context.set_seed(seed);
             let reference = context
@@ -1317,17 +1504,18 @@ mod tests {
 
     #[test]
     fn structure_aliases_are_normalized() {
-        let temple = structure_by_name("Jungle-Temple").expect("别名应受支持");
+        let temple = structure_by_name(Version::default(), "Jungle-Temple").expect("别名应受支持");
         assert_eq!(temple.name, "jungle_pyramid");
-        let mansion = structure_by_name("woodland mansion").expect("别名应受支持");
+        let mansion =
+            structure_by_name(Version::default(), "woodland mansion").expect("别名应受支持");
         assert_eq!(mansion.name, "mansion");
     }
 
     #[test]
     fn piece_registry_exposes_groups_and_exact_templates() {
-        let village = structure_by_name("village").expect("村庄注册项");
-        let shipwreck = structure_by_name("shipwreck").expect("沉船注册项");
-        let entries = pieces().expect("子结构注册表");
+        let village = structure_by_name(Version::default(), "village").expect("村庄注册项");
+        let shipwreck = structure_by_name(Version::default(), "shipwreck").expect("沉船注册项");
+        let entries = pieces(Version::default()).expect("子结构注册表");
         assert!(entries.len() > 500);
         assert!(entries.iter().any(|entry| {
             entry.structure_id == village.id && entry.name == "blacksmith" && entry.is_group
@@ -1344,19 +1532,19 @@ mod tests {
                 && entry.accuracy == PieceAccuracy::Exact
         }));
         assert_eq!(
-            piece_selector(village.id, "Blacksmith").expect("分组选择器"),
+            piece_selector(Version::default(), village.id, "Blacksmith").expect("分组选择器"),
             "blacksmith"
         );
         assert_eq!(
-            piece_selector(village.id, "Librarian").expect("职业别名"),
+            piece_selector(Version::default(), village.id, "Librarian").expect("职业别名"),
             "librarian"
         );
-        assert!(piece_selector(village.id, "not_a_house").is_err());
+        assert!(piece_selector(Version::default(), village.id, "not_a_house").is_err());
     }
 
     #[test]
     fn seed_zero_matches_known_26_2_regression_values() {
-        let mut context = NativeContext::new().expect("生成器");
+        let mut context = NativeContext::new(Version::default()).expect("生成器");
         context.set_seed(0);
         let spawn = context.spawn().expect("出生点");
         assert_eq!(
@@ -1365,7 +1553,7 @@ mod tests {
         );
         assert_eq!(spawn.biome, "forest");
 
-        let village = structure_by_name("village").expect("村庄注册项");
+        let village = structure_by_name(Version::default(), "village").expect("村庄注册项");
         let village_scan = context
             .find_structure(village.id, -32, 0, 1_024, 1, true)
             .expect("村庄扫描");
@@ -1421,7 +1609,8 @@ mod tests {
         assert_eq!((portal.position.x, portal.position.z), (-196, -1728));
         assert_eq!(portal.eye_mask, Some(0x030));
 
-        let fossil = structure_by_name("nether_fossil").expect("下界化石注册项");
+        let fossil =
+            structure_by_name(Version::default(), "nether_fossil").expect("下界化石注册项");
         let fossil_scan = context
             .find_structure(fossil.id, -4, 0, 512, 1, true)
             .expect("下界化石扫描");

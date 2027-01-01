@@ -554,7 +554,9 @@ fn random_only_options_reject_sequential_or_mixed_modes() {
 
     let missing_mode = run(&["find", "--random-seed", "42"]);
     assert_eq!(missing_mode.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&missing_mode.stderr).contains("can only be used in random mode"));
+    assert!(
+        String::from_utf8_lossy(&missing_mode.stderr).contains("can only be used in random mode")
+    );
 
     let zero_attempts = run(&["find", "--random", "--max-attempts", "0"]);
     assert_eq!(zero_attempts.status.code(), Some(2));
@@ -720,6 +722,9 @@ fn build_and_runtime_inputs_do_not_reference_ignored_game_sources() {
         include_str!("../native/jigsaw.c"),
         include_str!("../native/jigsaw.h"),
         include_str!("../native/version.h"),
+        include_str!("../native/version.c"),
+        include_str!("../native/gpu/spawn_config.c"),
+        include_str!("../native/gpu/spawn.h"),
         include_str!("../native/gpu/abi.h"),
         include_str!("../native/gpu/placement.h"),
         include_str!("../native/gpu/reference.c"),
@@ -752,7 +757,9 @@ fn cli_language_defaults_to_english_and_switches_between_en_and_zh() {
         .output()
         .expect("CLI should start");
     assert!(default_short_help.status.success());
-    assert!(String::from_utf8_lossy(&default_short_help.stdout).contains("Minecraft Java seed finder"));
+    assert!(
+        String::from_utf8_lossy(&default_short_help.stdout).contains("Minecraft Java seed finder")
+    );
 
     let default_help = Command::new(env!("CARGO_BIN_EXE_mcseed-finder"))
         .arg("--help")
@@ -803,4 +810,299 @@ fn cli_language_defaults_to_english_and_switches_between_en_and_zh() {
         .expect("CLI should start");
     assert_eq!(zh_error.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&zh_error.stderr).contains("错误：未知结构"));
+}
+
+const VERSIONS: [&str; 12] = [
+    "26.2", "1.21.11", "1.21.4", "1.21.1", "1.20.6", "1.20.1", "1.19.4", "1.18.2", "1.16.5",
+    "1.12.2", "1.8.9", "1.7.10",
+];
+
+fn list_json(kind: &str, version: &str) -> Vec<Value> {
+    let output = run(&["list", kind, "--json", "--mc-version", version]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+#[test]
+fn version_registry_matches_available_biomes_structures_and_pieces() {
+    let versions = list_json("versions", "26.2");
+    assert_eq!(versions.len(), VERSIONS.len());
+    for (index, name) in VERSIONS.into_iter().enumerate() {
+        let since = |release: &str| index <= VERSIONS.iter().position(|&v| v == release).unwrap();
+        let version = versions.iter().find(|v| v["name"] == name).unwrap();
+        let modern = since("1.18.2");
+        let gateway = since("1.12.2");
+        assert_eq!(version["default"], name == "26.2");
+        assert_eq!(version["y_min"], if modern { -64 } else { 0 });
+        assert_eq!(version["y_max"], if modern { 319 } else { 255 });
+        assert_eq!(version["stronghold_count"], if gateway { 128 } else { 3 });
+        assert_eq!(version["end_gateway"], gateway);
+        assert_eq!(version["gpu_end_gateway"], gateway);
+        assert_eq!(version["gpu_stronghold"], since("1.19.4"));
+        assert_eq!(version["gpu_spawn"], modern);
+
+        let biomes = list_json("biomes", name);
+        let has_biome = |key: &str| biomes.iter().any(|v| v["name"] == key);
+        assert!(has_biome("forest") && has_biome("the_end"));
+        assert_eq!(has_biome("sulfur_caves"), name == "26.2");
+        assert_eq!(has_biome("pale_garden"), since("1.21.4"));
+        assert_eq!(has_biome("cherry_grove"), since("1.20.1"));
+        assert_eq!(has_biome("deep_dark"), since("1.19.4"));
+        assert_eq!(has_biome("lush_caves"), modern);
+        assert_eq!(has_biome("basalt_deltas"), since("1.16.5"));
+
+        let structures = list_json("structures", name);
+        let has_structure = |key: &str| structures.iter().any(|v| v["name"] == key);
+        for key in [
+            "village",
+            "fortress",
+            "stronghold",
+            "mineshaft",
+            "desert_pyramid",
+        ] {
+            assert!(has_structure(key), "{name} {key}");
+        }
+        assert_eq!(has_structure("trial_chambers"), since("1.21.1"));
+        assert_eq!(has_structure("trail_ruins"), since("1.20.1"));
+        assert_eq!(has_structure("ancient_city"), since("1.19.4"));
+        assert_eq!(has_structure("nether_fossil"), since("1.16.5"));
+        assert_eq!(has_structure("end_city"), gateway);
+        assert_eq!(has_structure("monument"), name != "1.7.10");
+
+        let pieces = list_json("pieces", name);
+        assert!(
+            pieces
+                .iter()
+                .all(|p| has_structure(p["structure"].as_str().unwrap()))
+        );
+        assert!(pieces.iter().any(|p| p["name"] == "stronghold/portal_room"));
+        assert_eq!(
+            pieces.iter().any(|p| p["structure"] == "village"),
+            name == "26.2"
+        );
+    }
+}
+
+#[test]
+fn json_version_drives_generation_and_cli_overrides_it_before_validation() {
+    let path = std::env::temp_dir().join(format!("mcseed-versions-{}.json", std::process::id()));
+    let config = path.to_str().unwrap();
+    for version in VERSIONS {
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "version": version,
+                "conditions": [{"type": "stronghold_eyes", "min_eyes": 0, "max_eyes": 12}]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let output = run(&["check", "0", "--config", config, "--format", "jsonl"]);
+        assert!(
+            output.status.success(),
+            "{version}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = &json_lines(&output)[0];
+        assert_eq!(report["version"], version);
+        let (x, y, z, biome, mask) = match version {
+            "1.7.10" => (44, 68, 176, "plains", 0),
+            "1.8.9" => (44, 68, 176, "plains", 16),
+            "1.12.2" => (44, 68, 176, "plains", 1025),
+            "1.16.5" => (16, 67, 32, "forest", 128),
+            "1.18.2" => (-32, 65, 0, "forest", 512),
+            _ => (-32, 65, 0, "forest", 48),
+        };
+        assert_eq!(
+            report["spawn"]["position"],
+            serde_json::json!({"x":x,"y":y,"z":z})
+        );
+        assert_eq!(report["spawn"]["biome"], biome);
+        let portal = &report["filter"]["children"][0]["hits"][0];
+        assert_eq!(portal["eye_mask"], mask);
+        assert_eq!(portal["eye_count"], (mask as u32).count_ones());
+    }
+    std::fs::write(&path, r#"{"version":"1.7.10","conditions":[{"type":"biome_near","any_of":["the_end"],"anchor":"end_gateway","radius":0,"min_count":0,"max_count":1}]}"#).unwrap();
+    let invalid = run(&["check", "0", "--config", config]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("end_gateway"));
+    let override_version = run(&[
+        "--mc-version",
+        "1.20.1",
+        "check",
+        "0",
+        "--config",
+        config,
+        "--format",
+        "jsonl",
+    ]);
+    assert!(override_version.status.success());
+    assert_eq!(json_lines(&override_version)[0]["version"], "1.20.1");
+    std::fs::write(&path, r#"{"version":"unknown"}"#).unwrap();
+    assert_eq!(
+        run(&["check", "0", "--config", config]).status.code(),
+        Some(2)
+    );
+    let forced = run(&[
+        "find",
+        "--mc-version",
+        "1.20.6",
+        "--config",
+        config,
+        "--end",
+        "1",
+        "--count",
+        "1",
+        "--format",
+        "jsonl",
+    ]);
+    assert!(forced.status.success());
+    assert_eq!(json_lines(&forced)[0]["version"], "1.20.6");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn runtime_version_preserves_defaults_and_rejects_unavailable_targets() {
+    for kind in ["biomes", "structures", "pieces"] {
+        let default = run(&["list", kind, "--json"]);
+        let explicit = run(&["--mc-version", "26.2", "list", kind, "--json"]);
+        assert_eq!(default.stdout, explicit.stdout);
+    }
+    let default = run(&["check", "1", "--format", "jsonl"]);
+    let explicit = run(&["check", "1", "--mc-version", "26.2", "--format", "jsonl"]);
+    assert_eq!(default.stdout, explicit.stdout);
+    assert_eq!(json_lines(&default)[0]["version"], "26.2");
+    let version = run(&["-V"]);
+    assert!(version.status.success());
+    assert_eq!(version.stdout, run(&["--version"]).stdout);
+    for language in ["zh", "en"] {
+        let help = run(&["--lang", language, "check", "--help"]);
+        let text = String::from_utf8_lossy(&help.stdout);
+        assert!(text.contains("--mc-version <VERSION>") && text.contains("26.2"));
+    }
+    for (version, y, valid) in [
+        ("1.16.5", "-1", false),
+        ("1.16.5", "0..255", true),
+        ("1.12.2", "256", false),
+        ("1.18.2", "-64..319", true),
+        ("1.21.1", "320", false),
+    ] {
+        let spec = format!("overworld:forest:0:{y}");
+        let result = run(&["check", "0", "--mc-version", version, "--biome-near", &spec]);
+        assert_eq!(result.status.code() == Some(2), !valid, "{version} {y}");
+    }
+    let invalid = run(&["--lang", "zh", "--mc-version", "unknown", "list", "biomes"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("不支持 Minecraft 版本"));
+    for (version, flag, value) in [
+        ("1.12.2", "--structure-near", "bastion:64"),
+        ("1.7.10", "--structure-near", "ocean_monument:64"),
+        ("1.8.9", "--piece-near", "end_city:ship:512"),
+        ("1.21.11", "--spawn-biome", "sulfur_caves"),
+        ("1.20.1", "--piece-near", "village:blacksmith:64"),
+        (
+            "1.20.6",
+            "--piece-near",
+            "village:village/plains/houses/plains_weaponsmith_1:64",
+        ),
+    ] {
+        assert_eq!(
+            run(&["check", "0", "--mc-version", version, flag, value])
+                .status
+                .code(),
+            Some(2)
+        );
+    }
+}
+
+#[test]
+fn legacy_scans_support_fortress_pieces_and_origin_in_the_end() {
+    for version in ["1.7.10", "1.8.9"] {
+        let output = run(&[
+            "--mc-version",
+            version,
+            "check",
+            "0",
+            "--format",
+            "jsonl",
+            "--biome-near",
+            "end:the_end:0",
+            "--structure-near",
+            "village:4096",
+            "--structure-near",
+            "fortress:512",
+            "--structure-near",
+            "desert_pyramid:4096",
+            "--piece-near",
+            "fortress:blaze_spawner:512",
+            "--piece-near",
+            "stronghold:portal_room:4096",
+        ]);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = &json_lines(&output)[0];
+        let children = report["filter"]["children"].as_array().unwrap();
+        let end = children
+            .iter()
+            .find(|c| c["condition"] == "biome_near")
+            .unwrap();
+        assert_eq!(
+            end["hits"][0]["position"],
+            serde_json::json!({"x":0,"y":64,"z":0})
+        );
+        assert!(end["description"].as_str().unwrap().contains("origin"));
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn gpu_and_cpu_search_match_for_all_runtime_versions_when_available() {
+    for version in VERSIONS {
+        let search = |backend: &str| {
+            run(&[
+                "find",
+                "--mc-version",
+                version,
+                "--start",
+                "-12",
+                "--end",
+                "12",
+                "--threads",
+                "3",
+                "--batch-size",
+                "8",
+                "--count",
+                "24",
+                "--structure-near",
+                "village:512",
+                "--accelerator",
+                backend,
+                "--format",
+                "jsonl",
+            ])
+        };
+        let gpu = search(COMPILED_GPU_BACKEND);
+        let stderr = String::from_utf8_lossy(&gpu.stderr);
+        if stderr.contains("devices detected") || stderr.contains("detect GPU devices failed") {
+            return;
+        }
+        assert!(gpu.status.success(), "{version}: {stderr}");
+        let cpu = search("cpu");
+        assert!(cpu.status.success());
+        assert_eq!(json_lines(&gpu), json_lines(&cpu), "{version}");
+        assert!(stderr.contains(&format!("Search backend: {COMPILED_GPU_BACKEND}:")));
+        let modern = !matches!(version, "1.7.10" | "1.8.9" | "1.12.2" | "1.16.5");
+        assert_eq!(
+            stderr.contains("GPU outer spawn coarse filter:"),
+            modern,
+            "{version}"
+        );
+    }
 }

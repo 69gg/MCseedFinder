@@ -24,8 +24,15 @@ enum {
 };
 
 enum {
+    MCSEED_END_GATEWAY_COUNT = 20,
+    MCSEED_END_GATEWAY_RING_RADIUS = 96,
+    MCSEED_END_GATEWAY_LINK_DISTANCE = 1024,
+};
+
+enum {
     MCSEED_GPU_SPAWN_UNSUPPORTED = 0,
     MCSEED_GPU_SPAWN_MULTI_NOISE_ORIGIN_BIAS = 1,
+    MCSEED_GPU_SPAWN_MULTI_NOISE_QUARTIC = 2,
 };
 
 enum {
@@ -120,6 +127,7 @@ typedef struct McSeedGpuSpawnConfig {
     uint32_t inner_step;
     /* Maximum horizontal displacement caused by final chunk-centre rounding. */
     uint32_t output_rounding_radius;
+    /* Distance multiplier, or squared origin divisor for quartic bias. */
     uint64_t fitness_scale;
     McSeedGpuSpawnNoise noises[MCSEED_GPU_SPAWN_NOISE_COUNT];
     McSeedGpuSpawnPerlin perlins[MCSEED_GPU_SPAWN_MAX_PERLINS];
@@ -144,8 +152,8 @@ _Static_assert(sizeof(McSeedGpuSpawnPerlin) == 56, "GPU spawn Perlin ABI changed
 _Static_assert(sizeof(McSeedGpuSpawnConfig) == 2984, "GPU spawn config ABI changed");
 #endif
 
-/** Return 1 and fill config when the active version supports GPU spawn estimation. */
-int32_t mcseed_gpu_spawn_config(McSeedGpuSpawnConfig *config);
+/** Return 1 and fill config when the selected version supports GPU spawn estimation. */
+int32_t mcseed_gpu_spawn_config(int32_t version_id, McSeedGpuSpawnConfig *config);
 
 /** CPU implementation of the exact same conservative placement prefilter. */
 void mcseed_gpu_reference_filter(

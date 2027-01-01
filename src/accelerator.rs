@@ -107,6 +107,7 @@ impl AcceleratorInfo {
 
 #[derive(Debug)]
 pub struct GpuPlan {
+    version: native::Version,
     pub(crate) configs: Vec<GpuStructureConfig>,
     pub(crate) predicates: Vec<GpuPredicate>,
     coarse_predicates: Option<Vec<GpuPredicate>>,
@@ -120,6 +121,7 @@ pub struct GpuPlan {
 impl GpuPlan {
     fn compile(filter: &CompiledFilter) -> Result<Self> {
         let mut plan = Self {
+            version: filter.version,
             configs: Vec::new(),
             predicates: Vec::new(),
             coarse_predicates: None,
@@ -153,7 +155,7 @@ impl GpuPlan {
             } if *min_count > 0 => {
                 let configs = targets
                     .iter()
-                    .map(|target| native::gpu_structure_config(target.id))
+                    .map(|target| native::gpu_structure_config(self.version, target.id))
                     .collect::<Result<Vec<_>>>()?;
                 if configs.iter().all(Option::is_some) {
                     self.push_predicate(
@@ -171,7 +173,7 @@ impl GpuPlan {
                 min_count,
                 ..
             } if *min_count > 0 => {
-                if let Some(config) = native::gpu_structure_config(parent.id)? {
+                if let Some(config) = native::gpu_structure_config(self.version, parent.id)? {
                     // 一个或多个匹配部件都必然要求至少有一个父结构候选。
                     self.push_predicate([config].into_iter(), *anchor, *radius, 1)?;
                 }
@@ -200,7 +202,7 @@ impl GpuPlan {
                 (GPU_ANCHOR_NETHER_SPAWN, 0, 0, radius)
             }
             Anchor::EndGateway => {
-                let Some(margin) = native::end_gateway_gpu_margin()? else {
+                let Some(margin) = native::end_gateway_gpu_margin(self.version)? else {
                     return Ok(());
                 };
                 let radius = radius.checked_add(margin).ok_or_else(|| {
@@ -228,7 +230,10 @@ impl GpuPlan {
         let count = end.checked_sub(offset).ok_or_else(|| {
             anyhow!(
                 "{}",
-                tr("GPU structure config range overflow", "GPU 结构配置范围溢出")
+                tr(
+                    "GPU structure config range overflow",
+                    "GPU 结构配置范围溢出"
+                )
             )
         })?;
         if count == 0 {
@@ -256,7 +261,7 @@ impl GpuPlan {
         if !self.needs_spawn || self.predicates.is_empty() {
             return Ok(());
         }
-        let Some(spawn_radius) = native::spawn_refinement_radius()? else {
+        let Some(spawn_radius) = native::spawn_refinement_radius(self.version)? else {
             return Ok(());
         };
         // floor(x / 8) 在每个轴上最多再引入不足 1 格的取整误差；
@@ -286,10 +291,10 @@ impl GpuPlan {
         if self.coarse_predicates.is_none() {
             return Ok(());
         }
-        let Some(config) = native::gpu_spawn_config()? else {
+        let Some(config) = native::gpu_spawn_config(self.version)? else {
             return Ok(());
         };
-        let Some(refinement_radius) = native::spawn_refinement_radius()? else {
+        let Some(refinement_radius) = native::spawn_refinement_radius(self.version)? else {
             return Ok(());
         };
         let spawn_radius = config
@@ -351,14 +356,17 @@ impl GpuPlan {
         if self.coarse_predicates.is_none() {
             return Ok(());
         }
-        let Some(spawn_radius) = native::spawn_origin_radius()? else {
+        let Some(spawn_radius) = native::spawn_origin_radius(self.version)? else {
             return Ok(());
         };
         // floor(x / 8) 在每个轴上引入不足一格的误差；两格覆盖二维误差。
         let nether_radius = spawn_radius.div_ceil(8).checked_add(2).ok_or_else(|| {
             anyhow!(
                 "{}",
-                tr("Nether spawn origin radius overflow", "下界出生点原点半径溢出")
+                tr(
+                    "Nether spawn origin radius overflow",
+                    "下界出生点原点半径溢出"
+                )
             )
         })?;
 
@@ -367,15 +375,16 @@ impl GpuPlan {
             match predicate.anchor_kind {
                 GPU_ANCHOR_SPAWN => {
                     predicate.anchor_kind = GPU_ANCHOR_ORIGIN;
-                    predicate.radius = predicate.radius.checked_add(spawn_radius).ok_or_else(|| {
-                        anyhow!(
-                            "{}",
-                            tr(
-                                "pre-spawn Overworld structure envelope radius overflow",
-                                "出生点前主世界结构包络半径溢出",
+                    predicate.radius =
+                        predicate.radius.checked_add(spawn_radius).ok_or_else(|| {
+                            anyhow!(
+                                "{}",
+                                tr(
+                                    "pre-spawn Overworld structure envelope radius overflow",
+                                    "出生点前主世界结构包络半径溢出",
+                                )
                             )
-                        )
-                    })?;
+                        })?;
                 }
                 GPU_ANCHOR_NETHER_SPAWN => {
                     predicate.anchor_kind = GPU_ANCHOR_ORIGIN;
@@ -820,7 +829,7 @@ impl SearchAccelerator {
         };
         let spawn_config = plan
             .needs_spawn()
-            .then(native::gpu_spawn_config)
+            .then(|| native::gpu_spawn_config(plan.version))
             .transpose()?
             .flatten();
         let backends = match (|| -> Result<_> {
@@ -1182,10 +1191,8 @@ impl BackendContext {
     }
 
     fn device_name(device: u32) -> Result<String> {
-        let device = c_int::try_from(device).context(tr(
-            "GPU device index exceeds i32",
-            "GPU 设备索引超出 i32",
-        ))?;
+        let device = c_int::try_from(device)
+            .context(tr("GPU device index exceeds i32", "GPU 设备索引超出 i32"))?;
         let mut name = [0 as c_char; DEVICE_NAME_CAPACITY];
         let mut error = error_buffer();
         let status = unsafe {
@@ -1197,7 +1204,11 @@ impl BackendContext {
                 error.len(),
             )
         };
-        ensure_backend_status(status, &error, tr("read GPU device name", "读取 GPU 设备名称"))?;
+        ensure_backend_status(
+            status,
+            &error,
+            tr("read GPU device name", "读取 GPU 设备名称"),
+        )?;
         Ok(unsafe { CStr::from_ptr(name.as_ptr()) }
             .to_string_lossy()
             .into_owned())
@@ -1219,10 +1230,8 @@ impl BackendContext {
         pair_predicates: &[GpuPairPredicate],
         spawn_config: Option<&GpuSpawnConfig>,
     ) -> Result<Self> {
-        let device = c_int::try_from(device).context(tr(
-            "GPU device index exceeds i32",
-            "GPU 设备索引超出 i32",
-        ))?;
+        let device = c_int::try_from(device)
+            .context(tr("GPU device index exceeds i32", "GPU 设备索引超出 i32"))?;
         let mut error = error_buffer();
         let predicates_pointer = if predicates.is_empty() {
             std::ptr::null()
@@ -1549,9 +1558,15 @@ fn ensure_backend_status(status: i32, error: &[c_char], operation: &str) -> Resu
     if status == 0 {
         Ok(())
     } else if is_zh() {
-        bail!("{operation}失败（错误码 {status}）：{}", error_message(error))
+        bail!(
+            "{operation}失败（错误码 {status}）：{}",
+            error_message(error)
+        )
     } else {
-        bail!("{operation} failed (status {status}): {}", error_message(error))
+        bail!(
+            "{operation} failed (status {status}): {}",
+            error_message(error)
+        )
     }
 }
 
@@ -1566,6 +1581,7 @@ mod tests {
         predicate_density_score,
     };
     use crate::config::{CompiledFilter, conditions_from_flags};
+    use crate::native::Version;
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     use crate::native::gpu_spawn_config;
     use crate::native::{
@@ -1576,7 +1592,7 @@ mod tests {
     fn filter_from_structure(specification: &str) -> CompiledFilter {
         let specifications = conditions_from_flags(&[], &[], &[specification.to_owned()], &[], &[])
             .expect("结构条件应可解析");
-        CompiledFilter::compile(specifications).expect("结构条件应可编译")
+        CompiledFilter::compile(Version::default(), specifications).expect("结构条件应可编译")
     }
 
     #[test]
@@ -1596,11 +1612,11 @@ mod tests {
 
     #[test]
     fn registry_exposes_every_gpu_prefilter_family() {
-        let unsupported: Vec<String> = structures()
+        let unsupported: Vec<String> = structures(Version::default())
             .expect("结构注册表")
             .into_iter()
             .filter_map(|structure| {
-                gpu_structure_config(structure.id)
+                gpu_structure_config(Version::default(), structure.id)
                     .expect("GPU 放置配置")
                     .is_none()
                     .then_some(structure.name)
@@ -1650,12 +1666,12 @@ mod tests {
         assert!(!plan.needs_spawn());
         assert!(!plan.has_coarse_stage());
 
-        let mut native = NativeContext::new().expect("末地生成器");
+        let mut native = NativeContext::new(Version::default()).expect("末地生成器");
         let mut exact_hits = 0;
         for seed in 0_i64..16 {
             native.set_seed(seed);
             let exit = native.first_end_gateway_exit().expect("外岛折跃门出口");
-            let end_city = structure_by_name("end_city").expect("末地城注册项");
+            let end_city = structure_by_name(Version::default(), "end_city").expect("末地城注册项");
             let exact = native
                 .find_structure(end_city.id, exit.x, exit.z, 500, 1, false)
                 .expect("精确末地城扫描")
@@ -1689,7 +1705,8 @@ mod tests {
             &[],
         )
         .expect("强要塞组合条件应可解析");
-        let filter = CompiledFilter::compile(specifications).expect("强要塞组合条件应可编译");
+        let filter = CompiledFilter::compile(Version::default(), specifications)
+            .expect("强要塞组合条件应可编译");
         let plan = GpuPlan::compile(&filter).expect("强要塞组合 GPU 计划");
         let is_stronghold = |predicate: &crate::native::GpuPredicate| {
             let start = predicate.config_offset as usize;
@@ -1725,7 +1742,8 @@ mod tests {
             &["6..12".to_owned()],
         )
         .expect("组合条件应可解析");
-        let filter = CompiledFilter::compile(specifications).expect("组合条件应可编译");
+        let filter =
+            CompiledFilter::compile(Version::default(), specifications).expect("组合条件应可编译");
         let plan = GpuPlan::compile(&filter).expect("GPU 计划");
         assert_eq!(plan.predicates.len(), 5);
         assert_eq!(plan.configs.len(), 5);
@@ -1835,11 +1853,12 @@ mod tests {
             &[],
         )
         .expect("共址条件应可解析");
-        let filter = CompiledFilter::compile(specifications).expect("共址条件应可编译");
+        let filter =
+            CompiledFilter::compile(Version::default(), specifications).expect("共址条件应可编译");
         let plan = GpuPlan::compile(&filter).expect("GPU 计划");
         assert_eq!(plan.pair_predicates.len(), 1);
 
-        let mut native = NativeContext::new().expect("原生上下文");
+        let mut native = NativeContext::new(Version::default()).expect("原生上下文");
         let mut exact_candidates = Vec::new();
         let mut origin_candidates = Vec::new();
         for seed in 0_i64..128 {
@@ -1889,7 +1908,8 @@ mod tests {
             &[],
         )
         .expect("跨维共址条件应可解析");
-        let filter = CompiledFilter::compile(specifications).expect("跨维共址条件应可编译");
+        let filter = CompiledFilter::compile(Version::default(), specifications)
+            .expect("跨维共址条件应可编译");
         let plan = GpuPlan::compile(&filter).expect("跨维共址 GPU 计划");
         assert_eq!(plan.pair_predicates.len(), 8);
         assert!(
@@ -1898,7 +1918,7 @@ mod tests {
                 .all(|predicate| predicate.left_coordinate_shift & GPU_PAIR_GROUPED != 0)
         );
 
-        let mut native = NativeContext::new().expect("原生上下文");
+        let mut native = NativeContext::new(Version::default()).expect("原生上下文");
         let mut exact_candidates = Vec::new();
         let mut origin_candidates = Vec::new();
         for seed in 0_i64..256 {
@@ -1941,11 +1961,12 @@ mod tests {
             &[],
         )
         .expect("外层共锚条件应可解析");
-        let filter = CompiledFilter::compile(specifications).expect("外层共锚条件应可编译");
+        let filter = CompiledFilter::compile(Version::default(), specifications)
+            .expect("外层共锚条件应可编译");
         let plan = GpuPlan::compile(&filter).expect("外层共锚 GPU 计划");
         assert_eq!(plan.outer_pair_predicates.len(), 5);
 
-        let mut native = NativeContext::new().expect("原生上下文");
+        let mut native = NativeContext::new(Version::default()).expect("原生上下文");
         let mut exact_candidates = Vec::new();
         let mut displaced_candidates = Vec::new();
         for seed in 0_i64..256 {
@@ -1981,8 +2002,8 @@ mod tests {
     fn cpu_reference_prefilter_never_rejects_exact_village_hits() {
         let filter = filter_from_structure("village:1024");
         let plan = GpuPlan::compile(&filter).expect("GPU 计划");
-        let village = structure_by_name("village").expect("村庄");
-        let mut native = NativeContext::new().expect("原生上下文");
+        let village = structure_by_name(Version::default(), "village").expect("村庄");
+        let mut native = NativeContext::new(Version::default()).expect("原生上下文");
         let mut candidates = Vec::new();
         let mut exact = Vec::new();
         for seed in 0_i64..32 {
@@ -2016,7 +2037,7 @@ mod tests {
 
     #[test]
     fn estimated_spawn_coarse_stage_contains_every_exact_placement_hit() {
-        let mut native = NativeContext::new().expect("原生上下文");
+        let mut native = NativeContext::new(Version::default()).expect("原生上下文");
         let mut estimated_candidates = Vec::new();
         let mut exact_candidates = Vec::new();
         for seed in 0_i64..128 {
@@ -2055,10 +2076,12 @@ mod tests {
 
     #[test]
     fn cpu_reference_is_conservative_for_all_supported_structure_families() {
-        let mut native = NativeContext::new().expect("原生上下文");
+        let mut native = NativeContext::new(Version::default()).expect("原生上下文");
         let mut exact_hits = 0;
-        for structure in structures().expect("结构注册表") {
-            let Some(config) = gpu_structure_config(structure.id).expect("GPU 放置配置") else {
+        for structure in structures(Version::default()).expect("结构注册表") {
+            let Some(config) =
+                gpu_structure_config(Version::default(), structure.id).expect("GPU 放置配置")
+            else {
                 continue;
             };
             let radius = if structure.name == "end_city" {
@@ -2103,8 +2126,8 @@ mod tests {
 
     #[test]
     fn stronghold_envelope_never_rejects_biome_adjusted_hits() {
-        let stronghold = structure_by_name("stronghold").expect("强要塞注册项");
-        let config = gpu_structure_config(stronghold.id)
+        let stronghold = structure_by_name(Version::default(), "stronghold").expect("强要塞注册项");
+        let config = gpu_structure_config(Version::default(), stronghold.id)
             .expect("强要塞 GPU 配置")
             .expect("当前版本应支持强要塞 GPU 粗筛");
         assert_eq!(config.kind, crate::native::GPU_PLACEMENT_STRONGHOLD);
@@ -2129,7 +2152,7 @@ mod tests {
             (2_000, 0, 500, 1_u64),
             (-1_800, 800, 600, 1_u64),
         ];
-        let mut native = NativeContext::new().expect("原生上下文");
+        let mut native = NativeContext::new(Version::default()).expect("原生上下文");
         let mut exact_hits = 0;
         for (anchor_x, anchor_z, radius, minimum) in cases {
             let predicate = crate::native::GpuPredicate {
@@ -2180,8 +2203,10 @@ mod tests {
             .collect();
         let mut saw_rejected = false;
         let mut saw_retained = false;
-        for structure in structures().expect("结构注册表") {
-            let Some(config) = gpu_structure_config(structure.id).expect("GPU 放置配置") else {
+        for structure in structures(Version::default()).expect("结构注册表") {
+            let Some(config) =
+                gpu_structure_config(Version::default(), structure.id).expect("GPU 放置配置")
+            else {
                 continue;
             };
             let radius = if structure.name == "end_city" {
@@ -2190,6 +2215,7 @@ mod tests {
                 256
             };
             let plan = GpuPlan {
+                version: Version::default(),
                 configs: vec![config],
                 predicates: vec![crate::native::GpuPredicate {
                     config_offset: 0,
@@ -2225,8 +2251,9 @@ mod tests {
         );
 
         {
-            let stronghold = structure_by_name("stronghold").expect("强要塞注册项");
-            let config = gpu_structure_config(stronghold.id)
+            let stronghold =
+                structure_by_name(Version::default(), "stronghold").expect("强要塞注册项");
+            let config = gpu_structure_config(Version::default(), stronghold.id)
                 .expect("强要塞 GPU 配置")
                 .expect("当前版本应支持强要塞 GPU 粗筛");
             let predicate = crate::native::GpuPredicate {
@@ -2266,7 +2293,8 @@ mod tests {
             &[],
         )
         .expect("下界共址条件应可解析");
-        let filter = CompiledFilter::compile(specifications).expect("下界共址条件应可编译");
+        let filter = CompiledFilter::compile(Version::default(), specifications)
+            .expect("下界共址条件应可编译");
         let plan = GpuPlan::compile(&filter).expect("下界共址 GPU 计划");
         let expected = gpu_reference_pair_filter(&candidates, &plan.configs, &plan.pair_predicates);
         assert!(expected.contains(&0) && expected.contains(&1));
@@ -2289,7 +2317,8 @@ mod tests {
             &[],
         )
         .expect("跨维共址条件应可解析");
-        let filter = CompiledFilter::compile(specifications).expect("跨维共址条件应可编译");
+        let filter = CompiledFilter::compile(Version::default(), specifications)
+            .expect("跨维共址条件应可编译");
         let plan = GpuPlan::compile(&filter).expect("跨维共址 GPU 计划");
         let expected = gpu_reference_pair_filter(&candidates, &plan.configs, &plan.pair_predicates);
         assert_eq!(expected.len(), candidates.len());
@@ -2324,19 +2353,26 @@ mod tests {
     }
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
-    fn assert_gpu_spawn_estimator_matches_cpu(start: i64, end: i64) {
+    fn assert_gpu_spawn_estimator_matches_cpu(version: Version, start: i64, end: i64) {
         let Ok(device_count) = BackendContext::device_count() else {
             return;
         };
         if device_count == 0 {
             return;
         }
-        let filter = filter_from_structure("village:128");
+        let specs = conditions_from_flags(&[], &[], &["village:128".into()], &[], &[]).unwrap();
+        let filter = CompiledFilter::compile(version, specs).unwrap();
         let plan = GpuPlan::compile(&filter).expect("GPU 计划");
-        let spawn_config = gpu_spawn_config()
+        let spawn_config = gpu_spawn_config(version)
             .expect("GPU 出生点配置")
             .expect("当前版本应支持 GPU 出生点估算");
         let candidates = (start..end)
+            .chain([
+                i64::MIN,
+                i64::MAX,
+                0x1234_5678_9abc_def0,
+                -0x1234_5678_9abc_def0,
+            ])
             .map(|seed| GpuCandidate {
                 seed: seed as u64,
                 spawn_x: 0,
@@ -2366,9 +2402,9 @@ mod tests {
             .expect("执行 GPU 出生点估算");
         let gpu_elapsed = gpu_started.elapsed();
         assert_eq!(staged, actual, "分级 GPU 出生点估算必须与完整内核一致");
-        let mut native = NativeContext::new().expect("CPU 世界生成器");
+        let mut native = NativeContext::new(version).expect("CPU 世界生成器");
         let cpu_started = std::time::Instant::now();
-        let refinement_radius = crate::native::spawn_refinement_radius()
+        let refinement_radius = crate::native::spawn_refinement_radius(version)
             .expect("出生点细化半径")
             .expect("当前版本应支持出生点细化");
         let outer_bound =
@@ -2379,7 +2415,8 @@ mod tests {
             assert_eq!(
                 (estimate.spawn_x, estimate.spawn_z),
                 (expected.x, expected.z),
-                "seed {} 的 GPU 出生点估算不一致",
+                "{} seed {} 的 GPU 出生点估算不一致",
+                version.name,
                 candidate.seed as i64
             );
             let spawn = native.spawn_raw().expect("CPU 最终出生点");
@@ -2392,7 +2429,8 @@ mod tests {
             );
         }
         eprintln!(
-            "出生点估算对照：{} seeds，GPU {:.3}s，CPU {:.3}s",
+            "{} 出生点估算对照，{} seeds，GPU {:.3}s，CPU {:.3}s",
+            version.name,
             candidates.len(),
             gpu_elapsed.as_secs_f64(),
             cpu_started.elapsed().as_secs_f64()
@@ -2402,14 +2440,18 @@ mod tests {
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     fn compiled_gpu_spawn_estimator_matches_cpu_when_available() {
-        assert_gpu_spawn_estimator_matches_cpu(-128, 128);
+        for version in Version::all().into_iter().filter(|v| v.gpu_spawn) {
+            assert_gpu_spawn_estimator_matches_cpu(version, -128, 128);
+        }
     }
 
     #[cfg(any(feature = "cuda", feature = "rocm"))]
     #[test]
     #[ignore = "有限规模 GPU/CPU 精确性验证；不纳入日常测试"]
     fn compiled_gpu_spawn_estimator_matches_cpu_for_ten_thousand_seeds() {
-        assert_gpu_spawn_estimator_matches_cpu(0, 10_000);
+        for name in ["26.2", "1.18.2"] {
+            assert_gpu_spawn_estimator_matches_cpu(Version::resolve(name).unwrap(), 0, 10_000);
+        }
     }
 
     #[test]
