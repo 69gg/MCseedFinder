@@ -10,6 +10,13 @@
 #include <float.h>
 #include <math.h>
 
+#ifdef _MSC_VER
+#include <malloc.h>
+#define LOCAL_ARRAY(type, name, count) type *name = (type *)_alloca(sizeof(type) * (count))
+#else
+#define LOCAL_ARRAY(type, name, count) type name[count]
+#endif
+
 #ifndef BITMASK
 // https://c-faq.com/misc/bitsets.html
 #define BITMASK(b) (1 << ((b) % CHAR_BIT))
@@ -2438,10 +2445,10 @@ void generateVeinPart(int mc, OreConfig config, RandomSource rnd, double offsetX
     const int minBuildHeight = mc <= MC_1_17 ? 0 : -64;
     const int maxBuildHeight = mc <= MC_1_17 ? 256 : 320;
     int slots = BITNSLOTS(oreSize * radius * oreSize);
-    char bitSet[slots];
+    LOCAL_ARRAY(char, bitSet, slots);
     memset(bitSet, 0, slots);
     int size = config.size;
-    double store[4 * size];
+    LOCAL_ARRAY(double, store, 4 * size);
 
     for (int i = 0; i < size; ++i) {
         float percent = (float)i / (float)size;
@@ -2786,7 +2793,7 @@ static void carveCanyonInner(CanyonCarverConfig ccc, int mc, uint64_t *rnd, int 
 void carveCanyon(uint64_t seed, int mc, int chunkX, int chunkZ, CanyonCarverConfig ccc, int canyonCarverType, int biomes[17][17], Pos3List* poses) {
     const int worldHeight = mc > MC_1_17_1 ? 384 : 256;
     int slots = BITNSLOTS(256 * worldHeight);
-    char carvingMask[slots];
+    LOCAL_ARRAY(char, carvingMask, slots);
     memset(carvingMask, 0, slots);
 
     for (int relChunkX = -8; relChunkX <= 8; ++relChunkX) {
@@ -2861,7 +2868,7 @@ static void carveCanyonInner(CanyonCarverConfig ccc, int mc, uint64_t *rnd, int 
         worldMinY = 0;
         worldHeight = 256;
     }
-    float widthFactors[worldHeight];
+    LOCAL_ARRAY(float, widthFactors, worldHeight);
     initWidthFactors(rnd, worldHeight, widthFactors, ccc);
     float f = 0.0F;
     float g = 0.0F;
@@ -2906,7 +2913,7 @@ void carveCave(uint64_t seed, int mc, int chunkX, int chunkZ, CaveCarverConfig c
         worldHeight = ccc.dim == DIM_OVERWORLD ? 256 : 128;
     }
     int slots = BITNSLOTS(256 * worldHeight);
-    char carvingMask[slots];
+    LOCAL_ARRAY(char, carvingMask, slots);
     memset(carvingMask, 0, slots);
 
     for (int relChunkX = -8; relChunkX <= 8; ++relChunkX) {

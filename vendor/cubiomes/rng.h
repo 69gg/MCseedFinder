@@ -9,6 +9,13 @@
 
 #include "xrms.h"
 
+#if defined(_MSC_VER) && defined(_M_X64)
+#include <intrin.h>
+#define CUBIOMES_POPCOUNT64 __popcnt64
+#else
+#define CUBIOMES_POPCOUNT64 __builtin_popcountll
+#endif
+
 
 ///=============================================================================
 ///                      Compiler and Platform Features
@@ -269,13 +276,13 @@ static inline void calcVecMul(const uint64_t m[128][2], Xoroshiro* xr) {
     uint64_t rv[2] = {0};
 
     for (int r = 0; r < 64; ++r) {
-        int bit = (__builtin_popcountll(m[r][0] & v[0]) & 1) ^ (__builtin_popcountll(m[r][1] & v[1]) & 1);
+        int bit = (CUBIOMES_POPCOUNT64(m[r][0] & v[0]) & 1) ^ (CUBIOMES_POPCOUNT64(m[r][1] & v[1]) & 1);
         if (bit) {
             rv[0] |= 1ULL << (64 - r - 1);
         }
     }
     for (int r = 0; r < 64; ++r) {
-        const int bit = (__builtin_popcountll(m[r + 64][0] & v[0]) & 1) ^ (__builtin_popcountll(m[r + 64][1] & v[1]) & 1);
+        const int bit = (CUBIOMES_POPCOUNT64(m[r + 64][0] & v[0]) & 1) ^ (CUBIOMES_POPCOUNT64(m[r + 64][1] & v[1]) & 1);
         if (bit) {
             rv[1] |= 1ULL << (64 - r - 1);
         }

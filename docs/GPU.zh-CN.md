@@ -2,17 +2,37 @@
 
 [English](GPU.md) | 简体中文 | [返回 README](../README.zh-CN.md)
 
-MCSeed Finder 的 GPU 后端面向 Linux x86_64，支持 NVIDIA CUDA 和 AMD ROCm/HIP。默认 CPU 构建没有 GPU 运行时依赖；CUDA 与 ROCm 是互斥的可选 Cargo feature。
+CUDA 支持 Linux x86_64 和 Windows x86_64（MSVC）。ROCm/HIP 支持 Linux x86_64。默认 CPU 版本不依赖 GPU 运行时。每次构建只能启用一个 GPU 后端。
+
+## 预编译包
+
+从 [GitHub Releases](https://github.com/69gg/MCseedFinder/releases) 选择带 `-cuda` 或 `-rocm` 的压缩包，用 `SHA256SUMS.txt` 核对文件。解压后进入程序目录，运行 `./mcseed-finder list versions --json`。Windows PowerShell 用户运行 `.\mcseed-finder.exe list versions --json`。
+
+- 两个平台的 CUDA 包都使用 CUDA 12.6 并静态链接运行时。用户需要安装兼容的 NVIDIA 驱动，无需另装 CUDA Toolkit DLL 或 `libcudart.so`。
+- ROCm 包使用 ROCm 6.4.3 动态链接，需要安装提供 `libamdhip64.so.6` 的兼容 HIP 运行时。发布包包含 `gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201` 的机器码。
 
 ## 构建
 
-CUDA 构建需要可用的 CUDA Toolkit 和 `nvcc`：
+构建 CUDA 版本需要 CUDA Toolkit 和兼容的 C++17 编译器。Windows 用户请使用 `x86_64-pc-windows-msvc` Rust 工具链，安装 Visual Studio C++ 生成工具和 Windows SDK。发布工作流为 CUDA 12.6 选择 VS 2022 的 v14.44 工具集。
 
 ```bash
 cargo build --release --features cuda
 ```
 
-构建脚本从 `PATH` 查找 `nvcc`。非标准安装可以设置 `NVCC=/path/to/nvcc`。程序运行时还需要与该 Toolkit 兼容的 NVIDIA 驱动。
+构建脚本依次检查 `NVCC`、`PATH` 和 `CUDA_PATH/bin`，查找 `nvcc`（Windows 上为 `nvcc.exe`）。
+
+- `MCSEED_CUDA_CUDART=static|shared` 控制链接方式。Windows 本地构建默认使用 `static`，Linux 默认使用 `shared`。选择 `shared` 时，系统必须能在运行时找到对应的 DLL 或共享库。
+- 未设置 `CUDAARCHS` 时，nvcc 默认针对本机可见的 GPU 编译（`native`）。无 GPU 的构建机应显式指定架构，多个架构用分号、逗号或空格分隔。`89` 和 `sm_89` 都生成对应的机器码。`90+PTX` 和 `sm_90+PTX` 会在 `sm_90` 机器码之外保留 `compute_90` PTX，兼容的驱动可在 Blackwell 等更新架构上即时编译。
+
+在 x64 开发者 PowerShell 中运行以下命令，即可使用发布包的架构列表。
+
+```powershell
+$env:CUDAARCHS = "75;80;86;89;90+PTX"
+$env:MCSEED_CUDA_CUDART = "static"
+cargo build --release --features cuda
+```
+
+Linux 用户可运行 `CUDAARCHS="75;80;86;89;90+PTX" MCSEED_CUDA_CUDART=static cargo build --release --features cuda`。
 
 ROCm 构建需要 ROCm HIP SDK 和 `hipcc`：
 
@@ -26,7 +46,7 @@ cargo build --release --features rocm
 HIPCC=/opt/rocm/bin/hipcc cargo build --release --features rocm
 ```
 
-当前若为非 Linux x86_64 目标，启用 GPU feature 会在构建期给出明确错误；不启用 feature 的 CPU 版本不受这个限制。不要同时启用 `cuda,rocm`。
+需要同时支持多个 AMD 架构时，设置 `AMDGPU_TARGETS`，例如 `"gfx1030;gfx1031"`。
 
 ## 使用
 

@@ -3,6 +3,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+mod build_support;
+
 fn collect_c_sources(directory: &Path, sources: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = fs::read_dir(directory)
         .unwrap_or_else(|error| panic!("failed to read {}: {error}", directory.display()))
@@ -24,14 +26,14 @@ fn collect_c_sources(directory: &Path, sources: &mut Vec<PathBuf>) {
     }
 }
 
-fn command_path(command: &str) -> Option<PathBuf> {
-    let candidate = Path::new(command);
+fn command_path(command: impl AsRef<Path>) -> Option<PathBuf> {
+    let candidate = command.as_ref();
     if candidate.components().count() > 1 {
-        return candidate.exists().then(|| candidate.to_owned());
+        return candidate.is_file().then(|| candidate.to_owned());
     }
     env::var_os("PATH").and_then(|paths| {
         env::split_paths(&paths)
-            .map(|directory| directory.join(command))
+            .map(|directory| directory.join(candidate))
             .find(|path| path.is_file())
     })
 }
@@ -80,27 +82,67 @@ fn gpu_targets(variable: &str) -> Vec<String> {
     targets
 }
 
-fn compile_gpu_backend(target_os: &str, target_arch: &str) {
-    let cuda = env::var_os("CARGO_FEATURE_CUDA").is_some();
-    let rocm = env::var_os("CARGO_FEATURE_ROCM").is_some();
-    if cuda && rocm {
-        panic!("cuda and rocm features cannot be enabled together; pick one GPU backend");
+fn configure_nvcc() {
+    let executable = if cfg!(windows) { "nvcc.exe" } else { "nvcc" };
+    if env::var_os("NVCC").is_none()
+        && command_path(executable).is_none()
+        && let Some(root) = env::var_os("CUDA_PATH")
+    {
+        let nvcc = Path::new(&root).join("bin").join(executable);
+        if nvcc.is_file() {
+            // cc reads NVCC from the process, not Build::env.
+            // SAFETY: main calls this before starting any threads or invoking cc.
+            unsafe { env::set_var("NVCC", nvcc) };
+        }
     }
-    if !cuda && !rocm {
+}
+
+fn cuda_library_fallback(build: &cc::Build, target_os: &str, cudart: &str) {
+    let windows = target_os == "windows";
+    let compiler = build.get_compiler();
+    let nvcc = if windows {
+        compiler.path().with_extension("exe")
+    } else {
+        compiler.path().to_owned()
+    };
+    let Some(nvcc) = command_path(nvcc) else {
+        return;
+    };
+    let root = nvcc.parent().unwrap().join("..");
+    // Leave the standard toolkit layout to cc 1.2.66.
+    let standard = if windows {
+        "lib/x64"
+    } else {
+        "targets/x86_64-linux/lib"
+    };
+    if root.join(standard).is_dir() {
         return;
     }
-    if target_os != "linux" || target_arch != "x86_64" {
-        panic!(
-            "GPU acceleration currently supports Linux x86_64 only, got {target_os}/{target_arch}"
-        );
+    let library = match (windows, cudart) {
+        (true, "static") => "cudart_static.lib",
+        (true, _) => "cudart.lib",
+        (false, "static") => "libcudart_static.a",
+        (false, _) => "libcudart.so",
+    };
+    let sdk = env::var_os("CUDA_PATH").map(PathBuf::from);
+    let directory = if windows { "lib/x64" } else { "lib64" };
+    if let Some(path) = std::iter::once(root)
+        .chain(sdk)
+        .map(|root| root.join(directory))
+        .find(|path| path.join(library).is_file())
+    {
+        println!("cargo:rustc-link-search=native={}", path.display());
     }
+}
 
+fn compile_gpu_backend(target_os: &str, cuda: bool, rocm: bool) {
     if cuda {
+        let setting = env::var_os("MCSEED_CUDA_CUDART").map(|s| s.to_string_lossy().into_owned());
+        let cudart = build_support::cudart(target_os, setting.as_deref());
         let mut build = cc::Build::new();
         build
             .cuda(true)
-            .cudart("shared")
-            .ccbin(false)
+            .cudart(cudart)
             .file("native/gpu/backend.cu")
             .include("native/gpu")
             .define("MCSEED_GPU_CUDA", None)
@@ -108,16 +150,28 @@ fn compile_gpu_backend(target_os: &str, target_arch: &str) {
             .warnings(false)
             .flag("-O3")
             .flag("--fmad=false");
+        if target_os == "windows" {
+            build
+                .flag("-allow-unsupported-compiler")
+                .flag("-Xcompiler=/utf-8");
+        } else {
+            build.ccbin(false);
+        }
         let targets = gpu_targets("CUDAARCHS");
         if targets.is_empty() {
             // Prefer the visible device on local builds. Set CUDAARCHS when cross-compiling.
             build.flag("--gpu-architecture=native");
         }
         for target in targets {
-            let arch = target.strip_prefix("sm_").unwrap_or(&target);
-            build.flag(format!("-gencode=arch=compute_{arch},code=sm_{arch}"));
+            build.flag(build_support::cuda_gencode(&target));
         }
+        cuda_library_fallback(&build, target_os, cudart);
         build.compile("mcseed_gpu_backend");
+        if target_os == "linux" && cudart == "static" {
+            for lib in ["dl", "rt", "pthread"] {
+                println!("cargo:rustc-link-lib=dylib={lib}");
+            }
+        }
     }
 
     if rocm {
@@ -153,6 +207,25 @@ fn compile_gpu_backend(target_os: &str, target_arch: &str) {
 }
 
 fn main() {
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap();
+    let cuda = env::var_os("CARGO_FEATURE_CUDA").is_some();
+    let rocm = env::var_os("CARGO_FEATURE_ROCM").is_some();
+    if cuda && rocm {
+        panic!("cuda and rocm features cannot be enabled together; pick one GPU backend");
+    }
+    if cuda || rocm {
+        build_support::check_gpu_target(
+            cuda,
+            &target_os,
+            &env::var("CARGO_CFG_TARGET_ARCH").unwrap(),
+            &target_env,
+        );
+    }
+    if cuda {
+        configure_nvcc();
+    }
+
     let vendor_root = Path::new("vendor/cubiomes");
     let mut sources = Vec::new();
     collect_c_sources(Path::new("native"), &mut sources);
@@ -163,26 +236,31 @@ fn main() {
         .files(&sources)
         .include(vendor_root)
         .std("c11")
+        .warnings(false);
+    if target_env == "msvc" {
+        build.flag("/utf-8").flag("/bigobj");
+    } else {
         // Cubiomes legacy biome layers require Java-style wrapping arithmetic.
-        .flag_if_supported("-fwrapv")
-        .flag_if_supported("-ffp-contract=off")
-        .warnings(false)
-        .flag_if_supported("-ffunction-sections")
-        .flag_if_supported("-fdata-sections")
-        .compile("mcseed_worldgen");
+        build
+            .flag_if_supported("-fwrapv")
+            .flag_if_supported("-ffp-contract=off")
+            .flag_if_supported("-ffunction-sections")
+            .flag_if_supported("-fdata-sections");
+    }
+    build.compile("mcseed_worldgen");
 
+    println!("cargo:rerun-if-changed=build_support.rs");
     println!("cargo:rerun-if-changed=native");
     println!("cargo:rerun-if-changed=vendor/cubiomes");
 
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    compile_gpu_backend(&target_os, &target_arch);
+    compile_gpu_backend(&target_os, cuda, rocm);
 
     println!("cargo:rerun-if-env-changed=HIPCC");
     println!("cargo:rerun-if-env-changed=NVCC");
     println!("cargo:rerun-if-env-changed=HIP_PATH");
     println!("cargo:rerun-if-env-changed=ROCM_PATH");
     println!("cargo:rerun-if-env-changed=CUDA_PATH");
+    println!("cargo:rerun-if-env-changed=MCSEED_CUDA_CUDART");
     println!("cargo:rerun-if-env-changed=CUDAARCHS");
     println!("cargo:rerun-if-env-changed=AMDGPU_TARGETS");
     if matches!(

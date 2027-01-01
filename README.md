@@ -2,9 +2,15 @@
 
 English | [简体中文](README.zh-CN.md)
 
-One command-line binary supports 12 Minecraft Java Edition releases. The default is **26.2**. It filters seeds by spawn biome, nearby biomes, structures across all three dimensions, and specific pieces inside structures—such as village blacksmiths and house variants, shipwreck types, buried treasure chests, preset Eyes of Ender in the nearest stronghold portal, or End ships. Searches use multithreaded CPU by default and optionally accelerate on Linux x86_64 with CUDA or ROCm/HIP.
+One command-line binary supports 12 Minecraft Java Edition releases. The default is **26.2**. It filters seeds by spawn biome, nearby biomes, structures across all three dimensions, and specific pieces inside structures—such as village blacksmiths and house variants, shipwreck types, buried treasure chests, preset Eyes of Ender in the nearest stronghold portal, or End ships. Searches use multiple CPU cores by default. CUDA acceleration supports Linux x86_64 and Windows x86_64 (MSVC). ROCm/HIP supports Linux x86_64.
 
 The world generation core lives alongside the project under `vendor/cubiomes/` and is compiled statically at build time. Building, running, and testing never read `sources/`, Minecraft JARs, game installation directories, or any other Git-ignored inputs.
+
+## Prebuilt binaries
+
+Download an archive from [GitHub Releases](https://github.com/69gg/MCseedFinder/releases) and verify it against `SHA256SUMS.txt`. CPU packages cover Linux x86_64 and aarch64, macOS on Apple Silicon, and Windows x86_64. Choose the `-cuda` or `-rocm` suffix for GPU acceleration. Extract the archive and run `./mcseed-finder --help` or `.\mcseed-finder.exe --help` in PowerShell. To tune a prebuilt binary, pass its path to `scripts/autotune.py` with `--binary`.
+
+The Release workflow builds all seven packages on manual runs. Only pushing a tag that matches the Cargo version (for example, `v1.0.0`) publishes a GitHub Release after all builds pass.
 
 ## Building
 
@@ -17,17 +23,19 @@ cargo build --release
 
 The first build fetches generic Rust dependencies from crates.io. The Minecraft world generation implementation is already included in the repository and does not download game files at build or runtime.
 
-The default build has no GPU SDK dependencies. On Linux x86_64, you can build a GPU variant for your platform; the two features are mutually exclusive:
+The default build has no GPU SDK dependencies. Choose at most one GPU feature.
 
 ```bash
-# NVIDIA: requires CUDA Toolkit (nvcc)
+# NVIDIA on Linux or Windows (MSVC), x86_64, with CUDA Toolkit (nvcc)
 cargo build --release --features cuda
 
-# AMD: requires ROCm HIP SDK (hipcc)
+# AMD on Linux x86_64 with ROCm HIP SDK (hipcc)
 cargo build --release --features rocm
 ```
 
-The build script looks up `nvcc`/`hipcc` from `PATH`, and also honors `NVCC` or `HIPCC`. GPU builds keep the full CPU search path; the default `--accelerator auto` enables the compiled backend when safe offloaded predicates exist and a device is available, or explains why and falls back to CPU. See the [GPU Acceleration Guide](docs/GPU.md) for full build requirements, pipeline details, and tuning advice, and [Multi-Version Support and Performance Optimizations](docs/OPTIMIZATIONS.md) for an overview of all multi-version and performance improvements.
+Set `MCSEED_CUDA_CUDART=static` or `shared` to override the Windows (static) or Linux (shared) default. Both CUDA release packages link the runtime statically and require a compatible NVIDIA driver. Use `CUDAARCHS="75;80;86;89;90+PTX"` to include PTX for newer GPUs.
+
+GPU builds keep the full CPU search path. The default `--accelerator auto` enables the compiled backend when safe offloaded predicates exist and a device is available, or explains why and falls back to CPU. See the [GPU Acceleration Guide](docs/GPU.md) for compiler discovery and tuning and [Multi-Version Support and Performance Optimizations](docs/OPTIMIZATIONS.md) for implementation details.
 
 ## Language Switching
 

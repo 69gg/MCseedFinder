@@ -57,7 +57,7 @@
 - **Host-Device 双缓冲异步重叠（`native/gpu/backend.cu` / `src/engine.rs`）**：
   - 复用页锁定主机内存（Pinned Memory，分配失败自动回退）与双流传输，融合出生点估算与粗筛；
   - Rust 调度层采用双缓冲、原子动态分片与缓冲区复用，使 GPU 预取下一批与 CPU 线程池执行上一批地表细化/精确复核并行重叠。
-- **多架构构建支持（`build.rs`）**：默认保持跨卡兼容，同时支持通过 `CUDAARCHS`（如 `75;80;86;89`）与 `AMDGPU_TARGETS`（如 `gfx1030;gfx1031`）按需生成多架构胖二进制。
+- **多架构构建支持（`build.rs`）**：CUDA 默认针对本机可见的 GPU 编译。设置 `CUDAARCHS`（如 `75;80;86;89;90+PTX`）或 `AMDGPU_TARGETS`（如 `gfx1030;gfx1031`），即可在同一个程序中包含多个架构的机器码。`+PTX` 还为更新的 NVIDIA 显卡保留可即时编译的 PTX。
 
 ---
 

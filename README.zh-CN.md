@@ -2,9 +2,15 @@
 
 [English](README.md) | 简体中文
 
-MCSeed Finder 在同一个命令行程序中支持 12 个 Minecraft Java 版本，默认使用 **26.2**。它可以按出生生物群系、周边生物群系、三维度结构，以及结构内部的具体部件组合筛选种子；例如村庄铁匠铺和各类房屋、沉船变体、埋藏宝藏箱、最近要塞传送门的已有末影之眼或末地船。搜索默认使用多核 CPU，也可以在 Linux x86_64 上选择 CUDA 或 ROCm/HIP 加速。
+MCSeed Finder 在同一个命令行程序中支持 12 个 Minecraft Java 版本，默认使用 **26.2**。它可以按出生生物群系、周边生物群系、三维度结构，以及结构内部的具体部件组合筛选种子；例如村庄铁匠铺和各类房屋、沉船变体、埋藏宝藏箱、最近要塞传送门的已有末影之眼或末地船。搜索默认使用多核 CPU。CUDA 支持 Linux x86_64 和 Windows x86_64（MSVC），ROCm/HIP 支持 Linux x86_64。
 
 世界生成核心随项目一起放在 `vendor/cubiomes/`，构建时编译为本地静态代码。程序的构建、运行和测试都不会读取 `sources/`、Minecraft JAR、游戏安装目录或其他被 Git 忽略的输入。
+
+## 下载预编译包
+
+从 [GitHub Releases](https://github.com/69gg/MCseedFinder/releases) 下载对应平台的压缩包，用 `SHA256SUMS.txt` 核对文件。CPU 包覆盖 Linux x86_64、Linux aarch64、Apple Silicon Mac 和 Windows x86_64。需要 GPU 加速时，按显卡选择名称带 `-cuda` 或 `-rocm` 的包。解压后进入程序目录，运行 `./mcseed-finder --help`，Windows PowerShell 用户运行 `.\mcseed-finder.exe --help`。使用 `scripts/autotune.py` 调参时，通过 `--binary` 指定解压后的程序路径。
+
+手动运行 Release 工作流可构建并下载全部 7 个包。推送与 Cargo 版本一致的标签（如 `v1.0.0`）后，工作流会在所有构建通过时自动发布 GitHub Release。
 
 ## 构建
 
@@ -17,17 +23,19 @@ cargo build --release
 
 第一次构建需要从 crates.io 获取 Rust 通用依赖。Minecraft 世界生成实现已经纳入仓库，不会在构建或运行时下载游戏文件。
 
-默认构建不依赖任何 GPU SDK。Linux x86_64 可以按显卡平台构建一个 GPU 变体；两个 feature 互斥：
+默认构建不依赖 GPU SDK。构建 GPU 版本时，请按显卡选择一个后端。
 
 ```bash
-# NVIDIA：需要 CUDA Toolkit（nvcc）
+# NVIDIA，Linux 或 Windows（MSVC）x86_64，需要 CUDA Toolkit（nvcc）
 cargo build --release --features cuda
 
-# AMD：需要 ROCm HIP SDK（hipcc）
+# AMD，Linux x86_64，需要 ROCm HIP SDK（hipcc）
 cargo build --release --features rocm
 ```
 
-构建脚本会从 `PATH` 查找 `nvcc`/`hipcc`，也接受 `NVCC` 或 `HIPCC` 指定编译器。GPU 变体仍保留完整 CPU 搜索路径；默认 `--accelerator auto` 会在有可下推条件且设备可用时启用已编译的后端，否则说明原因并回退 CPU。完整的构建要求、工作方式和调优建议见 [GPU 加速说明](docs/GPU.zh-CN.md)，全部多版本架构与全栈性能优化细节见 [多版本适配与性能优化说明](docs/OPTIMIZATIONS.zh-CN.md)。
+Windows 默认静态链接 CUDA 运行时，Linux 默认动态链接。设置 `MCSEED_CUDA_CUDART=static` 或 `shared` 可以切换链接方式。两个平台的 CUDA 发布包都静态链接运行时，仍需兼容的 NVIDIA 驱动。设置 `CUDAARCHS="75;80;86;89;90+PTX"` 可为更新架构的显卡保留 PTX。
+
+GPU 版本保留完整的 CPU 搜索功能。默认的 `--accelerator auto` 在设备可用且搜索条件适合 GPU 时启用加速，否则说明原因并回退到 CPU。编译器查找顺序和调参方法见 [GPU 加速说明](docs/GPU.zh-CN.md)，实现细节见 [多版本适配与性能优化说明](docs/OPTIMIZATIONS.zh-CN.md)。
 
 ## 语言切换
 

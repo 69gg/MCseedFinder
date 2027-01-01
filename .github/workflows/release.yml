@@ -1,0 +1,160 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - id: version
+        shell: bash
+        run: |
+          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[0].version')
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version v$version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+  build-cpu:
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            variant: linux-x86_64
+          - os: ubuntu-24.04-arm
+            variant: linux-aarch64
+          - os: macos-15
+            variant: macos-aarch64
+          - os: windows-latest
+            variant: windows-x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - uses: ./.github/actions/package
+        with:
+          tag: ${{ needs.validate.outputs.tag }}
+          variant: ${{ matrix.variant }}
+
+  build-cuda-linux:
+    needs: validate
+    runs-on: ubuntu-24.04
+    env: &cuda
+      CUDAARCHS: "75;80;86;89;90+PTX"
+      MCSEED_CUDA_CUDART: static
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install CUDA 12.6 compiler and runtime headers
+        run: |
+          curl -fsSL --retry 3 -o cuda-keyring.deb https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring.deb
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cuda-nvcc-12-6 cuda-cudart-dev-12-6
+          echo /usr/local/cuda-12.6/bin >> "$GITHUB_PATH"
+      - run: cargo clippy --all-targets --features cuda --locked -- -D warnings
+      - run: cargo build --release --features cuda --locked
+      - name: Check static CUDA runtime
+        shell: bash
+        run: |
+          ldd target/release/mcseed-finder | tee dependencies.txt
+          if grep -F 'libcudart.so' dependencies.txt; then exit 1; fi
+      - uses: ./.github/actions/package
+        with:
+          tag: ${{ needs.validate.outputs.tag }}
+          variant: linux-x86_64-cuda
+
+  build-rocm-linux:
+    needs: validate
+    runs-on: ubuntu-24.04
+    env:
+      AMDGPU_TARGETS: "gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201"
+      ROCM_PATH: /opt/rocm-6.4.3
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install ROCm 6.4.3 HIP compiler and runtime headers
+        shell: bash
+        run: |
+          sudo mkdir -p /etc/apt/keyrings
+          curl -fsSL --retry 3 https://repo.radeon.com/rocm/rocm.gpg.key | sudo gpg --dearmor -o /etc/apt/keyrings/rocm.gpg
+          echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/rocm.gpg] https://repo.radeon.com/rocm/apt/6.4.3 noble main" | sudo tee /etc/apt/sources.list.d/rocm.list
+          printf 'Package: *\nPin: release o=repo.radeon.com\nPin-Priority: 600\n' | sudo tee /etc/apt/preferences.d/rocm-pin-600
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends hip-dev hipcc rocm-device-libs
+          echo "$ROCM_PATH/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$ROCM_PATH/lib" >> "$GITHUB_ENV"
+      - run: cargo clippy --all-targets --features rocm --locked -- -D warnings
+      - run: cargo build --release --features rocm --locked
+      - uses: ./.github/actions/package
+        with:
+          tag: ${{ needs.validate.outputs.tag }}
+          variant: linux-x86_64-rocm
+
+  build-cuda-windows:
+    needs: validate
+    runs-on: windows-latest
+    env: *cuda
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install CUDA 12.6.3 from NVIDIA redistributables
+        shell: pwsh
+        run: |
+          $base = 'https://developer.download.nvidia.com/compute/cuda/redist'
+          $manifest = Invoke-RestMethod "$base/redistrib_12.6.3.json"
+          $cuda = Join-Path $env:RUNNER_TEMP 'cuda'
+          New-Item -ItemType Directory -Path $cuda
+          foreach ($name in 'cuda_nvcc', 'cuda_cudart', 'cuda_cccl') {
+            $package = $manifest.$name.'windows-x86_64'
+            $zip = Join-Path $env:RUNNER_TEMP "$name.zip"
+            Invoke-WebRequest "$base/$($package.relative_path)" -OutFile $zip
+            if ((Get-FileHash $zip).Hash -ne $package.sha256) { throw "Invalid checksum for $name" }
+            tar -xf $zip -C $cuda --strip-components=1
+            if ($LASTEXITCODE) { throw "Failed to extract $name" }
+          }
+          "CUDA_PATH=$cuda" >> $env:GITHUB_ENV
+          "$cuda\bin" >> $env:GITHUB_PATH
+      - name: Build with the VS 2022 toolset for CUDA 12.6
+        shell: cmd
+        run: |
+          for /f "usebackq tokens=*" %%i in (`"%ProgramFiles(x86)%\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath`) do set "VSROOT=%%i"
+          call "%VSROOT%\VC\Auxiliary\Build\vcvars64.bat" -vcvars_ver=14.44 || exit /b 1
+          cargo clippy --all-targets --features cuda --locked -- -D warnings || exit /b 1
+          cargo build --release --features cuda --locked || exit /b 1
+      - uses: ./.github/actions/package
+        with:
+          tag: ${{ needs.validate.outputs.tag }}
+          variant: windows-x86_64-cuda
+
+  release:
+    needs: [validate, build-cpu, build-cuda-linux, build-rocm-linux, build-cuda-windows]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish archives and checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes *.tar.gz *.zip SHA256SUMS.txt

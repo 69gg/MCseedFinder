@@ -1,0 +1,52 @@
+name: Package MCSeed Finder
+description: Smoke test and upload a single release archive
+inputs:
+  tag:
+    description: Validated release tag
+    required: true
+  variant:
+    description: Platform, architecture and optional GPU backend
+    required: true
+runs:
+  using: composite
+  steps:
+    - id: package
+      shell: bash
+      env:
+        TAG: ${{ inputs.tag }}
+        PYTHONUTF8: "1"
+        VARIANT: ${{ inputs.variant }}
+      run: |
+        name="mcseed-finder-$TAG-$VARIANT"
+        binary=mcseed-finder
+        python=python3
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          binary+=.exe
+          python=python
+        fi
+        "./target/release/$binary" --version
+        "./target/release/$binary" list versions --json
+
+        mkdir -p "$name"/{docs,scripts,vendor/cubiomes}
+        cp "target/release/$binary" README{,.zh-CN}.md LICENSE THIRD_PARTY_NOTICES{,.zh-CN}.md "$name/"
+        cp vendor/cubiomes/LICENSE "$name/vendor/cubiomes/"
+        cp docs/{GPU,OPTIMIZATIONS}{,.zh-CN}.md "$name/docs/"
+        cp -R examples "$name/"
+        # autotune imports benchmark for its build and statistics helpers.
+        cp scripts/{autotune,benchmark}.py "$name/scripts/"
+        "$python" -B "$name/scripts/autotune.py" --help >/dev/null
+
+        if [[ "$RUNNER_OS" == Windows ]]; then
+          archive="$name.zip"
+          "$python" -m zipfile -c "$archive" "$name"
+        else
+          archive="$name.tar.gz"
+          tar -czf "$archive" "$name"
+        fi
+        echo "archive=$archive" >> "$GITHUB_OUTPUT"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: ${{ inputs.variant }}
+        path: ${{ steps.package.outputs.archive }}
+        if-no-files-found: error
+        compression-level: 0

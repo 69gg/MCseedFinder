@@ -1,6 +1,6 @@
 [package]
 name = "mcseed-finder"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Fast, multithreaded and optionally GPU-accelerated Minecraft Java seed finder"
 license = "MIT"
@@ -15,7 +15,8 @@ include = [
     "/THIRD_PARTY_NOTICES.md",
     "/THIRD_PARTY_NOTICES.zh-CN.md",
     "/build.rs",
-    "/docs/**",
+    "/build_support.rs",
+    "/docs/*.md",
     "/examples/**",
     "/native/**",
     "/scripts/**",

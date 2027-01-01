@@ -2,17 +2,37 @@
 
 English | [简体中文](GPU.zh-CN.md) | [Back to README](../README.md)
 
-MCSeed Finder's GPU backends target Linux x86_64 with support for NVIDIA CUDA and AMD ROCm/HIP. Default CPU builds have no GPU runtime dependencies; CUDA and ROCm are mutually exclusive optional Cargo features.
+CUDA supports Linux x86_64 and Windows x86_64 (MSVC). ROCm/HIP supports Linux x86_64. CPU builds have no GPU runtime dependencies. Enable only one GPU feature per build.
+
+## Prebuilt packages
+
+Choose a `-cuda` or `-rocm` archive from [GitHub Releases](https://github.com/69gg/MCseedFinder/releases). Verify the download against `SHA256SUMS.txt`, extract it, then run `./mcseed-finder list versions --json` (PowerShell: `.\mcseed-finder.exe list versions --json`).
+
+- Both CUDA packages use CUDA 12.6 with a statically linked runtime. You need a compatible NVIDIA driver. No CUDA Toolkit DLL or shared `libcudart.so` is required.
+- The ROCm package links dynamically to ROCm 6.4.3. Install a compatible HIP runtime providing `libamdhip64.so.6`. The release targets `gfx1030;gfx1031;gfx1032;gfx1100;gfx1101;gfx1102;gfx1200;gfx1201`.
 
 ## Building
 
-CUDA builds require an available CUDA Toolkit and `nvcc`:
+CUDA builds require the CUDA Toolkit and a compatible C++17 host compiler. On Windows use the `x86_64-pc-windows-msvc` Rust toolchain and Visual Studio C++ Build Tools with a Windows SDK. For CUDA 12.6, the release workflow selects the VS 2022 v14.44 toolset.
 
 ```bash
 cargo build --release --features cuda
 ```
 
-The build script finds `nvcc` on `PATH`, or uses `NVCC=/path/to/nvcc` for non-standard installations. Running the binary also requires an NVIDIA driver compatible with that toolkit.
+The build script checks `NVCC`, then `PATH`, then `CUDA_PATH/bin` for `nvcc` (`nvcc.exe` on Windows).
+
+- `MCSEED_CUDA_CUDART=static|shared` controls runtime linkage. Local builds default to `static` on Windows and `shared` on Linux. With `shared`, the runtime DLL or shared library must be on the loader's search path.
+- Without `CUDAARCHS`, nvcc targets the visible GPU (`native`). Set an explicit list for machines without a GPU. Use semicolons, commas or spaces. Both `89` and `sm_89` select native code. `90+PTX` or `sm_90+PTX` adds `compute_90` PTX alongside `sm_90` so a compatible driver can JIT-compile it on newer architectures such as Blackwell.
+
+To reproduce the release architecture list in PowerShell, run these commands from an x64 Developer PowerShell.
+
+```powershell
+$env:CUDAARCHS = "75;80;86;89;90+PTX"
+$env:MCSEED_CUDA_CUDART = "static"
+cargo build --release --features cuda
+```
+
+On Linux use `CUDAARCHS="75;80;86;89;90+PTX" MCSEED_CUDA_CUDART=static cargo build --release --features cuda`.
 
 ROCm builds require the ROCm HIP SDK and `hipcc`:
 
@@ -26,7 +46,7 @@ The build script locates the compiler via `HIPCC` then `PATH`, and discovers `li
 HIPCC=/opt/rocm/bin/hipcc cargo build --release --features rocm
 ```
 
-Enabling a GPU feature on non-Linux x86_64 targets currently emits a clear compile-time error; CPU builds without GPU features have no such restriction. Do not enable `cuda,rocm` together.
+Set `AMDGPU_TARGETS` to a list such as `"gfx1030;gfx1031"` to build for multiple AMD architectures.
 
 ## Usage
 

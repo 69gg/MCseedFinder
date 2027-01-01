@@ -56,7 +56,7 @@ This document summarizes the multi-version runtime architecture, cross-dimension
 - **Pinned-Memory Double-Buffered Overlap (`native/gpu/backend.cu` / `src/engine.rs`)**:
   - Reuses pinned host buffers (with automatic fallback) and dual streams, fusing spawn estimation with coarse filtering;
   - Overlaps GPU prefetching of batch `N+1` with multithreaded CPU refinement and exact validation of batch `N` using atomic dynamic sharding and reusable buffers.
-- **Multi-Architecture Builds (`build.rs`)**: Keeps portable defaults while supporting multi-arch fat binaries via `CUDAARCHS` (e.g. `75;80;86;89`) and `AMDGPU_TARGETS` (e.g. `gfx1030;gfx1031`).
+- **Multi-Architecture Builds (`build.rs`)**: CUDA defaults to the visible GPU. Build for multiple architectures via `CUDAARCHS` (e.g. `75;80;86;89;90+PTX` to include forward-compatible PTX) and `AMDGPU_TARGETS` (e.g. `gfx1030;gfx1031`).
 
 ---
 
