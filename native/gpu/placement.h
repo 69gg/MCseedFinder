@@ -114,26 +114,24 @@ MCSEED_GPU_INLINE McSeedGpuPosition mcseed_gpu_feature_position(
     const uint64_t multiplier = UINT64_C(0x5deece66d);
     const uint64_t mask = (UINT64_C(1) << 48) - 1;
     uint64_t seed = mcseed_gpu_region_seed(config, world_seed, region_x, region_z);
-    uint64_t range = (uint64_t)(uint32_t)config->chunk_range;
-    uint64_t offset_x;
-    uint64_t offset_z;
+    const uint32_t range = (uint32_t)config->chunk_range;
+    uint32_t offset_x;
+    uint32_t offset_z;
     McSeedGpuPosition position;
 
     seed = (seed * multiplier + UINT64_C(0xb)) & mask;
     if ((range & (range - 1)) != 0) {
-        offset_x = (seed >> 17) % range;
+        offset_x = (uint32_t)(seed >> 17) % range;
         seed = (seed * multiplier + UINT64_C(0xb)) & mask;
-        offset_z = (seed >> 17) % range;
+        offset_z = (uint32_t)(seed >> 17) % range;
     } else {
         offset_x = (range * (seed >> 17)) >> 31;
         seed = (seed * multiplier + UINT64_C(0xb)) & mask;
         offset_z = (range * (seed >> 17)) >> 31;
     }
 
-    position.x = (int32_t)(((uint64_t)(int64_t)region_x *
-        (uint64_t)(uint32_t)config->region_size + offset_x) << 4);
-    position.z = (int32_t)(((uint64_t)(int64_t)region_z *
-        (uint64_t)(uint32_t)config->region_size + offset_z) << 4);
+    position.x = (int32_t)(((uint32_t)region_x * (uint32_t)config->region_size + offset_x) << 4);
+    position.z = (int32_t)(((uint32_t)region_z * (uint32_t)config->region_size + offset_z) << 4);
     return position;
 }
 
@@ -147,26 +145,24 @@ MCSEED_GPU_INLINE McSeedGpuPosition mcseed_gpu_large_position(
     const uint64_t multiplier = UINT64_C(0x5deece66d);
     const uint64_t mask = (UINT64_C(1) << 48) - 1;
     uint64_t seed = mcseed_gpu_region_seed(config, world_seed, region_x, region_z);
-    uint64_t range = (uint64_t)(uint32_t)config->chunk_range;
-    uint64_t offset_x;
-    uint64_t offset_z;
+    const uint32_t range = (uint32_t)config->chunk_range;
+    uint32_t offset_x;
+    uint32_t offset_z;
     McSeedGpuPosition position;
 
     seed = (seed * multiplier + UINT64_C(0xb)) & mask;
-    offset_x = (seed >> 17) % range;
+    offset_x = (uint32_t)(seed >> 17) % range;
     seed = (seed * multiplier + UINT64_C(0xb)) & mask;
-    offset_x += (seed >> 17) % range;
+    offset_x += (uint32_t)(seed >> 17) % range;
     seed = (seed * multiplier + UINT64_C(0xb)) & mask;
-    offset_z = (seed >> 17) % range;
+    offset_z = (uint32_t)(seed >> 17) % range;
     seed = (seed * multiplier + UINT64_C(0xb)) & mask;
-    offset_z += (seed >> 17) % range;
+    offset_z += (uint32_t)(seed >> 17) % range;
     offset_x >>= 1;
     offset_z >>= 1;
 
-    position.x = (int32_t)(((uint64_t)(int64_t)region_x *
-        (uint64_t)(uint32_t)config->region_size + offset_x) << 4);
-    position.z = (int32_t)(((uint64_t)(int64_t)region_z *
-        (uint64_t)(uint32_t)config->region_size + offset_z) << 4);
+    position.x = (int32_t)(((uint32_t)region_x * (uint32_t)config->region_size + offset_x) << 4);
+    position.z = (int32_t)(((uint32_t)region_z * (uint32_t)config->region_size + offset_z) << 4);
     return position;
 }
 
@@ -341,6 +337,12 @@ MCSEED_GPU_INLINE uint64_t mcseed_gpu_stronghold_potential_count(
         (mcseed_gpu_java_next_double(&random) - 0.5) *
         config->region_size * 2.5;
     ring_size = config->chunk_range;
+    double angle_step = 2.0 * pi / ring_size;
+    // The Manhattan bound includes the square envelope, half-chunk
+    // rounding, and the +4 block offset on each axis.
+    const int64_t ax = anchor_x, az = anchor_z;
+    const int64_t reach = (ax < 0 ? -ax : ax) + (az < 0 ? -az : az) +
+        2 * ((int64_t)radius + config->reserved + 12);
 
     for (index = 0; index < config->salt; index++) {
         McSeedGpuPosition position;
@@ -360,13 +362,17 @@ MCSEED_GPU_INLINE uint64_t mcseed_gpu_stronghold_potential_count(
 
         (void)mcseed_gpu_java_next_long(&random);
         ring_index++;
-        angle += 2.0 * pi / ring_size;
+        angle += angle_step;
         if (ring_index == ring_size) {
             ring_number++;
+            // At least (4 + 6*ring - 1.25) * region_size chunks from zero.
+            if ((44 + 96 * (int64_t)ring_number) * config->region_size > reach)
+                break;
             ring_index = 0;
             ring_size += 2 * ring_size / (ring_number + 1);
             if (ring_size > config->salt - index)
                 ring_size = config->salt - index;
+            angle_step = 2.0 * pi / ring_size;
             angle += mcseed_gpu_java_next_double(&random) * pi * 2.0;
         }
         distance = (4.0 * config->region_size) +
@@ -412,6 +418,36 @@ MCSEED_GPU_INLINE void mcseed_gpu_resolve_anchor(
     }
 }
 
+typedef struct McSeedGpuRegionRange {
+    int32_t first;
+    int32_t last;
+} McSeedGpuRegionRange;
+
+/* A random-spread region owns [region*span, (region+1)*span).
+ * The usual path needs only two 32-bit divisions. Retain the padded
+ * window near wrapping Java block coordinates and for nonstandard configs. */
+MCSEED_GPU_INLINE McSeedGpuRegionRange mcseed_gpu_region_range(
+    const McSeedGpuStructureConfig *config, int32_t anchor, uint32_t radius
+)
+{
+    const int64_t span = (int64_t)config->region_size * 16;
+    const int64_t lower = (int64_t)anchor - radius;
+    const int64_t upper = (int64_t)anchor + radius;
+    McSeedGpuRegionRange range;
+    if (config->chunk_range <= config->region_size &&
+        lower >= INT32_MIN + 2 * span && upper <= INT32_MAX - 2 * span) {
+        const int32_t lo = (int32_t)lower;
+        const int32_t hi = (int32_t)upper;
+        const int32_t width = (int32_t)span;
+        range.first = lo / width - (lo % width < 0);
+        range.last = hi / width - (hi % width < 0);
+    } else {
+        range.first = (int32_t)mcseed_gpu_floor_div_i64(lower, span) - 1;
+        range.last = (int32_t)mcseed_gpu_floor_div_i64(upper, span) + 1;
+    }
+    return range;
+}
+
 MCSEED_GPU_INLINE int mcseed_gpu_predicate_matches(
     const McSeedGpuCandidate *candidate,
     const McSeedGpuStructureConfig *configs,
@@ -440,29 +476,11 @@ MCSEED_GPU_INLINE int mcseed_gpu_predicate_matches(
                 return 1;
             continue;
         }
-        int64_t span = (int64_t)config->region_size * 16;
-        int64_t region_x_min = mcseed_gpu_floor_div_i64(
-            (int64_t)anchor_x - predicate->radius, span
-        ) - 1;
-        int64_t region_x_max = mcseed_gpu_floor_div_i64(
-            (int64_t)anchor_x + predicate->radius, span
-        ) + 1;
-        int64_t region_z_min = mcseed_gpu_floor_div_i64(
-            (int64_t)anchor_z - predicate->radius, span
-        ) - 1;
-        int64_t region_z_max = mcseed_gpu_floor_div_i64(
-            (int64_t)anchor_z + predicate->radius, span
-        ) + 1;
-        int64_t region_z;
-
-        for (region_z = region_z_min; region_z <= region_z_max; region_z++) {
-            int64_t region_x;
-            if (region_z < INT32_MIN || region_z > INT32_MAX)
-                continue;
-            for (region_x = region_x_min; region_x <= region_x_max; region_x++) {
+        const McSeedGpuRegionRange xs = mcseed_gpu_region_range(config, anchor_x, predicate->radius);
+        const McSeedGpuRegionRange zs = mcseed_gpu_region_range(config, anchor_z, predicate->radius);
+        for (int32_t region_z = zs.first; region_z <= zs.last; region_z++) {
+            for (int32_t region_x = xs.first; region_x <= xs.last; region_x++) {
                 McSeedGpuPosition position;
-                if (region_x < INT32_MIN || region_x > INT32_MAX)
-                    continue;
                 if (!mcseed_gpu_position_for_region(
                         config,
                         candidate->seed,
@@ -532,34 +550,13 @@ MCSEED_GPU_INLINE int mcseed_gpu_pair_has_right_for_left(
         return 1;
     scale = UINT64_C(1) << shift;
     if (shift != 0) {
-        int64_t projected_x;
-        int64_t projected_z;
-        projected_anchor_radius =
-            (projected_anchor_radius + scale - 1) / scale + 2;
-        projected_left_radius =
-            (projected_left_radius + scale - 1) / scale + 2;
-        projected_x = mcseed_gpu_floor_div_i64(
-            left_position.x, (int64_t)scale
-        );
-        projected_z = mcseed_gpu_floor_div_i64(
-            left_position.z, (int64_t)scale
-        );
-        if (projected_x < INT32_MIN || projected_x > INT32_MAX ||
-            projected_z < INT32_MIN || projected_z > INT32_MAX)
-            return 1;
-        projected_left_position.x = (int32_t)projected_x;
-        projected_left_position.z = (int32_t)projected_z;
-        projected_x = mcseed_gpu_floor_div_i64(
-            anchor_position.x, (int64_t)scale
-        );
-        projected_z = mcseed_gpu_floor_div_i64(
-            anchor_position.z, (int64_t)scale
-        );
-        if (projected_x < INT32_MIN || projected_x > INT32_MAX ||
-            projected_z < INT32_MIN || projected_z > INT32_MAX)
-            return 1;
-        projected_anchor_position.x = (int32_t)projected_x;
-        projected_anchor_position.z = (int32_t)projected_z;
+        projected_anchor_radius = ((projected_anchor_radius + scale - 1) >> shift) + 2;
+        projected_left_radius = ((projected_left_radius + scale - 1) >> shift) + 2;
+        // Signed arithmetic shifts implement floor division on CUDA, HIP and x86.
+        projected_left_position.x >>= shift;
+        projected_left_position.z >>= shift;
+        projected_anchor_position.x >>= shift;
+        projected_anchor_position.z >>= shift;
     }
     right_envelope_u64 = projected_anchor_radius + predicate->right_radius;
     pair_radius_u64 = projected_left_radius + predicate->right_radius;
@@ -573,40 +570,17 @@ MCSEED_GPU_INLINE int mcseed_gpu_pair_has_right_for_left(
          right_config_index++) {
         const McSeedGpuStructureConfig *right_config =
             &configs[predicate->right_config_offset + right_config_index];
-        int64_t right_span;
-        int64_t right_region_x_min;
-        int64_t right_region_x_max;
-        int64_t right_region_z_min;
-        int64_t right_region_z_max;
-        int64_t right_region_z;
         if (right_config->kind == MCSEED_GPU_PLACEMENT_STRONGHOLD)
             return 1;
-        right_span = (int64_t)right_config->region_size * 16;
-        right_region_x_min = mcseed_gpu_floor_div_i64(
-            (int64_t)projected_left_position.x - pair_radius, right_span
-        ) - 1;
-        right_region_x_max = mcseed_gpu_floor_div_i64(
-            (int64_t)projected_left_position.x + pair_radius, right_span
-        ) + 1;
-        right_region_z_min = mcseed_gpu_floor_div_i64(
-            (int64_t)projected_left_position.z - pair_radius, right_span
-        ) - 1;
-        right_region_z_max = mcseed_gpu_floor_div_i64(
-            (int64_t)projected_left_position.z + pair_radius, right_span
-        ) + 1;
-
-        for (right_region_z = right_region_z_min;
-             right_region_z <= right_region_z_max;
-             right_region_z++) {
-            int64_t right_region_x;
-            if (right_region_z < INT32_MIN || right_region_z > INT32_MAX)
-                continue;
-            for (right_region_x = right_region_x_min;
-                 right_region_x <= right_region_x_max;
-                 right_region_x++) {
+        const McSeedGpuRegionRange xs = mcseed_gpu_region_range(
+            right_config, projected_left_position.x, pair_radius
+        );
+        const McSeedGpuRegionRange zs = mcseed_gpu_region_range(
+            right_config, projected_left_position.z, pair_radius
+        );
+        for (int32_t right_region_z = zs.first; right_region_z <= zs.last; right_region_z++) {
+            for (int32_t right_region_x = xs.first; right_region_x <= xs.last; right_region_x++) {
                 McSeedGpuPosition right_position;
-                if (right_region_x < INT32_MIN || right_region_x > INT32_MAX)
-                    continue;
                 if (mcseed_gpu_position_for_region(
                         right_config,
                         candidate->seed,
@@ -625,92 +599,6 @@ MCSEED_GPU_INLINE int mcseed_gpu_pair_has_right_for_left(
                         projected_left_position.x,
                         projected_left_position.z,
                         pair_radius
-                    ))
-                    return 1;
-            }
-        }
-    }
-    return 0;
-}
-
-MCSEED_GPU_INLINE int mcseed_gpu_pair_predicate_matches(
-    const McSeedGpuCandidate *candidate,
-    const McSeedGpuStructureConfig *configs,
-    const McSeedGpuPairPredicate *predicate
-)
-{
-    uint64_t left_envelope_u64 = (uint64_t)predicate->anchor_radius +
-        predicate->left_radius;
-    uint32_t left_envelope;
-    uint32_t left_config_index;
-    McSeedGpuPosition anchor_position = mcseed_gpu_pair_anchor(
-        candidate, predicate
-    );
-
-    /* Concentric rings do not have independent random-spread regions. */
-    for (left_config_index = 0;
-         left_config_index < predicate->left_config_count;
-         left_config_index++) {
-        if (configs[predicate->left_config_offset + left_config_index].kind ==
-            MCSEED_GPU_PLACEMENT_STRONGHOLD)
-            return 1;
-    }
-    if (left_envelope_u64 > UINT32_MAX)
-        return 1;
-    left_envelope = (uint32_t)left_envelope_u64;
-
-    for (left_config_index = 0;
-         left_config_index < predicate->left_config_count;
-         left_config_index++) {
-        const McSeedGpuStructureConfig *left_config =
-            &configs[predicate->left_config_offset + left_config_index];
-        int64_t left_span = (int64_t)left_config->region_size * 16;
-        int64_t left_region_x_min = mcseed_gpu_floor_div_i64(
-            (int64_t)anchor_position.x - left_envelope, left_span
-        ) - 1;
-        int64_t left_region_x_max = mcseed_gpu_floor_div_i64(
-            (int64_t)anchor_position.x + left_envelope, left_span
-        ) + 1;
-        int64_t left_region_z_min = mcseed_gpu_floor_div_i64(
-            (int64_t)anchor_position.z - left_envelope, left_span
-        ) - 1;
-        int64_t left_region_z_max = mcseed_gpu_floor_div_i64(
-            (int64_t)anchor_position.z + left_envelope, left_span
-        ) + 1;
-        int64_t left_region_z;
-
-        for (left_region_z = left_region_z_min;
-             left_region_z <= left_region_z_max;
-             left_region_z++) {
-            int64_t left_region_x;
-            if (left_region_z < INT32_MIN || left_region_z > INT32_MAX)
-                continue;
-            for (left_region_x = left_region_x_min;
-                 left_region_x <= left_region_x_max;
-                 left_region_x++) {
-                McSeedGpuPosition left_position;
-                if (left_region_x < INT32_MIN || left_region_x > INT32_MAX)
-                    continue;
-                if (!mcseed_gpu_position_for_region(
-                        left_config,
-                        candidate->seed,
-                        (int32_t)left_region_x,
-                        (int32_t)left_region_z,
-                        &left_position
-                    ) ||
-                    !mcseed_gpu_within_radius(
-                        left_position,
-                        anchor_position.x,
-                        anchor_position.z,
-                        left_envelope
-                    ))
-                    continue;
-                if (mcseed_gpu_pair_has_right_for_left(
-                        candidate,
-                        configs,
-                        predicate,
-                        left_position,
-                        anchor_position
                     ))
                     return 1;
             }
@@ -749,35 +637,17 @@ MCSEED_GPU_INLINE int mcseed_gpu_pair_group_matches(
          left_config_index++) {
         const McSeedGpuStructureConfig *left_config =
             &configs[first->left_config_offset + left_config_index];
-        int64_t left_span = (int64_t)left_config->region_size * 16;
-        int64_t left_region_x_min = mcseed_gpu_floor_div_i64(
-            (int64_t)anchor_position.x - left_envelope, left_span
-        ) - 1;
-        int64_t left_region_x_max = mcseed_gpu_floor_div_i64(
-            (int64_t)anchor_position.x + left_envelope, left_span
-        ) + 1;
-        int64_t left_region_z_min = mcseed_gpu_floor_div_i64(
-            (int64_t)anchor_position.z - left_envelope, left_span
-        ) - 1;
-        int64_t left_region_z_max = mcseed_gpu_floor_div_i64(
-            (int64_t)anchor_position.z + left_envelope, left_span
-        ) + 1;
-        int64_t left_region_z;
-
-        for (left_region_z = left_region_z_min;
-             left_region_z <= left_region_z_max;
-             left_region_z++) {
-            int64_t left_region_x;
-            if (left_region_z < INT32_MIN || left_region_z > INT32_MAX)
-                continue;
-            for (left_region_x = left_region_x_min;
-                 left_region_x <= left_region_x_max;
-                 left_region_x++) {
+        const McSeedGpuRegionRange xs = mcseed_gpu_region_range(
+            left_config, anchor_position.x, left_envelope
+        );
+        const McSeedGpuRegionRange zs = mcseed_gpu_region_range(
+            left_config, anchor_position.z, left_envelope
+        );
+        for (int32_t left_region_z = zs.first; left_region_z <= zs.last; left_region_z++) {
+            for (int32_t left_region_x = xs.first; left_region_x <= xs.last; left_region_x++) {
                 McSeedGpuPosition left_position;
                 size_t predicate_index;
                 int matched = 1;
-                if (left_region_x < INT32_MIN || left_region_x > INT32_MAX)
-                    continue;
                 if (!mcseed_gpu_position_for_region(
                         left_config,
                         candidate->seed,
@@ -798,13 +668,6 @@ MCSEED_GPU_INLINE int mcseed_gpu_pair_group_matches(
                      predicate_index++) {
                     const McSeedGpuPairPredicate *predicate =
                         &predicates[predicate_index];
-                    if ((predicate->left_coordinate_shift &
-                            MCSEED_GPU_PAIR_GROUPED) == 0 ||
-                        predicate->left_config_offset != first->left_config_offset ||
-                        predicate->left_config_count != first->left_config_count ||
-                        predicate->left_radius != first->left_radius ||
-                        predicate->anchor_radius != first->anchor_radius)
-                        return 1;
                     if (!mcseed_gpu_pair_has_right_for_left(
                             candidate,
                             configs,
@@ -833,25 +696,23 @@ MCSEED_GPU_INLINE int mcseed_gpu_candidate_matches_pairs(
 {
     size_t index = 0;
     while (index < predicate_count) {
-        if ((predicates[index].left_coordinate_shift &
-                MCSEED_GPU_PAIR_GROUPED) != 0) {
-            size_t end = index + 1;
+        const McSeedGpuPairPredicate *first = &predicates[index];
+        size_t end = index + 1;
+        if (first->left_coordinate_shift & MCSEED_GPU_PAIR_GROUPED) {
             while (end < predicate_count &&
-                   (predicates[end].left_coordinate_shift &
-                        MCSEED_GPU_PAIR_GROUPED) != 0)
+                   (predicates[end].left_coordinate_shift & MCSEED_GPU_PAIR_GROUPED)) {
+                const McSeedGpuPairPredicate *next = &predicates[end];
+                if (next->left_config_offset != first->left_config_offset ||
+                    next->left_config_count != first->left_config_count ||
+                    next->left_radius != first->left_radius ||
+                    next->anchor_radius != first->anchor_radius)
+                    break;
                 end++;
-            if (!mcseed_gpu_pair_group_matches(
-                    candidate, configs, &predicates[index], end - index
-                ))
-                return 0;
-            index = end;
-            continue;
+            }
         }
-        if (!mcseed_gpu_pair_predicate_matches(
-                candidate, configs, &predicates[index]
-            ))
+        if (!mcseed_gpu_pair_group_matches(candidate, configs, first, end - index))
             return 0;
-        index++;
+        index = end;
     }
     return 1;
 }

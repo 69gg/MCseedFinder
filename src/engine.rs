@@ -1,7 +1,8 @@
 use std::cmp::min;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -240,6 +241,9 @@ pub struct SearchOutcome {
     pub gpu_timings: Option<GpuStageTimings>,
 }
 
+/// Wall time on the coordinator. Fused GPU estimates include their mask
+/// kernels. Coarse time then measures host compaction. CPU stages count
+/// only waits that remain after GPU prefetch, so intervals do not overlap.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct GpuStageTimings {
     pub candidate_preparation: Duration,
@@ -286,96 +290,41 @@ struct WorkItem {
     result_limit: usize,
 }
 
+#[derive(Clone, Copy)]
 struct PreparedCandidate {
     index: u128,
     seed: i64,
     estimated_spawn: Option<Position>,
-    gpu_spawn_state: Option<u32>,
     spawn: Option<Position>,
 }
 
-struct PrepareJob {
-    next: Mutex<u128>,
-    end: u128,
-    shard_size: u128,
-    preparation: SpawnPreparation,
-}
-
-impl PrepareJob {
-    fn new(
-        start: u128,
-        end: u128,
-        worker_count: usize,
-        preparation: SpawnPreparation,
-    ) -> Result<Self> {
-        let candidate_count = usize::try_from(end - start).context(tr(
-            "GPU batch length exceeds usize",
-            "GPU 批次长度超出 usize",
-        ))?;
-        let shard_count = worker_count
-            .saturating_mul(DYNAMIC_SHARDS_PER_WORKER)
-            .max(1);
-        let shard_size = candidate_count.div_ceil(shard_count).max(1) as u128;
-        Ok(Self {
-            next: Mutex::new(start),
-            end,
-            shard_size,
-            preparation,
-        })
-    }
-
-    fn take_range(&self) -> Result<Option<(u128, u128)>> {
-        let mut next = self.next.lock().map_err(|_| {
-            anyhow!(
-                "{}",
-                tr(
-                    "GPU prepare task queue lock poisoned",
-                    "GPU 准备任务队列锁已损坏"
-                )
-            )
-        })?;
-        if *next >= self.end {
-            return Ok(None);
-        }
-        let start = *next;
-        let end = start.saturating_add(self.shard_size).min(self.end);
-        *next = end;
-        Ok(Some((start, end)))
-    }
-}
-
 struct CandidateJob {
-    candidates: Mutex<Vec<PreparedCandidate>>,
+    candidates: Vec<PreparedCandidate>,
+    next: AtomicUsize,
     shard_size: usize,
 }
 
 impl CandidateJob {
     fn new(candidates: Vec<PreparedCandidate>, worker_count: usize) -> Self {
-        let shard_count = worker_count
+        let shards = worker_count
             .saturating_mul(DYNAMIC_SHARDS_PER_WORKER)
             .max(1);
-        let shard_size = candidates.len().div_ceil(shard_count).max(1);
+        let shard_size = (candidates.len() / shards).max(1);
         Self {
-            candidates: Mutex::new(candidates),
+            candidates,
+            next: AtomicUsize::new(0),
             shard_size,
         }
     }
 
-    fn take_chunk(&self) -> Result<Option<Vec<PreparedCandidate>>> {
-        let mut candidates = self.candidates.lock().map_err(|_| {
-            anyhow!(
-                "{}",
-                tr(
-                    "GPU spawn task queue lock poisoned",
-                    "GPU 出生点任务队列锁已损坏"
-                )
-            )
-        })?;
-        if candidates.is_empty() {
-            return Ok(None);
-        }
-        let split_at = candidates.len().saturating_sub(self.shard_size);
-        Ok(Some(candidates.split_off(split_at)))
+    // The channel publishes an immutable batch. The index only assigns
+    // disjoint ranges, so it does not need to synchronize candidate data.
+    fn take_chunk(&self) -> Option<&[PreparedCandidate]> {
+        let start = self.next.fetch_add(self.shard_size, Ordering::Relaxed);
+        let end = start
+            .saturating_add(self.shard_size)
+            .min(self.candidates.len());
+        (start < end).then(|| &self.candidates[start..end])
     }
 }
 
@@ -422,14 +371,8 @@ enum SpawnPreparation {
 
 enum WorkerCommand {
     Search(WorkItem),
-    Prepare(Arc<PrepareJob>),
-    RefineSpawn(Arc<CandidateJob>),
-    PrepareSpawn(Arc<CandidateJob>, SpawnPreparation),
-    Evaluate {
-        candidates: Vec<PreparedCandidate>,
-        matches: Vec<u8>,
-        result_limit: usize,
-    },
+    PrepareSpawn(Arc<CandidateJob>, SpawnPreparation, Vec<PreparedCandidate>),
+    Evaluate(Arc<CandidateJob>, usize),
 }
 
 struct IndexedReport {
@@ -442,12 +385,12 @@ struct WorkResult {
     checked: u128,
 }
 
+#[derive(Default)]
 struct GpuSpawnPipelineBatch {
     end: u128,
     active_workers: usize,
     candidate_count: usize,
-    refinement_candidates: Vec<PreparedCandidate>,
-    rejected_chunks: Vec<Vec<PreparedCandidate>>,
+    candidates: Vec<PreparedCandidate>,
     pre_spawn_candidates: u128,
     pre_spawn_survivors: u128,
     outer_coarse_candidates: u128,
@@ -468,6 +411,17 @@ struct Evaluation<'a> {
     spawn: Option<SpawnInfo>,
     end_gateway: Option<Position>,
     stronghold_portals: Vec<(i32, i32, NativePieceHit)>,
+    village_scan: Option<VillageScan>,
+}
+
+// Per-seed only. The report tree may visit identical village selectors in
+// another order, so the entire native query must match before reusing hits.
+struct VillageScan {
+    selectors: Vec<String>,
+    anchor: (i32, i32),
+    radius: u32,
+    limit: u64,
+    result: native::PieceScanResult,
 }
 
 struct ConditionOutcome {
@@ -482,13 +436,66 @@ pub fn evaluate_seed(seed: i64, filter: &CompiledFilter) -> Result<SeedReport> {
     evaluation.report(seed, filter)
 }
 
+// A GPU placement hit does not guarantee a viable village biome. For a
+// selective eye count, check the cheap parent first, then locate the portal,
+// and build the jigsaw only for survivors. Only modify the flattened AND
+// search path. The report tree retains all original conditions and their order.
+fn plan_gpu_validation(filter: &mut CompiledFilter) {
+    if !filter.version.gpu_stronghold || filter.version.legacy_village {
+        return;
+    }
+    let CompiledCondition::All(required) = &mut filter.search_root else {
+        return;
+    };
+    let Some(eyes) = required.iter().position(|condition| {
+        matches!(
+            condition,
+            CompiledCondition::StrongholdEyes { min_eyes, max_eyes, .. }
+                if *min_eyes > 1 || *max_eyes == 0
+        )
+    }) else {
+        return;
+    };
+    let Some((village, viable)) = required[..eyes]
+        .iter()
+        .enumerate()
+        .find_map(|(i, condition)| match condition {
+            CompiledCondition::StructurePieceNear {
+                parent,
+                anchor,
+                radius,
+                min_count,
+                ..
+            } if parent.name == "village" && *min_count > 0 => Some((
+                i,
+                CompiledCondition::StructureNear {
+                    dimension: parent.dimension,
+                    targets: vec![parent.clone()],
+                    anchor: *anchor,
+                    radius: *radius,
+                    min_count: 1,
+                    max_count: None,
+                },
+            )),
+            _ => None,
+        })
+    else {
+        return;
+    };
+    required[village..=eyes].rotate_right(1);
+    required.insert(village, viable);
+}
+
 pub fn search(
-    filter: Arc<CompiledFilter>,
+    mut filter: Arc<CompiledFilter>,
     settings: &SearchSettings,
     mut accelerator: SearchAccelerator,
 ) -> Result<SearchOutcome> {
     settings.validate()?;
     let started = Instant::now();
+    if accelerator.is_gpu() {
+        plan_gpu_validation(Arc::make_mut(&mut filter));
+    }
     let candidate_count = settings.mode.candidate_count();
     let cpu_prefilter = (!accelerator.is_gpu())
         .then(|| GpuPlan::compile(&filter))
@@ -528,26 +535,17 @@ pub fn search(
                             WorkerCommand::Search(work) => WorkerReply::Complete(
                                 search_index_range(work, mode, &filter, cpu_prefilter, &mut native),
                             ),
-                            WorkerCommand::Prepare(job) => {
-                                WorkerReply::Prepared(prepare_shared_job(&job, mode, &mut native))
+                            WorkerCommand::PrepareSpawn(job, preparation, buffer) => {
+                                WorkerReply::Prepared(prepare_spawn_job(
+                                    &job,
+                                    preparation,
+                                    buffer,
+                                    &mut native,
+                                ))
                             }
-                            WorkerCommand::RefineSpawn(job) => {
-                                WorkerReply::Prepared(refine_candidate_job(&job, &mut native))
-                            }
-                            WorkerCommand::PrepareSpawn(job, preparation) => WorkerReply::Prepared(
-                                prepare_spawn_job(&job, preparation, &mut native),
+                            WorkerCommand::Evaluate(job, result_limit) => WorkerReply::Complete(
+                                evaluate_prepared_range(&job, result_limit, &filter, &mut native),
                             ),
-                            WorkerCommand::Evaluate {
-                                candidates,
-                                matches,
-                                result_limit,
-                            } => WorkerReply::Complete(evaluate_prepared_range(
-                                candidates,
-                                matches,
-                                result_limit,
-                                &filter,
-                                &mut native,
-                            )),
                         };
                         if reply_sender.send(reply).is_err() {
                             break;
@@ -585,12 +583,8 @@ pub fn search(
                 }
             }
 
-            if accelerator.is_gpu()
-                && accelerator.needs_spawn()
-                && accelerator.has_coarse_stage()
-                && accelerator.has_gpu_spawn_estimator()
-            {
-                return search_gpu_spawn_pipeline(
+            if accelerator.is_gpu() {
+                return search_gpu_pipeline(
                     settings,
                     &mut accelerator,
                     &task_senders,
@@ -604,14 +598,6 @@ pub fn search(
             let mut cursor = 0_u128;
             let mut checked = 0_u128;
             let mut reports = Vec::new();
-            let mut gpu_candidates_checked = 0_u128;
-            let mut gpu_survivors = 0_u128;
-            let mut gpu_pre_spawn_candidates = 0_u128;
-            let mut gpu_pre_spawn_survivors = 0_u128;
-            let mut gpu_coarse_candidates = 0_u128;
-            let mut gpu_coarse_survivors = 0_u128;
-            let mut gpu_timings = GpuStageTimings::default();
-
             while cursor < candidate_count && reports.len() < settings.results {
                 let batch_end = min(
                     cursor.saturating_add(settings.batch_size as u128),
@@ -621,554 +607,31 @@ pub fn search(
                 let active_workers = min(worker_count, batch_length as usize);
                 let remaining = settings.results - reports.len();
 
-                if accelerator.is_gpu() {
-                    let preparation_started = Instant::now();
-                    let needs_spawn = accelerator.needs_spawn();
-                    let coarse_stage = accelerator.has_coarse_stage();
-                    let pre_spawn_stage = needs_spawn && accelerator.has_pre_spawn_stage();
-                    let gpu_spawn_estimator =
-                        needs_spawn && coarse_stage && accelerator.has_gpu_spawn_estimator();
-                    let preparation = if pre_spawn_stage || gpu_spawn_estimator {
-                        SpawnPreparation::None
-                    } else if coarse_stage {
-                        SpawnPreparation::Estimate
-                    } else if needs_spawn {
-                        SpawnPreparation::Exact
-                    } else {
-                        SpawnPreparation::None
-                    };
-                    let preparation_job = Arc::new(PrepareJob::new(
-                        cursor,
-                        batch_end,
-                        active_workers,
-                        preparation,
-                    )?);
-                    for (worker, sender) in task_senders.iter().take(active_workers).enumerate() {
-                        sender
-                            .send(WorkerCommand::Prepare(Arc::clone(&preparation_job)))
-                            .with_context(|| {
-                                if is_zh() {
-                                    format!("无法向搜索工作线程 {} 派发 GPU 准备任务", worker + 1)
-                                } else {
-                                    format!(
-                                        "failed to dispatch GPU prepare job to worker {}",
-                                        worker + 1
-                                    )
-                                }
-                            })?;
-                    }
-
-                    let mut prepared_chunks = Vec::with_capacity(active_workers);
-                    for (worker, receiver) in
-                        reply_receivers.iter().take(active_workers).enumerate()
-                    {
-                        let prepared = match receiver.recv().with_context(|| {
+                for (worker, sender) in task_senders.iter().take(active_workers).enumerate() {
+                    let start = cursor + batch_length * worker as u128 / active_workers as u128;
+                    let end = cursor + batch_length * (worker + 1) as u128 / active_workers as u128;
+                    sender
+                        .send(WorkerCommand::Search(WorkItem {
+                            start,
+                            end,
+                            result_limit: remaining,
+                        }))
+                        .with_context(|| {
                             if is_zh() {
-                                format!("搜索工作线程 {} 在准备 GPU 批次时意外断开", worker + 1)
+                                format!("无法向搜索工作线程 {} 派发任务", worker + 1)
                             } else {
-                                format!(
-                                    "search worker {} disconnected while preparing GPU batch",
-                                    worker + 1
-                                )
+                                format!("failed to dispatch task to worker {}", worker + 1)
                             }
-                        })? {
-                            WorkerReply::Prepared(result) => result?,
-                            WorkerReply::Ready(_) | WorkerReply::Complete(_) => {
-                                bail!(
-                                    "{}",
-                                    tr(
-                                        "search worker returned invalid GPU prepare message",
-                                        "搜索工作线程返回了无效的 GPU 准备消息",
-                                    )
-                                )
-                            }
-                        };
-                        prepared_chunks.push(prepared);
-                    }
-                    gpu_timings.candidate_preparation += preparation_started.elapsed();
-
-                    let pre_spawn_filtered = if pre_spawn_stage {
-                        let pre_spawn_started = Instant::now();
-                        let pre_spawn_candidates = prepared_chunks
-                            .iter()
-                            .flatten()
-                            .map(|candidate| candidate.gpu_candidate(SpawnPreparation::None))
-                            .collect::<Result<Vec<_>>>()?;
-                        let matches = accelerator.filter_pre_spawn(&pre_spawn_candidates)?;
-                        if matches.len() != pre_spawn_candidates.len() {
-                            bail!(
-                                "{}",
-                                tr(
-                                    "GPU pre-spawn filter result count mismatches candidate count",
-                                    "GPU 出生点前预筛结果数量与候选种子数量不一致",
-                                )
-                            );
-                        }
-                        gpu_pre_spawn_candidates = gpu_pre_spawn_candidates
-                            .checked_add(matches.len() as u128)
-                            .ok_or_else(|| {
-                                anyhow!(
-                                    "{}",
-                                    tr(
-                                        "GPU pre-spawn filter candidate count overflow",
-                                        "GPU 出生点前预筛候选数溢出",
-                                    )
-                                )
-                            })?;
-                        gpu_pre_spawn_survivors = gpu_pre_spawn_survivors
-                            .checked_add(matches.iter().map(|value| u128::from(*value)).sum())
-                            .ok_or_else(|| {
-                                anyhow!(
-                                    "{}",
-                                    tr(
-                                        "GPU pre-spawn filter survivor count overflow",
-                                        "GPU 出生点前预筛保留候选数溢出",
-                                    )
-                                )
-                            })?;
-                        gpu_timings.pre_spawn_filter += pre_spawn_started.elapsed();
-
-                        let estimation_started = Instant::now();
-                        let (survivors, rejected_chunks) = partition_candidates(
-                            prepared_chunks,
-                            &matches,
-                            active_workers,
-                            tr("GPU pre-spawn filter", "GPU 出生点前预筛"),
-                        )?;
-                        if gpu_spawn_estimator {
-                            let mut survivors = survivors;
-                            estimate_candidate_batch_on_gpu(&mut accelerator, &mut survivors)?;
-                            prepared_chunks = distribute_candidates(survivors, active_workers);
-                        } else {
-                            let estimation_job =
-                                Arc::new(CandidateJob::new(survivors, active_workers));
-                            let precision = if coarse_stage {
-                                SpawnPreparation::Estimate
-                            } else {
-                                // The legacy random walk must continue from locateBiome's RNG.
-                                SpawnPreparation::Exact
-                            };
-                            for (worker, sender) in
-                                task_senders.iter().take(active_workers).enumerate()
-                            {
-                                sender
-                                    .send(WorkerCommand::PrepareSpawn(
-                                        Arc::clone(&estimation_job),
-                                        precision,
-                                    ))
-                                    .with_context(|| {
-                                        if is_zh() {
-                                            format!(
-                                                "无法向搜索工作线程 {} 派发出生点估算任务",
-                                                worker + 1
-                                            )
-                                        } else {
-                                            format!(
-                                                "failed to dispatch spawn estimation job to worker {}",
-                                                worker + 1
-                                            )
-                                        }
-                                    })?;
-                            }
-                            prepared_chunks = Vec::with_capacity(active_workers);
-                            for (worker, receiver) in
-                                reply_receivers.iter().take(active_workers).enumerate()
-                            {
-                                let prepared = match receiver.recv().with_context(|| {
-                                    if is_zh() {
-                                        format!(
-                                            "搜索工作线程 {} 在估算出生点时意外断开",
-                                            worker + 1
-                                        )
-                                    } else {
-                                        format!(
-                                            "search worker {} disconnected while estimating spawn",
-                                            worker + 1
-                                        )
-                                    }
-                                })? {
-                                    WorkerReply::Prepared(result) => result?,
-                                    WorkerReply::Ready(_) | WorkerReply::Complete(_) => {
-                                        bail!(
-                                            "{}",
-                                            tr(
-                                                "search worker returned invalid spawn estimation message",
-                                                "搜索工作线程返回了无效的出生点估算消息",
-                                            )
-                                        )
-                                    }
-                                };
-                                prepared_chunks.push(prepared);
-                            }
-                        }
-                        merge_rejected_candidates(&mut prepared_chunks, rejected_chunks);
-                        if coarse_stage {
-                            gpu_timings.spawn_estimation += estimation_started.elapsed();
-                        } else {
-                            gpu_timings.spawn_refinement += estimation_started.elapsed();
-                        }
-                        true
-                    } else {
-                        if gpu_spawn_estimator {
-                            let estimation_started = Instant::now();
-                            let mut candidates =
-                                prepared_chunks.into_iter().flatten().collect::<Vec<_>>();
-                            estimate_candidate_batch_on_gpu(&mut accelerator, &mut candidates)?;
-                            prepared_chunks = distribute_candidates(candidates, active_workers);
-                            gpu_timings.spawn_estimation += estimation_started.elapsed();
-                        }
-                        false
-                    };
-
-                    let batch_candidate_count = prepared_chunks.iter().map(Vec::len).sum::<usize>();
-                    let coarse_filtered = if coarse_stage {
-                        let coarse_started = Instant::now();
-                        let coarse_capacity = if pre_spawn_filtered {
-                            prepared_chunks
-                                .iter()
-                                .flatten()
-                                .filter(|candidate| candidate.estimated_spawn.is_some())
-                                .count()
-                        } else {
-                            batch_candidate_count
-                        };
-                        let mut coarse_indexes = Vec::with_capacity(coarse_capacity);
-                        let mut coarse_candidates = Vec::with_capacity(coarse_capacity);
-                        for (index, candidate) in prepared_chunks.iter().flatten().enumerate() {
-                            if pre_spawn_filtered && candidate.estimated_spawn.is_none() {
-                                continue;
-                            }
-                            coarse_indexes.push(index);
-                            coarse_candidates
-                                .push(candidate.gpu_candidate(SpawnPreparation::Estimate)?);
-                        }
-                        let compact_matches = accelerator.filter_coarse(&coarse_candidates)?;
-                        if compact_matches.len() != coarse_candidates.len() {
-                            bail!(
-                                "{}",
-                                tr(
-                                    "GPU coarse filter result count mismatches candidate count",
-                                    "GPU 粗筛结果数量与候选种子数量不一致",
-                                )
-                            );
-                        }
-                        gpu_coarse_candidates = gpu_coarse_candidates
-                            .checked_add(compact_matches.len() as u128)
-                            .ok_or_else(|| {
-                                anyhow!(
-                                    "{}",
-                                    tr(
-                                        "GPU coarse filter candidate count overflow",
-                                        "GPU 粗筛候选数溢出",
-                                    )
-                                )
-                            })?;
-                        gpu_coarse_survivors = gpu_coarse_survivors
-                            .checked_add(
-                                compact_matches.iter().map(|value| u128::from(*value)).sum(),
-                            )
-                            .ok_or_else(|| {
-                                anyhow!(
-                                    "{}",
-                                    tr(
-                                        "GPU coarse filter survivor count overflow",
-                                        "GPU 粗筛保留候选数溢出",
-                                    )
-                                )
-                            })?;
-                        let mut coarse_matches = vec![0; batch_candidate_count];
-                        for (index, placement_match) in
-                            coarse_indexes.into_iter().zip(compact_matches)
-                        {
-                            coarse_matches[index] = placement_match;
-                        }
-                        gpu_timings.coarse_filter += coarse_started.elapsed();
-
-                        let refinement_started = Instant::now();
-                        let (survivors, rejected_chunks) = partition_candidates(
-                            prepared_chunks,
-                            &coarse_matches,
-                            active_workers,
-                            tr("GPU coarse filter", "GPU 粗筛"),
-                        )?;
-                        let refinement_job = Arc::new(CandidateJob::new(survivors, active_workers));
-                        for (worker, sender) in task_senders.iter().take(active_workers).enumerate()
-                        {
-                            sender
-                                .send(WorkerCommand::RefineSpawn(Arc::clone(&refinement_job)))
-                                .with_context(|| {
-                                    if is_zh() {
-                                        format!(
-                                            "无法向搜索工作线程 {} 派发出生点细化任务",
-                                            worker + 1
-                                        )
-                                    } else {
-                                        format!(
-                                            "failed to dispatch spawn refinement job to worker {}",
-                                            worker + 1
-                                        )
-                                    }
-                                })?;
-                        }
-
-                        prepared_chunks = Vec::with_capacity(active_workers);
-                        for (worker, receiver) in
-                            reply_receivers.iter().take(active_workers).enumerate()
-                        {
-                            let prepared = match receiver.recv().with_context(|| {
-                                if is_zh() {
-                                    format!("搜索工作线程 {} 在细化出生点时意外断开", worker + 1)
-                                } else {
-                                    format!(
-                                        "search worker {} disconnected while refining spawn",
-                                        worker + 1
-                                    )
-                                }
-                            })? {
-                                WorkerReply::Prepared(result) => result?,
-                                WorkerReply::Ready(_) | WorkerReply::Complete(_) => {
-                                    bail!(
-                                        "{}",
-                                        tr(
-                                            "search worker returned invalid spawn refinement message",
-                                            "搜索工作线程返回了无效的出生点细化消息",
-                                        )
-                                    )
-                                }
-                            };
-                            prepared_chunks.push(prepared);
-                        }
-                        merge_rejected_candidates(&mut prepared_chunks, rejected_chunks);
-                        gpu_timings.spawn_refinement += refinement_started.elapsed();
-                        true
-                    } else {
-                        false
-                    };
-
-                    for candidates in &mut prepared_chunks {
-                        candidates.sort_unstable_by_key(|candidate| candidate.index);
-                    }
-                    let exact_started = Instant::now();
-                    let matches = if coarse_filtered || pre_spawn_filtered {
-                        filter_exact_survivors(
-                            &mut accelerator,
-                            &prepared_chunks,
-                            batch_candidate_count,
-                        )?
-                    } else {
-                        let gpu_candidates = prepared_chunks
-                            .iter()
-                            .flatten()
-                            .map(|candidate| candidate.gpu_candidate(preparation))
-                            .collect::<Result<Vec<_>>>()?;
-                        let matches = if needs_spawn {
-                            accelerator.filter(&gpu_candidates)?
-                        } else {
-                            // All predicates are independent, so this is also the final mask.
-                            accelerator.filter_pre_spawn(&gpu_candidates)?
-                        };
-                        if matches.len() != gpu_candidates.len() {
-                            bail!(
-                                "{}",
-                                tr(
-                                    "GPU prefilter result count mismatches candidate count",
-                                    "GPU 预筛选结果数量与候选种子数量不一致",
-                                )
-                            );
-                        }
-                        matches
-                    };
-                    if needs_spawn {
-                        gpu_timings.exact_filter += exact_started.elapsed();
-                    } else {
-                        gpu_pre_spawn_candidates += matches.len() as u128;
-                        gpu_pre_spawn_survivors +=
-                            matches.iter().map(|value| u128::from(*value)).sum::<u128>();
-                        gpu_timings.pre_spawn_filter += exact_started.elapsed();
-                    }
-                    gpu_candidates_checked = gpu_candidates_checked
-                        .checked_add(batch_candidate_count as u128)
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "{}",
-                                tr(
-                                    "GPU checked candidate count overflow",
-                                    "GPU 已检查候选数溢出"
-                                )
-                            )
                         })?;
-                    gpu_survivors = gpu_survivors
-                        .checked_add(matches.iter().map(|value| u128::from(*value)).sum())
-                        .ok_or_else(|| {
-                            anyhow!(
-                                "{}",
-                                tr(
-                                    "GPU survivor candidate count overflow",
-                                    "GPU 保留候选数溢出"
-                                )
-                            )
-                        })?;
-
-                    let mut match_offset = 0;
-                    let validation_started = Instant::now();
-                    for (worker, (sender, candidates)) in task_senders
-                        .iter()
-                        .zip(prepared_chunks)
-                        .take(active_workers)
-                        .enumerate()
-                    {
-                        let match_end = match_offset + candidates.len();
-                        sender
-                            .send(WorkerCommand::Evaluate {
-                                candidates,
-                                matches: matches[match_offset..match_end].to_vec(),
-                                result_limit: remaining,
-                            })
-                            .with_context(|| {
-                                if is_zh() {
-                                    format!("无法向搜索工作线程 {} 派发精确复核任务", worker + 1)
-                                } else {
-                                    format!(
-                                        "failed to dispatch exact validation job to worker {}",
-                                        worker + 1
-                                    )
-                                }
-                            })?;
-                        match_offset = match_end;
-                    }
-                    let mut batch_reports = Vec::new();
-                    for (worker, receiver) in
-                        reply_receivers.iter().take(active_workers).enumerate()
-                    {
-                        let result = match receiver.recv().with_context(|| {
-                            if is_zh() {
-                                format!("搜索工作线程 {} 意外断开", worker + 1)
-                            } else {
-                                format!("search worker {} disconnected unexpectedly", worker + 1)
-                            }
-                        })? {
-                            WorkerReply::Complete(result) => result?,
-                            WorkerReply::Ready(_) | WorkerReply::Prepared(_) => {
-                                bail!(
-                                    "{}",
-                                    tr(
-                                        "search worker returned invalid completion message",
-                                        "搜索工作线程返回了无效的完成消息",
-                                    )
-                                )
-                            }
-                        };
-                        checked = checked.checked_add(result.checked).ok_or_else(|| {
-                            anyhow!("{}", tr("checked seed count overflow", "已检查种子数溢出"))
-                        })?;
-                        batch_reports.extend(result.reports);
-                    }
-                    gpu_timings.cpu_validation += validation_started.elapsed();
-
-                    batch_reports.sort_by_key(|report| report.index);
-                    reports.extend(
-                        batch_reports
-                            .into_iter()
-                            .take(remaining)
-                            .map(|indexed| indexed.report),
-                    );
-                } else {
-                    for (worker, sender) in task_senders.iter().take(active_workers).enumerate() {
-                        let start = cursor + batch_length * worker as u128 / active_workers as u128;
-                        let end =
-                            cursor + batch_length * (worker + 1) as u128 / active_workers as u128;
-                        sender
-                            .send(WorkerCommand::Search(WorkItem {
-                                start,
-                                end,
-                                result_limit: remaining,
-                            }))
-                            .with_context(|| {
-                                if is_zh() {
-                                    format!("无法向搜索工作线程 {} 派发任务", worker + 1)
-                                } else {
-                                    format!("failed to dispatch task to worker {}", worker + 1)
-                                }
-                            })?;
-                    }
-
-                    let mut batch_reports = Vec::new();
-                    for (worker, receiver) in
-                        reply_receivers.iter().take(active_workers).enumerate()
-                    {
-                        let result = match receiver.recv().with_context(|| {
-                            if is_zh() {
-                                format!("搜索工作线程 {} 意外断开", worker + 1)
-                            } else {
-                                format!("search worker {} disconnected unexpectedly", worker + 1)
-                            }
-                        })? {
-                            WorkerReply::Complete(result) => result?,
-                            WorkerReply::Ready(_) | WorkerReply::Prepared(_) => {
-                                bail!(
-                                    "{}",
-                                    tr(
-                                        "search worker returned invalid completion message",
-                                        "搜索工作线程返回了无效的完成消息",
-                                    )
-                                )
-                            }
-                        };
-                        checked = checked.checked_add(result.checked).ok_or_else(|| {
-                            anyhow!("{}", tr("checked seed count overflow", "已检查种子数溢出"))
-                        })?;
-                        batch_reports.extend(result.reports);
-                    }
-
-                    batch_reports.sort_by_key(|report| report.index);
-                    reports.extend(
-                        batch_reports
-                            .into_iter()
-                            .take(remaining)
-                            .map(|indexed| indexed.report),
-                    );
                 }
+
+                checked +=
+                    collect_reports(&reply_receivers[..active_workers], &mut reports, remaining)?;
                 cursor = batch_end;
 
                 if settings.progress {
                     let rate = checked as f64 / started.elapsed().as_secs_f64().max(0.001);
-                    if accelerator.is_gpu() {
-                        if gpu_pre_spawn_candidates > 0 {
-                            if is_zh() {
-                                eprintln!(
-                                    "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 出生点前 {gpu_pre_spawn_survivors}/{gpu_pre_spawn_candidates}，粗筛 {gpu_coarse_survivors}/{gpu_coarse_candidates}，最终保留 {gpu_survivors}/{gpu_candidates_checked}",
-                                    reports.len()
-                                );
-                            } else {
-                                eprintln!(
-                                    "Checked {checked} seeds, found {} matches, {rate:.0} seeds/s; GPU pre-spawn {gpu_pre_spawn_survivors}/{gpu_pre_spawn_candidates}, coarse {gpu_coarse_survivors}/{gpu_coarse_candidates}, retained {gpu_survivors}/{gpu_candidates_checked}",
-                                    reports.len()
-                                );
-                            }
-                        } else if gpu_coarse_candidates > 0 {
-                            if is_zh() {
-                                eprintln!(
-                                    "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 粗筛 {gpu_coarse_survivors}/{gpu_coarse_candidates}，最终保留 {gpu_survivors}/{gpu_candidates_checked}",
-                                    reports.len()
-                                );
-                            } else {
-                                eprintln!(
-                                    "Checked {checked} seeds, found {} matches, {rate:.0} seeds/s; GPU coarse {gpu_coarse_survivors}/{gpu_coarse_candidates}, retained {gpu_survivors}/{gpu_candidates_checked}",
-                                    reports.len()
-                                );
-                            }
-                        } else if is_zh() {
-                            eprintln!(
-                                "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 保留 {gpu_survivors}/{gpu_candidates_checked}",
-                                reports.len()
-                            );
-                        } else {
-                            eprintln!(
-                                "Checked {checked} seeds, found {} matches, {rate:.0} seeds/s; GPU retained {gpu_survivors}/{gpu_candidates_checked}",
-                                reports.len()
-                            );
-                        }
-                    } else if is_zh() {
+                    if is_zh() {
                         eprintln!(
                             "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s",
                             reports.len()
@@ -1190,15 +653,15 @@ pub fn search(
                 mode: settings.mode,
                 requested_results: settings.results,
                 accelerator: accelerator.info().clone(),
-                gpu_candidates: gpu_candidates_checked,
-                gpu_survivors,
-                gpu_pre_spawn_candidates,
-                gpu_pre_spawn_survivors,
+                gpu_candidates: 0,
+                gpu_survivors: 0,
+                gpu_pre_spawn_candidates: 0,
+                gpu_pre_spawn_survivors: 0,
                 gpu_outer_coarse_candidates: 0,
                 gpu_outer_coarse_survivors: 0,
-                gpu_coarse_candidates,
-                gpu_coarse_survivors,
-                gpu_timings: accelerator.is_gpu().then_some(gpu_timings),
+                gpu_coarse_candidates: 0,
+                gpu_coarse_survivors: 0,
+                gpu_timings: None,
             })
         })();
 
@@ -1217,207 +680,269 @@ pub fn search(
     })
 }
 
-// Rejected entries still count towards the window. Only survivors have a
-// real anchor, so never test the others at (0, 0).
-fn filter_exact_survivors(
-    accelerator: &mut SearchAccelerator,
-    prepared_chunks: &[Vec<PreparedCandidate>],
-    candidate_count: usize,
-) -> Result<Vec<u8>> {
-    let survivor_count = prepared_chunks
-        .iter()
-        .flatten()
-        .filter(|candidate| candidate.spawn.is_some())
-        .count();
-    let mut survivor_indexes = Vec::with_capacity(survivor_count);
-    let mut exact_candidates = Vec::with_capacity(survivor_count);
-    for (index, candidate) in prepared_chunks.iter().flatten().enumerate() {
-        if candidate.spawn.is_some() {
-            survivor_indexes.push(index);
-            exact_candidates.push(candidate.gpu_candidate(SpawnPreparation::Exact)?);
-        }
-    }
-    let exact_matches = accelerator.filter(&exact_candidates)?;
-    if exact_matches.len() != exact_candidates.len() {
-        bail!(
-            "{}",
-            tr(
-                "GPU exact filter result count mismatches survivor count",
-                "GPU 精筛结果数量与幸存者数量不一致",
-            )
-        );
-    }
-    let mut matches = vec![0; candidate_count];
-    for (index, placement_match) in survivor_indexes.into_iter().zip(exact_matches) {
-        matches[index] = placement_match;
-    }
-
-    Ok(matches)
-}
-
-fn prepare_gpu_spawn_pipeline_batch(
-    start: u128,
-    end: u128,
-    mode: SearchMode,
-    worker_count: usize,
-    accelerator: &mut SearchAccelerator,
-) -> Result<GpuSpawnPipelineBatch> {
-    let active_workers = min(
-        worker_count,
-        usize::try_from(end - start).context(tr(
-            "GPU pipeline batch length exceeds usize",
-            "GPU 流水线批次长度超出 usize",
-        ))?,
-    );
-    let candidate_count = usize::try_from(end - start).context(tr(
-        "GPU pipeline batch length exceeds usize",
-        "GPU 流水线批次长度超出 usize",
-    ))?;
-    let mut timings = GpuStageTimings::default();
-
-    let preparation_started = Instant::now();
-    let candidates = (start..end)
-        .map(|index| {
-            Ok(PreparedCandidate {
-                index,
-                seed: mode.seed_at(index)?,
-                estimated_spawn: None,
-                gpu_spawn_state: None,
-                spawn: None,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    timings.candidate_preparation += preparation_started.elapsed();
-
-    let mut pre_spawn_candidates = 0_u128;
-    let mut pre_spawn_survivors = 0_u128;
-    let (mut estimation_candidates, pre_spawn_rejected) = if accelerator.has_pre_spawn_stage() {
-        let pre_spawn_started = Instant::now();
-        let gpu_candidates = candidates
-            .iter()
-            .map(|candidate| candidate.gpu_candidate(SpawnPreparation::None))
-            .collect::<Result<Vec<_>>>()?;
-        let matches = accelerator.filter_pre_spawn(&gpu_candidates)?;
-        if matches.len() != candidates.len() {
+fn collect_reports(
+    receivers: &[mpsc::Receiver<WorkerReply>],
+    reports: &mut Vec<SeedReport>,
+    remaining: usize,
+) -> Result<u128> {
+    let mut batch = Vec::new();
+    let mut checked = 0;
+    for (worker, receiver) in receivers.iter().enumerate() {
+        let reply = receiver.recv().with_context(|| {
+            if is_zh() {
+                format!("搜索工作线程 {} 意外断开", worker + 1)
+            } else {
+                format!("search worker {} disconnected unexpectedly", worker + 1)
+            }
+        })?;
+        let WorkerReply::Complete(result) = reply else {
             bail!(
                 "{}",
                 tr(
-                    "GPU pre-spawn filter result count mismatches candidate count",
-                    "GPU 出生点前预筛结果数量与候选种子数量不一致",
+                    "search worker returned invalid completion message",
+                    "搜索工作线程返回了无效的完成消息"
                 )
             );
-        }
-        pre_spawn_candidates = matches.len() as u128;
-        pre_spawn_survivors = matches.iter().map(|value| u128::from(*value)).sum();
-        let chunks = ordered_candidate_chunks(candidates, active_workers);
-        let partitioned = partition_candidates(
-            chunks,
-            &matches,
-            active_workers,
-            tr("GPU pre-spawn filter", "GPU 出生点前预筛"),
-        )?;
-        timings.pre_spawn_filter += pre_spawn_started.elapsed();
-        partitioned
-    } else {
-        (
-            candidates,
-            (0..active_workers).map(|_| Vec::new()).collect(),
-        )
-    };
-
-    if !accelerator.has_outer_coarse_stage() {
-        bail!(
-            "{}",
-            tr(
-                "internal error: staged GPU spawn pipeline is missing outer coarse stage",
-                "内部错误：GPU 分级出生点流水线缺少外层粗筛计划",
-            )
-        );
+        };
+        let result = result?;
+        checked += result.checked;
+        batch.extend(result.reports);
     }
-
-    let outer_estimation_started = Instant::now();
-    estimate_candidate_batch_outer_on_gpu(accelerator, &mut estimation_candidates)?;
-    timings.spawn_outer_estimation += outer_estimation_started.elapsed();
-
-    let outer_coarse_started = Instant::now();
-    let outer_gpu_candidates = estimation_candidates
-        .iter()
-        .map(|candidate| candidate.gpu_candidate(SpawnPreparation::Estimate))
-        .collect::<Result<Vec<_>>>()?;
-    let outer_coarse_matches = accelerator.filter_outer_coarse(&outer_gpu_candidates)?;
-    if outer_coarse_matches.len() != estimation_candidates.len() {
-        bail!(
-            "{}",
-            tr(
-                "GPU outer spawn coarse filter result count mismatches candidate count",
-                "GPU 外层出生点粗筛结果数量与候选种子数量不一致",
-            )
-        );
-    }
-    let outer_coarse_candidates = outer_coarse_matches.len() as u128;
-    let outer_coarse_survivors = outer_coarse_matches
-        .iter()
-        .map(|value| u128::from(*value))
-        .sum();
-    let outer_chunks = ordered_candidate_chunks(estimation_candidates, active_workers);
-    let (mut detailed_estimation_candidates, outer_rejected) = partition_candidates(
-        outer_chunks,
-        &outer_coarse_matches,
-        active_workers,
-        tr("GPU outer spawn coarse filter", "GPU 外层出生点粗筛"),
-    )?;
-    timings.outer_coarse_filter += outer_coarse_started.elapsed();
-
-    let estimation_started = Instant::now();
-    refine_candidate_batch_on_gpu(accelerator, &mut detailed_estimation_candidates)?;
-    timings.spawn_estimation += estimation_started.elapsed();
-
-    let coarse_started = Instant::now();
-    let coarse_gpu_candidates = detailed_estimation_candidates
-        .iter()
-        .map(|candidate| candidate.gpu_candidate(SpawnPreparation::Estimate))
-        .collect::<Result<Vec<_>>>()?;
-    let coarse_matches = accelerator.filter_coarse(&coarse_gpu_candidates)?;
-    if coarse_matches.len() != detailed_estimation_candidates.len() {
-        bail!(
-            "{}",
-            tr(
-                "GPU coarse filter result count mismatches candidate count",
-                "GPU 粗筛结果数量与候选种子数量不一致",
-            )
-        );
-    }
-    let coarse_candidates = coarse_matches.len() as u128;
-    let coarse_survivors = coarse_matches.iter().map(|value| u128::from(*value)).sum();
-    let estimated_chunks = ordered_candidate_chunks(detailed_estimation_candidates, active_workers);
-    let (refinement_candidates, mut rejected_chunks) = partition_candidates(
-        estimated_chunks,
-        &coarse_matches,
-        active_workers,
-        tr("GPU coarse filter", "GPU 粗筛"),
-    )?;
-    merge_rejected_candidates(&mut rejected_chunks, outer_rejected);
-    merge_rejected_candidates(&mut rejected_chunks, pre_spawn_rejected);
-    timings.coarse_filter += coarse_started.elapsed();
-
-    Ok(GpuSpawnPipelineBatch {
-        end,
-        active_workers,
-        candidate_count,
-        refinement_candidates,
-        rejected_chunks,
-        pre_spawn_candidates,
-        pre_spawn_survivors,
-        outer_coarse_candidates,
-        outer_coarse_survivors,
-        coarse_candidates,
-        coarse_survivors,
-        timings,
-    })
+    batch.sort_unstable_by_key(|report| report.index);
+    reports.extend(
+        batch
+            .into_iter()
+            .take(remaining)
+            .map(|indexed| indexed.report),
+    );
+    Ok(checked)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn search_gpu_spawn_pipeline(
+#[derive(Default)]
+struct GpuBuffers {
+    input: Vec<GpuCandidate>,
+    mask: Vec<u8>,
+    state_indices: Vec<u32>,
+}
+
+impl GpuBuffers {
+    fn load(
+        &mut self,
+        candidates: &[PreparedCandidate],
+        preparation: SpawnPreparation,
+    ) -> Result<()> {
+        self.input.clear();
+        self.input.reserve(candidates.len());
+        for candidate in candidates {
+            self.input.push(candidate.gpu_candidate(preparation)?);
+        }
+        Ok(())
+    }
+
+    // Compact in scan order. Never reintroduce rejects as fake origin anchors.
+    fn retain(&self, candidates: &mut Vec<PreparedCandidate>) {
+        debug_assert_eq!(candidates.len(), self.mask.len());
+        let mut mask = self.mask.iter();
+        candidates.retain(|_| mask.next() == Some(&1));
+    }
+
+    fn estimate(
+        &mut self,
+        accelerator: &mut SearchAccelerator,
+        batch: &mut GpuSpawnPipelineBatch,
+        outer: bool,
+    ) -> Result<()> {
+        let start = Instant::now();
+        let candidates = &mut batch.candidates;
+        let count = candidates.len() as u128;
+        self.load(
+            candidates,
+            if outer {
+                SpawnPreparation::None
+            } else {
+                SpawnPreparation::Estimate
+            },
+        )?;
+        let indices = (!outer).then_some(self.state_indices.as_slice());
+        accelerator.spawn_filter(&mut self.input, indices, &mut self.mask)?;
+        // Device filtering is part of the fused estimate. Charge only host
+        // compaction to coarse_filter, avoiding a timing barrier on the GPU.
+        let elapsed = start.elapsed();
+        let compact = Instant::now();
+        if outer {
+            self.state_indices.clear();
+        }
+        for (i, (candidate, estimate)) in candidates.iter_mut().zip(&self.input).enumerate() {
+            if estimate.seed != candidate.seed as u64 {
+                bail!(
+                    "{}",
+                    tr(
+                        "GPU spawn estimator altered seed order",
+                        "GPU 出生点估算改变了种子顺序"
+                    )
+                );
+            }
+            if self.mask[i] == 0 {
+                continue;
+            }
+            if outer {
+                self.state_indices.push(u32::try_from(i)?);
+            }
+            candidate.estimated_spawn = Some(Position {
+                x: estimate.spawn_x,
+                y: None,
+                z: estimate.spawn_z,
+            });
+        }
+        self.retain(candidates);
+        if outer {
+            batch.outer_coarse_candidates = count;
+            batch.outer_coarse_survivors = candidates.len() as u128;
+            batch.timings.spawn_outer_estimation += elapsed;
+            batch.timings.outer_coarse_filter += compact.elapsed();
+        } else {
+            batch.coarse_candidates = count;
+            batch.coarse_survivors = candidates.len() as u128;
+            batch.timings.spawn_estimation += elapsed;
+            batch.timings.coarse_filter += compact.elapsed();
+        }
+        Ok(())
+    }
+
+    // When there is no spawn anchor the prefilter is also the final mask.
+    // Defer it to the same overlap window as the inner estimate.
+    fn finish_batch(
+        &mut self,
+        accelerator: &mut SearchAccelerator,
+        batch: &mut GpuSpawnPipelineBatch,
+    ) -> Result<()> {
+        if accelerator.has_gpu_spawn_estimator() {
+            self.estimate(accelerator, batch, false)?;
+        } else if !accelerator.needs_spawn() {
+            self.pre_filter(accelerator, batch)?;
+        }
+        Ok(())
+    }
+
+    fn pre_filter(
+        &mut self,
+        accelerator: &mut SearchAccelerator,
+        batch: &mut GpuSpawnPipelineBatch,
+    ) -> Result<()> {
+        let start = Instant::now();
+        self.load(&batch.candidates, SpawnPreparation::None)?;
+        accelerator.filter_pre_spawn(&self.input, &mut self.mask)?;
+        self.retain(&mut batch.candidates);
+        batch.pre_spawn_candidates = batch.candidate_count as u128;
+        batch.pre_spawn_survivors = batch.candidates.len() as u128;
+        batch.timings.pre_spawn_filter += start.elapsed();
+        Ok(())
+    }
+
+    fn begin_batch(
+        &mut self,
+        accelerator: &mut SearchAccelerator,
+        settings: &SearchSettings,
+        start: u128,
+        end: u128,
+        mut candidates: Vec<PreparedCandidate>,
+    ) -> Result<GpuSpawnPipelineBatch> {
+        let started = Instant::now();
+        let candidate_count = usize::try_from(end - start)?;
+        candidates.clear();
+        candidates.reserve(candidate_count);
+        for index in start..end {
+            candidates.push(PreparedCandidate {
+                index,
+                seed: settings.mode.seed_at(index)?,
+                estimated_spawn: None,
+                spawn: None,
+            });
+        }
+        let mut batch = GpuSpawnPipelineBatch {
+            end,
+            active_workers: min(settings.threads, candidate_count),
+            candidate_count,
+            candidates,
+            ..Default::default()
+        };
+        batch.timings.candidate_preparation = started.elapsed();
+        if accelerator.needs_spawn() && accelerator.has_pre_spawn_stage() {
+            self.pre_filter(accelerator, &mut batch)?;
+        }
+        if accelerator.has_gpu_spawn_estimator() {
+            self.estimate(accelerator, &mut batch, true)?;
+        }
+        Ok(batch)
+    }
+}
+
+struct GpuWorkers<'a> {
+    tasks: &'a [mpsc::Sender<WorkerCommand>],
+    replies: &'a [mpsc::Receiver<WorkerReply>],
+    buffers: Vec<Vec<PreparedCandidate>>,
+}
+
+impl GpuWorkers<'_> {
+    fn prepare(
+        &mut self,
+        batch: &mut GpuSpawnPipelineBatch,
+        precision: SpawnPreparation,
+    ) -> Result<Arc<CandidateJob>> {
+        batch.active_workers = min(batch.active_workers, batch.candidates.len());
+        let job = Arc::new(CandidateJob::new(
+            std::mem::take(&mut batch.candidates),
+            batch.active_workers,
+        ));
+        for (sender, buffer) in self
+            .tasks
+            .iter()
+            .zip(&mut self.buffers)
+            .take(batch.active_workers)
+        {
+            sender
+                .send(WorkerCommand::PrepareSpawn(
+                    Arc::clone(&job),
+                    precision,
+                    std::mem::take(buffer),
+                ))
+                .context(tr("failed to dispatch spawn job", "无法派发出生点任务"))?;
+        }
+        Ok(job)
+    }
+
+    fn collect(&mut self, batch: &mut GpuSpawnPipelineBatch, job: Arc<CandidateJob>) -> Result<()> {
+        for (receiver, buffer) in self
+            .replies
+            .iter()
+            .zip(&mut self.buffers)
+            .take(batch.active_workers)
+        {
+            let WorkerReply::Prepared(result) = receiver.recv()? else {
+                bail!(
+                    "{}",
+                    tr("invalid spawn worker reply", "出生点线程返回了无效消息")
+                );
+            };
+            *buffer = result?;
+        }
+        batch.candidates = recycle_candidates(job);
+        for buffer in self.buffers.iter_mut().take(batch.active_workers) {
+            batch.candidates.append(buffer);
+        }
+        Ok(())
+    }
+}
+
+fn recycle_candidates(job: Arc<CandidateJob>) -> Vec<PreparedCandidate> {
+    let mut candidates = Arc::into_inner(job)
+        .map(|job| job.candidates)
+        .unwrap_or_default();
+    candidates.clear();
+    candidates
+}
+
+fn search_gpu_pipeline(
     settings: &SearchSettings,
     accelerator: &mut SearchAccelerator,
     task_senders: &[mpsc::Sender<WorkerCommand>],
@@ -1426,10 +951,18 @@ fn search_gpu_spawn_pipeline(
     worker_count: usize,
     started: Instant,
 ) -> Result<SearchOutcome> {
+    let mut workers = GpuWorkers {
+        tasks: task_senders,
+        replies: reply_receivers,
+        buffers: (0..worker_count).map(|_| Vec::new()).collect(),
+    };
+    let mut buffers = GpuBuffers::default();
+    let staged = accelerator.has_gpu_spawn_estimator();
+    debug_assert!(!staged || accelerator.has_outer_coarse_stage());
     let first_end = min(settings.batch_size as u128, candidate_count);
-    let mut current =
-        prepare_gpu_spawn_pipeline_batch(0, first_end, settings.mode, worker_count, accelerator)?;
-    let mut next_start = current.end;
+    let mut current = buffers.begin_batch(accelerator, settings, 0, first_end, Vec::new())?;
+    buffers.finish_batch(accelerator, &mut current)?;
+    let mut spare = Vec::new();
     let mut checked = 0_u128;
     let mut reports = Vec::new();
     let mut gpu_candidates_checked = 0_u128;
@@ -1443,259 +976,135 @@ fn search_gpu_spawn_pipeline(
     let mut gpu_timings = GpuStageTimings::default();
 
     loop {
-        let refinement_job = Arc::new(CandidateJob::new(
-            std::mem::take(&mut current.refinement_candidates),
-            current.active_workers,
-        ));
-        for (worker, sender) in task_senders.iter().take(current.active_workers).enumerate() {
-            sender
-                .send(WorkerCommand::RefineSpawn(Arc::clone(&refinement_job)))
-                .with_context(|| {
-                    if is_zh() {
-                        format!("无法向搜索工作线程 {} 派发出生点细化任务", worker + 1)
-                    } else {
-                        format!(
-                            "failed to dispatch spawn refinement job to worker {}",
-                            worker + 1
-                        )
-                    }
-                })?;
+        // Older versions use the same worker pool for the CPU estimate and
+        // final surface pass. Their coarse mask still runs on the GPU.
+        if accelerator.has_coarse_stage() && !staged {
+            let start = Instant::now();
+            let job = workers.prepare(&mut current, SpawnPreparation::Estimate)?;
+            workers.collect(&mut current, job)?;
+            current.timings.spawn_estimation += start.elapsed();
+
+            let start = Instant::now();
+            buffers.load(&current.candidates, SpawnPreparation::Estimate)?;
+            accelerator.filter_coarse(&buffers.input, &mut buffers.mask)?;
+            current.coarse_candidates = current.candidates.len() as u128;
+            buffers.retain(&mut current.candidates);
+            current.coarse_survivors = current.candidates.len() as u128;
+            current.timings.coarse_filter += start.elapsed();
         }
 
-        let prefetched = if next_start < candidate_count {
-            let next_end = min(
-                next_start.saturating_add(settings.batch_size as u128),
+        let surface = accelerator
+            .needs_spawn()
+            .then(|| workers.prepare(&mut current, SpawnPreparation::Exact))
+            .transpose()?;
+
+        // Double buffer in search order. The GPU computes the next outer
+        // anchors during surface refinement. Its cache survives the exact
+        // placement mask, so the inner pass can overlap CPU validation.
+        let mut prefetched = if current.end < candidate_count {
+            let end = min(
+                current.end.saturating_add(settings.batch_size as u128),
                 candidate_count,
             );
-            Some(prepare_gpu_spawn_pipeline_batch(
-                next_start,
-                next_end,
-                settings.mode,
-                worker_count,
+            Some(buffers.begin_batch(
                 accelerator,
+                settings,
+                current.end,
+                end,
+                std::mem::take(&mut spare),
             )?)
         } else {
             None
         };
 
-        let refinement_wait_started = Instant::now();
-        let mut prepared_chunks = Vec::with_capacity(current.active_workers);
-        for (worker, receiver) in reply_receivers
-            .iter()
-            .take(current.active_workers)
-            .enumerate()
-        {
-            let prepared = match receiver.recv().with_context(|| {
-                if is_zh() {
-                    format!("搜索工作线程 {} 在细化出生点时意外断开", worker + 1)
-                } else {
-                    format!(
-                        "search worker {} disconnected while refining spawn",
-                        worker + 1
-                    )
-                }
-            })? {
-                WorkerReply::Prepared(result) => result?,
-                WorkerReply::Ready(_) | WorkerReply::Complete(_) => {
-                    bail!(
-                        "{}",
-                        tr(
-                            "search worker returned invalid spawn refinement message",
-                            "搜索工作线程返回了无效的出生点细化消息",
-                        )
-                    )
-                }
-            };
-            prepared_chunks.push(prepared);
-        }
-        current.timings.spawn_refinement += refinement_wait_started.elapsed();
-        merge_rejected_candidates(&mut prepared_chunks, current.rejected_chunks);
-        for candidates in &mut prepared_chunks {
-            candidates.sort_unstable_by_key(|candidate| candidate.index);
-        }
+        if let Some(job) = surface {
+            let start = Instant::now();
+            workers.collect(&mut current, job)?;
+            current.timings.spawn_refinement += start.elapsed();
 
-        let exact_started = Instant::now();
-        let matches =
-            filter_exact_survivors(accelerator, &prepared_chunks, current.candidate_count)?;
-        current.timings.exact_filter += exact_started.elapsed();
+            let start = Instant::now();
+            buffers.load(&current.candidates, SpawnPreparation::Exact)?;
+            accelerator.filter(&buffers.input, &mut buffers.mask)?;
+            buffers.retain(&mut current.candidates);
+            current.timings.exact_filter += start.elapsed();
+        }
 
         let remaining = settings.results - reports.len();
-        let validation_started = Instant::now();
-        let mut match_offset = 0;
-        for (worker, (sender, candidates)) in task_senders
-            .iter()
-            .zip(prepared_chunks)
-            .take(current.active_workers)
-            .enumerate()
-        {
-            let match_end = match_offset + candidates.len();
+        let survivor_count = current.candidates.len();
+        current.active_workers = min(current.active_workers, survivor_count);
+        checked += (current.candidate_count - survivor_count) as u128;
+        current.candidates.sort_unstable_by_key(|c| c.index);
+        let validation = Arc::new(CandidateJob::new(
+            std::mem::take(&mut current.candidates),
+            current.active_workers,
+        ));
+        for sender in task_senders.iter().take(current.active_workers) {
             sender
-                .send(WorkerCommand::Evaluate {
-                    candidates,
-                    matches: matches[match_offset..match_end].to_vec(),
-                    result_limit: remaining,
-                })
-                .with_context(|| {
-                    if is_zh() {
-                        format!("无法向搜索工作线程 {} 派发精确复核任务", worker + 1)
-                    } else {
-                        format!(
-                            "failed to dispatch exact validation job to worker {}",
-                            worker + 1
-                        )
-                    }
-                })?;
-            match_offset = match_end;
+                .send(WorkerCommand::Evaluate(Arc::clone(&validation), remaining))
+                .context(tr(
+                    "failed to dispatch exact validation",
+                    "无法派发精确复核任务",
+                ))?;
         }
-        let mut batch_reports = Vec::new();
-        for (worker, receiver) in reply_receivers
-            .iter()
-            .take(current.active_workers)
-            .enumerate()
-        {
-            let result = match receiver.recv().with_context(|| {
-                if is_zh() {
-                    format!("搜索工作线程 {} 意外断开", worker + 1)
-                } else {
-                    format!("search worker {} disconnected unexpectedly", worker + 1)
-                }
-            })? {
-                WorkerReply::Complete(result) => result?,
-                WorkerReply::Ready(_) | WorkerReply::Prepared(_) => {
-                    bail!(
-                        "{}",
-                        tr(
-                            "search worker returned invalid completion message",
-                            "搜索工作线程返回了无效的完成消息",
-                        )
-                    )
-                }
-            };
-            checked = checked.checked_add(result.checked).ok_or_else(|| {
-                anyhow!("{}", tr("checked seed count overflow", "已检查种子数溢出"))
-            })?;
-            batch_reports.extend(result.reports);
+        if let Some(next) = &mut prefetched {
+            buffers.finish_batch(accelerator, next)?;
         }
+        let validation_started = Instant::now();
+        checked += collect_reports(
+            &reply_receivers[..current.active_workers],
+            &mut reports,
+            remaining,
+        )?;
         current.timings.cpu_validation += validation_started.elapsed();
+        spare = recycle_candidates(validation);
 
-        batch_reports.sort_by_key(|report| report.index);
-        reports.extend(
-            batch_reports
-                .into_iter()
-                .take(remaining)
-                .map(|indexed| indexed.report),
-        );
-        gpu_candidates_checked = gpu_candidates_checked
-            .checked_add(current.candidate_count as u128)
-            .ok_or_else(|| {
-                anyhow!(
-                    "{}",
-                    tr(
-                        "GPU checked candidate count overflow",
-                        "GPU 已检查候选数溢出"
-                    )
-                )
-            })?;
-        gpu_survivors = gpu_survivors
-            .checked_add(matches.iter().map(|value| u128::from(*value)).sum())
-            .ok_or_else(|| {
-                anyhow!(
-                    "{}",
-                    tr(
-                        "GPU survivor candidate count overflow",
-                        "GPU 保留候选数溢出"
-                    )
-                )
-            })?;
-        gpu_pre_spawn_candidates = gpu_pre_spawn_candidates
-            .checked_add(current.pre_spawn_candidates)
-            .ok_or_else(|| {
-                anyhow!(
-                    "{}",
-                    tr(
-                        "GPU pre-spawn filter candidate count overflow",
-                        "GPU 出生点前预筛候选数溢出",
-                    )
-                )
-            })?;
-        gpu_pre_spawn_survivors = gpu_pre_spawn_survivors
-            .checked_add(current.pre_spawn_survivors)
-            .ok_or_else(|| {
-                anyhow!(
-                    "{}",
-                    tr(
-                        "GPU pre-spawn filter survivor count overflow",
-                        "GPU 出生点前预筛保留候选数溢出",
-                    )
-                )
-            })?;
-        gpu_outer_coarse_candidates = gpu_outer_coarse_candidates
-            .checked_add(current.outer_coarse_candidates)
-            .ok_or_else(|| {
-                anyhow!(
-                    "{}",
-                    tr(
-                        "GPU outer spawn coarse filter candidate count overflow",
-                        "GPU 外层出生点粗筛候选数溢出",
-                    )
-                )
-            })?;
-        gpu_outer_coarse_survivors = gpu_outer_coarse_survivors
-            .checked_add(current.outer_coarse_survivors)
-            .ok_or_else(|| {
-                anyhow!(
-                    "{}",
-                    tr(
-                        "GPU outer spawn coarse filter survivor count overflow",
-                        "GPU 外层出生点粗筛保留候选数溢出",
-                    )
-                )
-            })?;
-        gpu_coarse_candidates = gpu_coarse_candidates
-            .checked_add(current.coarse_candidates)
-            .ok_or_else(|| {
-                anyhow!(
-                    "{}",
-                    tr(
-                        "GPU coarse filter candidate count overflow",
-                        "GPU 粗筛候选数溢出"
-                    )
-                )
-            })?;
-        gpu_coarse_survivors = gpu_coarse_survivors
-            .checked_add(current.coarse_survivors)
-            .ok_or_else(|| {
-                anyhow!(
-                    "{}",
-                    tr(
-                        "GPU coarse filter survivor count overflow",
-                        "GPU 粗筛保留候选数溢出",
-                    )
-                )
-            })?;
+        // Every stage counts a subset of the search domain (at most 2^64).
+        gpu_candidates_checked += current.candidate_count as u128;
+        gpu_survivors += survivor_count as u128;
+        gpu_pre_spawn_candidates += current.pre_spawn_candidates;
+        gpu_pre_spawn_survivors += current.pre_spawn_survivors;
+        gpu_outer_coarse_candidates += current.outer_coarse_candidates;
+        gpu_outer_coarse_survivors += current.outer_coarse_survivors;
+        gpu_coarse_candidates += current.coarse_candidates;
+        gpu_coarse_survivors += current.coarse_survivors;
         gpu_timings.accumulate(current.timings);
         if settings.progress {
             let rate = checked as f64 / started.elapsed().as_secs_f64().max(0.001);
-            if gpu_pre_spawn_candidates > 0 {
-                if is_zh() {
-                    eprintln!(
-                        "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 出生点前 {gpu_pre_spawn_survivors}/{gpu_pre_spawn_candidates}，外层粗筛 {gpu_outer_coarse_survivors}/{gpu_outer_coarse_candidates}，精估粗筛 {gpu_coarse_survivors}/{gpu_coarse_candidates}，最终保留 {gpu_survivors}/{gpu_candidates_checked}",
-                        reports.len()
-                    );
-                } else {
-                    eprintln!(
-                        "Checked {checked} seeds, found {} matches, {rate:.0} seeds/s; GPU pre-spawn {gpu_pre_spawn_survivors}/{gpu_pre_spawn_candidates}, outer coarse {gpu_outer_coarse_survivors}/{gpu_outer_coarse_candidates}, coarse {gpu_coarse_survivors}/{gpu_coarse_candidates}, retained {gpu_survivors}/{gpu_candidates_checked}",
-                        reports.len()
-                    );
-                }
-            } else if is_zh() {
+            let stages = [
+                (
+                    tr("pre-spawn", "出生点前"),
+                    gpu_pre_spawn_survivors,
+                    gpu_pre_spawn_candidates,
+                ),
+                (
+                    tr("outer coarse", "外层粗筛"),
+                    gpu_outer_coarse_survivors,
+                    gpu_outer_coarse_candidates,
+                ),
+                (
+                    tr("coarse", "粗筛"),
+                    gpu_coarse_survivors,
+                    gpu_coarse_candidates,
+                ),
+                (
+                    tr("retained", "最终保留"),
+                    gpu_survivors,
+                    gpu_candidates_checked,
+                ),
+            ]
+            .into_iter()
+            .filter(|(_, _, total)| *total != 0)
+            .map(|(name, kept, total)| format!("{name} {kept}/{total}"))
+            .collect::<Vec<_>>()
+            .join(tr(", ", "，"));
+            if is_zh() {
                 eprintln!(
-                    "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU 外层粗筛 {gpu_outer_coarse_survivors}/{gpu_outer_coarse_candidates}，精估粗筛 {gpu_coarse_survivors}/{gpu_coarse_candidates}，最终保留 {gpu_survivors}/{gpu_candidates_checked}",
+                    "已检查 {checked} 个种子，找到 {} 个，{rate:.0} seeds/s；GPU {stages}",
                     reports.len()
                 );
             } else {
                 eprintln!(
-                    "Checked {checked} seeds, found {} matches, {rate:.0} seeds/s; GPU outer coarse {gpu_outer_coarse_survivors}/{gpu_outer_coarse_candidates}, coarse {gpu_coarse_survivors}/{gpu_coarse_candidates}, retained {gpu_survivors}/{gpu_candidates_checked}",
+                    "Checked {checked} seeds, found {} matches, {rate:.0} seeds/s; GPU {stages}",
                     reports.len()
                 );
             }
@@ -1707,7 +1116,6 @@ fn search_gpu_spawn_pipeline(
         let Some(next) = prefetched else {
             break;
         };
-        next_start = next.end;
         current = next;
     }
 
@@ -1762,315 +1170,58 @@ fn search_index_range(
     Ok(WorkResult { reports, checked })
 }
 
-fn prepare_index_range(
-    start: u128,
-    end: u128,
-    mode: SearchMode,
-    preparation: SpawnPreparation,
-    native: &mut NativeContext,
-) -> Result<Vec<PreparedCandidate>> {
-    let capacity = usize::try_from(end - start).context(tr(
-        "GPU prepare batch length exceeds usize",
-        "GPU 准备批次长度超出 usize",
-    ))?;
-    let mut candidates = Vec::with_capacity(capacity);
-    for index in start..end {
-        let seed = mode.seed_at(index)?;
-        let (estimated_spawn, spawn) = match preparation {
-            SpawnPreparation::None => (None, None),
-            SpawnPreparation::Estimate => {
-                native.set_seed(seed);
-                (Some(native.estimated_spawn()?), None)
-            }
-            SpawnPreparation::Exact => {
-                native.set_seed(seed);
-                (None, Some(native.spawn_anchor(None)?))
-            }
-        };
-        candidates.push(PreparedCandidate {
-            index,
-            seed,
-            estimated_spawn,
-            gpu_spawn_state: None,
-            spawn,
-        });
-    }
-    Ok(candidates)
-}
-
-fn prepare_shared_job(
-    job: &PrepareJob,
-    mode: SearchMode,
-    native: &mut NativeContext,
-) -> Result<Vec<PreparedCandidate>> {
-    let mut prepared = Vec::new();
-    while let Some((start, end)) = job.take_range()? {
-        prepared.extend(prepare_index_range(
-            start,
-            end,
-            mode,
-            job.preparation,
-            native,
-        )?);
-    }
-    Ok(prepared)
-}
-
-fn refine_candidate_job(
-    job: &CandidateJob,
-    native: &mut NativeContext,
-) -> Result<Vec<PreparedCandidate>> {
-    let mut refined = Vec::new();
-    while let Some(mut candidates) = job.take_chunk()? {
-        for candidate in &mut candidates {
-            native.set_seed(candidate.seed);
-            let estimate = candidate.estimated_spawn.ok_or_else(|| {
-                anyhow!(
-                    "{}",
-                    tr(
-                        "GPU coarse filter survivor missing estimated spawn",
-                        "GPU 粗筛幸存者缺少估算出生点",
-                    )
-                )
-            })?;
-            candidate.spawn = Some(native.spawn_anchor(Some(estimate))?);
-        }
-        refined.extend(candidates);
-    }
-    Ok(refined)
-}
-
 fn prepare_spawn_job(
     job: &CandidateJob,
     preparation: SpawnPreparation,
+    mut prepared: Vec<PreparedCandidate>,
     native: &mut NativeContext,
 ) -> Result<Vec<PreparedCandidate>> {
-    let mut estimated = Vec::new();
-    while let Some(mut candidates) = job.take_chunk()? {
-        for candidate in &mut candidates {
+    prepared.clear();
+    while let Some(chunk) = job.take_chunk() {
+        for mut candidate in chunk.iter().copied() {
             native.set_seed(candidate.seed);
             match preparation {
                 SpawnPreparation::Estimate => {
                     candidate.estimated_spawn = Some(native.estimated_spawn()?)
                 }
-                SpawnPreparation::Exact => candidate.spawn = Some(native.spawn_anchor(None)?),
+                SpawnPreparation::Exact => {
+                    // Legacy random walks without an estimate must start at locateBiome.
+                    candidate.spawn = Some(native.spawn_anchor(candidate.estimated_spawn)?);
+                }
                 SpawnPreparation::None => unreachable!("spawn job requires an anchor"),
             }
-        }
-        estimated.extend(candidates);
-    }
-    Ok(estimated)
-}
-
-fn estimate_candidate_batch_on_gpu(
-    accelerator: &mut SearchAccelerator,
-    candidates: &mut [PreparedCandidate],
-) -> Result<()> {
-    let gpu_candidates = candidates
-        .iter()
-        .map(|candidate| candidate.gpu_candidate(SpawnPreparation::None))
-        .collect::<Result<Vec<_>>>()?;
-    let estimates = accelerator.estimate_spawns(&gpu_candidates)?;
-    apply_gpu_spawn_estimates(
-        candidates,
-        estimates,
-        tr("GPU spawn estimation", "GPU 出生点估算"),
-    )
-}
-
-fn estimate_candidate_batch_outer_on_gpu(
-    accelerator: &mut SearchAccelerator,
-    candidates: &mut [PreparedCandidate],
-) -> Result<()> {
-    let gpu_candidates = candidates
-        .iter()
-        .map(|candidate| candidate.gpu_candidate(SpawnPreparation::None))
-        .collect::<Result<Vec<_>>>()?;
-    let estimates = accelerator.estimate_spawn_outer(&gpu_candidates)?;
-    apply_gpu_spawn_estimates(
-        candidates,
-        estimates,
-        tr("GPU outer spawn estimation", "GPU 外层出生点估算"),
-    )?;
-    for (index, candidate) in candidates.iter_mut().enumerate() {
-        candidate.gpu_spawn_state = Some(u32::try_from(index).context(tr(
-            "GPU outer spawn state index exceeds u32",
-            "GPU 外层出生点状态索引超出 u32",
-        ))?);
-    }
-    Ok(())
-}
-
-fn refine_candidate_batch_on_gpu(
-    accelerator: &mut SearchAccelerator,
-    candidates: &mut [PreparedCandidate],
-) -> Result<()> {
-    let gpu_candidates = candidates
-        .iter()
-        .map(|candidate| candidate.gpu_candidate(SpawnPreparation::Estimate))
-        .collect::<Result<Vec<_>>>()?;
-    let state_indices = candidates
-        .iter()
-        .map(|candidate| {
-            candidate.gpu_spawn_state.ok_or_else(|| {
-                anyhow!(
-                    "{}",
-                    tr(
-                        "GPU inner spawn candidate missing cached state index",
-                        "GPU 内层出生点候选缺少缓存状态索引",
-                    )
-                )
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let estimates = accelerator.refine_spawn_estimates(&gpu_candidates, &state_indices)?;
-    apply_gpu_spawn_estimates(
-        candidates,
-        estimates,
-        tr("GPU inner spawn refinement", "GPU 内层出生点细化"),
-    )
-}
-
-fn apply_gpu_spawn_estimates(
-    candidates: &mut [PreparedCandidate],
-    estimates: Vec<GpuCandidate>,
-    stage: &str,
-) -> Result<()> {
-    if estimates.len() != candidates.len() {
-        if is_zh() {
-            bail!("{stage}结果数量与候选种子数量不一致");
-        } else {
-            bail!("{stage} result count mismatches candidate seed count");
+            prepared.push(candidate);
         }
     }
-    for (candidate, estimate) in candidates.iter_mut().zip(estimates) {
-        if estimate.seed != candidate.seed as u64 {
-            if is_zh() {
-                bail!("{stage}结果与候选种子顺序不一致");
-            } else {
-                bail!("{stage} result order mismatches candidate seeds");
-            }
-        }
-        candidate.estimated_spawn = Some(Position {
-            x: estimate.spawn_x,
-            y: None,
-            z: estimate.spawn_z,
-        });
-    }
-    Ok(())
-}
-
-fn distribute_candidates(
-    candidates: Vec<PreparedCandidate>,
-    worker_count: usize,
-) -> Vec<Vec<PreparedCandidate>> {
-    debug_assert!(worker_count > 0);
-    let mut chunks = (0..worker_count).map(|_| Vec::new()).collect::<Vec<_>>();
-    for (index, candidate) in candidates.into_iter().enumerate() {
-        chunks[index % worker_count].push(candidate);
-    }
-    chunks
-}
-
-fn ordered_candidate_chunks(
-    candidates: Vec<PreparedCandidate>,
-    worker_count: usize,
-) -> Vec<Vec<PreparedCandidate>> {
-    debug_assert!(worker_count > 0);
-    let mut chunks = (0..worker_count).map(|_| Vec::new()).collect::<Vec<_>>();
-    chunks[0] = candidates;
-    chunks
-}
-
-fn partition_candidates(
-    chunks: Vec<Vec<PreparedCandidate>>,
-    matches: &[u8],
-    worker_count: usize,
-    stage: &str,
-) -> Result<(Vec<PreparedCandidate>, Vec<Vec<PreparedCandidate>>)> {
-    let candidate_count = chunks.iter().map(Vec::len).sum::<usize>();
-    if candidate_count != matches.len() {
-        if is_zh() {
-            bail!("{stage}批次的候选数与掩码长度不一致");
-        } else {
-            bail!("{stage} batch candidate count mismatches mask length");
-        }
-    }
-    let mut survivors = Vec::with_capacity(matches.iter().filter(|value| **value == 1).count());
-    let mut rejected = (0..worker_count).map(|_| Vec::new()).collect::<Vec<_>>();
-    let mut rejected_index = 0;
-    for (candidate, placement_match) in chunks.into_iter().flatten().zip(matches) {
-        match placement_match {
-            0 => {
-                rejected[rejected_index % worker_count].push(candidate);
-                rejected_index += 1;
-            }
-            1 => survivors.push(candidate),
-            value => {
-                if is_zh() {
-                    bail!("{stage}返回了无效布尔值 {value}");
-                } else {
-                    bail!("{stage} returned invalid boolean value {value}");
-                }
-            }
-        }
-    }
-    Ok((survivors, rejected))
-}
-
-fn merge_rejected_candidates(
-    processed: &mut [Vec<PreparedCandidate>],
-    mut rejected: Vec<Vec<PreparedCandidate>>,
-) {
-    debug_assert_eq!(processed.len(), rejected.len());
-    for (processed, rejected) in processed.iter_mut().zip(&mut rejected) {
-        processed.append(rejected);
-    }
+    Ok(prepared)
 }
 
 fn evaluate_prepared_range(
-    candidates: Vec<PreparedCandidate>,
-    matches: Vec<u8>,
+    job: &CandidateJob,
     result_limit: usize,
     filter: &CompiledFilter,
     native: &mut NativeContext,
 ) -> Result<WorkResult> {
-    if candidates.len() != matches.len() {
-        bail!(
-            "{}",
-            tr(
-                "GPU exact validation batch candidate count mismatches mask length",
-                "GPU 精确复核批次的候选数与掩码长度不一致",
-            )
-        );
-    }
     let mut reports = Vec::new();
     let mut checked = 0_u128;
-    for (candidate, placement_match) in candidates.into_iter().zip(matches) {
-        checked += 1;
-        if placement_match == 0 {
-            continue;
-        }
-        if placement_match != 1 {
-            if is_zh() {
-                bail!("GPU 预筛选返回了无效布尔值 {placement_match}");
-            } else {
-                bail!("GPU prefilter returned invalid boolean value {placement_match}");
+    'shards: while let Some(chunk) = job.take_chunk() {
+        for candidate in chunk {
+            checked += 1;
+            native.set_seed(candidate.seed);
+            if let Some(anchor) = candidate.spawn {
+                native.set_spawn_anchor(anchor);
             }
-        }
-        native.set_seed(candidate.seed);
-        if let Some(anchor) = candidate.spawn {
-            native.set_spawn_anchor(anchor);
-        }
-        let mut evaluation = Evaluation::new(native);
-        let matched = evaluation.evaluate(&filter.search_root, false)?.matched;
-        if matched {
-            reports.push(IndexedReport {
-                index: candidate.index,
-                report: evaluation.report(candidate.seed, filter)?,
-            });
-            if reports.len() >= result_limit {
-                break;
+            let mut evaluation = Evaluation::new(native);
+            if evaluation.evaluate(&filter.search_root, false)?.matched {
+                reports.push(IndexedReport {
+                    index: candidate.index,
+                    report: evaluation.report(candidate.seed, filter)?,
+                });
+                // Each worker visits increasing indices. Any unclaimed tail
+                // follows at least result_limit matches from this worker.
+                if reports.len() >= result_limit {
+                    break 'shards;
+                }
             }
         }
     }
@@ -2084,6 +1235,7 @@ impl<'a> Evaluation<'a> {
             spawn: None,
             end_gateway: None,
             stronghold_portals: Vec::new(),
+            village_scan: None,
         }
     }
 
@@ -2290,10 +1442,42 @@ impl<'a> Evaluation<'a> {
             } => {
                 let (anchor_x, anchor_z) = self.resolve_anchor(*anchor)?;
                 let limit = scan_limit(*min_count, *max_count)?;
-                let scan = self.native.find_structure_pieces(
-                    parent.id, selectors, anchor_x, anchor_z, *radius, limit, collect,
-                )?;
+                let jigsaw = parent.name == "village" && !self.native.version.legacy_village;
+                let cached = self.village_scan.take_if(|entry| {
+                    collect
+                        && jigsaw
+                        && entry.anchor == (anchor_x, anchor_z)
+                        && entry.radius == *radius
+                        && entry.limit == limit
+                        && entry.selectors == *selectors
+                });
+                let scan = if let Some(entry) = cached {
+                    entry.result
+                } else {
+                    self.native.find_structure_pieces(
+                        parent.id,
+                        selectors,
+                        anchor_x,
+                        anchor_z,
+                        *radius,
+                        limit,
+                        collect || jigsaw,
+                    )?
+                };
                 let matched = count_matches(scan.found, *min_count, *max_count);
+                if !collect && matched && jigsaw {
+                    self.village_scan = Some(VillageScan {
+                        selectors: selectors.clone(),
+                        anchor: (anchor_x, anchor_z),
+                        radius: *radius,
+                        limit,
+                        result: scan,
+                    });
+                    return Ok(ConditionOutcome {
+                        matched,
+                        report: None,
+                    });
+                }
                 let report = collect.then(|| ConditionReport {
                     condition: "structure_piece_near".to_owned(),
                     matched,
@@ -2620,9 +1804,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        AcceleratorKind, CandidateJob, FULL_SEED_SPACE, PrepareJob, PreparedCandidate, SearchMode,
-        SearchSettings, SpawnPreparation, count_matches, ordered_candidate_chunks,
-        partition_candidates, scan_limit,
+        AcceleratorKind, CandidateJob, FULL_SEED_SPACE, GpuBuffers, PreparedCandidate, SearchMode,
+        SearchSettings, SpawnPreparation, count_matches, scan_limit,
     };
     use crate::domain::Position;
 
@@ -2636,7 +1819,6 @@ mod tests {
                 y: None,
                 z: -40,
             }),
-            gpu_spawn_state: None,
             spawn: None,
         };
         let estimated = candidate
@@ -2661,34 +1843,76 @@ mod tests {
     }
 
     #[test]
-    fn ordered_chunks_keep_gpu_masks_attached_to_their_candidates() {
-        let candidates = (0_u128..12)
+    fn compaction_keeps_gpu_masks_attached_to_their_candidates() {
+        let mut candidates = (0_u128..12)
             .map(|index| PreparedCandidate {
                 index,
                 seed: index as i64,
                 estimated_spawn: None,
-                gpu_spawn_state: None,
                 spawn: None,
             })
             .collect::<Vec<_>>();
-        let matches = [0, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0];
-        let chunks = ordered_candidate_chunks(candidates, 4);
-        let (survivors, rejected) =
-            partition_candidates(chunks, &matches, 4, "测试掩码").expect("掩码应可分区");
+        let mut buffers = GpuBuffers {
+            mask: vec![0, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0],
+            ..Default::default()
+        };
+        buffers.retain(&mut candidates);
         assert_eq!(
-            survivors
+            candidates
                 .iter()
                 .map(|candidate| candidate.index)
                 .collect::<Vec<_>>(),
             [1, 3, 4, 7, 10]
         );
-        let mut rejected_indexes = rejected
-            .into_iter()
-            .flatten()
-            .map(|candidate| candidate.index)
-            .collect::<Vec<_>>();
-        rejected_indexes.sort_unstable();
-        assert_eq!(rejected_indexes, [0, 2, 5, 6, 8, 9, 11]);
+        buffers.mask = vec![1, 0, 0, 1, 0];
+        buffers.retain(&mut candidates);
+        assert_eq!(
+            candidates.iter().map(|c| c.index).collect::<Vec<_>>(),
+            [1, 7]
+        );
+        buffers.mask = vec![0; candidates.len()];
+        buffers.retain(&mut candidates);
+        assert!(candidates.is_empty());
+    }
+
+    #[test]
+    fn selective_eyes_and_cached_village_hits_preserve_reports() {
+        use crate::config::{CompiledFilter, conditions_from_flags};
+        use crate::native::{NativeContext, Version};
+
+        let version = Version::resolve("26.2").unwrap();
+        let specs = conditions_from_flags(
+            &[],
+            &[],
+            &["ruined_portal:256".into()],
+            &["village:blacksmith:512".into()],
+            &["3..12".into()],
+        )
+        .unwrap();
+        let mut filter = CompiledFilter::compile(version, specs).unwrap();
+        let original = filter.clone();
+        super::plan_gpu_validation(&mut filter);
+        let mut native = NativeContext::new(version).unwrap();
+        // Include a hit from the archived random window and both signs of seed.
+        for seed in [-36_645_041_905_160_235, 0, 1, -2] {
+            let expected = super::evaluate_seed(seed, &original).unwrap();
+            native.set_seed(seed);
+            let mut evaluation = super::Evaluation::new(&mut native);
+            let matched = evaluation
+                .evaluate(&filter.search_root, false)
+                .unwrap()
+                .matched;
+            assert_eq!(matched, expected.matched);
+            if matched {
+                assert!(evaluation.village_scan.is_some());
+            }
+            let report = evaluation.report(seed, &filter).unwrap();
+            assert_eq!(
+                serde_json::to_vec(&report).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+            assert!(evaluation.village_scan.is_none());
+        }
     }
 
     #[test]
@@ -2822,41 +2046,11 @@ mod tests {
 
     #[test]
     fn dynamic_jobs_assign_every_candidate_exactly_once() {
-        let prepare_job = Arc::new(
-            PrepareJob::new(17, 10_017, 12, SpawnPreparation::None).expect("准备任务应可创建"),
-        );
-        let ranges = std::thread::scope(|scope| {
-            let handles = (0..12)
-                .map(|_| {
-                    let job = Arc::clone(&prepare_job);
-                    scope.spawn(move || {
-                        let mut ranges = Vec::new();
-                        while let Some(range) = job.take_range().expect("应可领取准备分片")
-                        {
-                            ranges.push(range);
-                        }
-                        ranges
-                    })
-                })
-                .collect::<Vec<_>>();
-            handles
-                .into_iter()
-                .flat_map(|handle| handle.join().expect("准备工作线程不应崩溃"))
-                .collect::<Vec<_>>()
-        });
-        let mut indexes = ranges
-            .into_iter()
-            .flat_map(|(start, end)| start..end)
-            .collect::<Vec<_>>();
-        indexes.sort_unstable();
-        assert_eq!(indexes, (17..10_017).collect::<Vec<_>>());
-
         let candidates = (0..10_000_u128)
             .map(|index| PreparedCandidate {
                 index,
                 seed: index as i64,
                 estimated_spawn: None,
-                gpu_spawn_state: None,
                 spawn: None,
             })
             .collect::<Vec<_>>();
@@ -2867,9 +2061,8 @@ mod tests {
                     let job = Arc::clone(&candidate_job);
                     scope.spawn(move || {
                         let mut indexes = Vec::new();
-                        while let Some(chunk) = job.take_chunk().expect("应可领取出生点分片")
-                        {
-                            indexes.extend(chunk.into_iter().map(|candidate| candidate.index));
+                        while let Some(chunk) = job.take_chunk() {
+                            indexes.extend(chunk.iter().map(|candidate| candidate.index));
                         }
                         indexes
                     })
