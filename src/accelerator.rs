@@ -2,13 +2,14 @@
 use std::ffi::{CStr, c_char, c_int};
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
 use serde::Deserialize;
 
 use crate::config::{Anchor, CompiledCondition, CompiledFilter};
-use crate::domain::Dimension;
+use crate::domain::{Dimension, project_to_nether};
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::i18n::tr_gpu_backend_message;
 use crate::i18n::{is_zh, tr};
@@ -30,6 +31,9 @@ const GPU_ANCHOR_SPAWN: i32 = 1;
 const GPU_ANCHOR_NETHER_SPAWN: i32 = 2;
 const GPU_ANCHOR_COORDINATES: i32 = 3;
 const GPU_ANCHOR_END_GATEWAY: i32 = 4;
+// Random-spread kinds from abi.h. Older Nether layouts have separate kinds.
+const GPU_PLACEMENT_FORTRESS: i32 = 5;
+const GPU_PLACEMENT_BASTION: i32 = 6;
 const GPU_DENSITY_SCALE: u128 = 1_u128 << 32;
 const GPU_PAIR_GROUPED: u32 = 1 << 31;
 const GPU_PAIR_ANCHOR_SPAWN: u32 = 1 << 30;
@@ -134,6 +138,7 @@ impl GpuPlan {
             needs_spawn: false,
         };
         plan.collect_required(&filter.root)?;
+        plan.require_distinct_nether_starts();
         plan.optimize_predicate_order();
         plan.prepare_coarse_predicates()?;
         plan.prepare_outer_coarse_predicates()?;
@@ -383,6 +388,41 @@ impl GpuPlan {
         Ok(())
     }
 
+    // Modern fortress placement enumerates the full shared grid. Each viable
+    // bastion displaces one fortress. Count the strongest contained bastion
+    // requirement once, even if several selectors describe the same start.
+    fn require_distinct_nether_starts(&mut self) {
+        let single = |p: &GpuPredicate, kind| {
+            p.anchor_kind == GPU_ANCHOR_NETHER_SPAWN
+                && p.config_count == 1
+                && self.configs[p.config_offset as usize].kind == kind
+        };
+        let bastions = self
+            .predicates
+            .iter()
+            .copied()
+            .filter(|p| single(p, GPU_PLACEMENT_BASTION))
+            .collect::<Vec<_>>();
+        for fortress in &mut self.predicates {
+            if !single(fortress, GPU_PLACEMENT_FORTRESS) {
+                continue;
+            }
+            let grid = self.configs[fortress.config_offset as usize];
+            let required = bastions
+                .iter()
+                .filter(|b| b.radius <= fortress.radius)
+                .filter(|b| {
+                    let other = self.configs[b.config_offset as usize];
+                    (grid.salt, grid.region_size, grid.chunk_range)
+                        == (other.salt, other.region_size, other.chunk_range)
+                })
+                .map(|b| b.minimum)
+                .max()
+                .unwrap_or(0);
+            fortress.minimum = fortress.minimum.saturating_add(required);
+        }
+    }
+
     fn optimize_predicate_order(&mut self) {
         let configs = &self.configs;
         self.predicates
@@ -466,6 +506,34 @@ impl GpuPlan {
             &self.pre_spawn_predicates,
             &self.pair_predicates,
         )
+    }
+
+    // Run the same inner envelope before the CPU spiral. The native context
+    // keeps the estimate (and legacy biome map) for the subsequent spawn call.
+    pub(crate) fn cpu_coarse_matches(
+        &self,
+        seed: i64,
+        context: &mut native::NativeContext,
+    ) -> Result<bool> {
+        let Some(coarse) = &self.coarse_predicates else {
+            return Ok(true);
+        };
+        let pos = context.estimated_spawn()?;
+        let nether = (project_to_nether(pos.x), project_to_nether(pos.z));
+        Ok(coarse.iter().all(|p| {
+            let (anchor_x, anchor_z) = if p.anchor_kind == GPU_ANCHOR_NETHER_SPAWN {
+                nether
+            } else {
+                (pos.x, pos.z)
+            };
+            let fixed = GpuPredicate {
+                anchor_kind: GPU_ANCHOR_COORDINATES,
+                anchor_x,
+                anchor_z,
+                ..*p
+            };
+            native::pre_spawn_matches(seed, &self.configs, &[fixed], &[])
+        }))
     }
 }
 
@@ -738,7 +806,7 @@ pub enum SearchAccelerator {
     Cpu(AcceleratorInfo),
     Gpu {
         info: AcceleratorInfo,
-        plan: Box<GpuPlan>,
+        plan: Arc<GpuPlan>,
         cache_stride: usize,
         backend: BackendContext,
         coarse_backend: Option<BackendContext>,
@@ -900,6 +968,7 @@ impl SearchAccelerator {
             let coarse_backend = plan
                 .coarse_predicates
                 .as_ref()
+                .filter(|_| spawn_config.is_some())
                 .map(|predicates| create(predicates, &[]))
                 .transpose()?;
             let outer_coarse_backend = plan
@@ -984,7 +1053,7 @@ impl SearchAccelerator {
                     + plan.pair_predicates.len()
                     + plan.biomes.len(),
             },
-            plan: Box::new(plan),
+            plan: Arc::new(plan),
             backend: backends.0,
             coarse_backend: backends.1,
             outer_coarse_backend: backends.2,
@@ -1024,35 +1093,39 @@ impl SearchAccelerator {
         matches!(self, Self::Gpu { plan, .. } if !plan.biomes.is_empty())
     }
 
-    pub const fn needs_spawn(&self) -> bool {
+    pub fn needs_spawn(&self) -> bool {
         match self {
             Self::Gpu { plan, .. } => plan.needs_spawn(),
             Self::Cpu(_) => false,
         }
     }
 
-    pub const fn has_coarse_stage(&self) -> bool {
+    pub fn layer_spawn_plan(&self) -> Option<&Arc<GpuPlan>> {
         match self {
-            Self::Gpu { plan, .. } => plan.has_coarse_stage(),
-            Self::Cpu(_) => false,
+            Self::Gpu { plan, .. }
+                if plan.has_coarse_stage() && !self.has_gpu_spawn_estimator() =>
+            {
+                Some(plan)
+            }
+            _ => None,
         }
     }
 
-    pub const fn has_pre_spawn_stage(&self) -> bool {
+    pub fn has_pre_spawn_stage(&self) -> bool {
         match self {
             Self::Gpu { plan, .. } => plan.has_pre_spawn_stage(),
             Self::Cpu(_) => false,
         }
     }
 
-    pub const fn has_outer_coarse_stage(&self) -> bool {
+    pub fn has_outer_coarse_stage(&self) -> bool {
         match self {
             Self::Gpu { plan, .. } => plan.has_outer_coarse_stage(),
             Self::Cpu(_) => false,
         }
     }
 
-    pub const fn has_gpu_spawn_estimator(&self) -> bool {
+    pub fn has_gpu_spawn_estimator(&self) -> bool {
         match self {
             Self::Gpu { backend, plan, .. } => plan.needs_spawn() && backend.has_spawn_estimator(),
             Self::Cpu(_) => false,
@@ -1124,33 +1197,6 @@ impl SearchAccelerator {
                 tr(
                     "internal error: CPU search invoked GPU pre-spawn filter",
                     "内部错误：CPU 搜索调用了 GPU 出生点前共址预筛",
-                )
-            ),
-        }
-    }
-
-    pub fn filter_coarse(
-        &mut self,
-        candidates: &[GpuCandidate],
-        matches: &mut Vec<u8>,
-    ) -> Result<()> {
-        match self {
-            Self::Gpu {
-                coarse_backend: Some(backend),
-                ..
-            } => backend.filter_into(candidates, matches),
-            Self::Gpu { .. } => bail!(
-                "{}",
-                tr(
-                    "internal error: current GPU plan has no spawn coarse filter stage",
-                    "内部错误：当前 GPU 计划没有出生点粗筛阶段",
-                )
-            ),
-            Self::Cpu(_) => bail!(
-                "{}",
-                tr(
-                    "internal error: CPU search invoked GPU spawn coarse filter",
-                    "内部错误：CPU 搜索调用了 GPU 出生点粗筛",
                 )
             ),
         }
@@ -1905,6 +1951,82 @@ mod tests {
                     .pair_predicates
                     .is_empty()
             );
+        }
+    }
+
+    #[test]
+    fn shared_nether_grid_requires_distinct_viable_starts() {
+        let version = Version::default();
+        let specs = conditions_from_flags(
+            &[],
+            &[],
+            &[
+                "bastion:160".into(),
+                "bastion:128".into(),
+                "fortress:192".into(),
+            ],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let plan = GpuPlan::compile(&CompiledFilter::compile(version, specs).unwrap()).unwrap();
+        let fortress = structure_by_name(version, "fortress").unwrap();
+        let bastion = structure_by_name(version, "bastion_remnant").unwrap();
+        let config = gpu_structure_config(version, fortress.id).unwrap().unwrap();
+        let p = plan
+            .predicates
+            .iter()
+            .find(|p| plan.configs[p.config_offset as usize] == config)
+            .unwrap();
+        // One bastion can satisfy both nested radii.
+        assert_eq!(p.minimum, 2);
+        let mut context = NativeContext::new(version).unwrap();
+        let mut hits = 0;
+        let mut rejected = 0;
+        for seed in -256_i64..256 {
+            context.set_seed(seed);
+            let candidate = GpuCandidate {
+                seed: seed as u64,
+                spawn_x: (seed as i32 * 31) % 1024,
+                spawn_z: (seed as i32 * 53) % 1024,
+            };
+            let x = candidate.spawn_x.div_euclid(8);
+            let z = candidate.spawn_z.div_euclid(8);
+            let exact = context
+                .find_structure(bastion.id, x, z, 128, 1, false)
+                .unwrap()
+                .found
+                > 0
+                && context
+                    .find_structure(fortress.id, x, z, 192, 1, false)
+                    .unwrap()
+                    .found
+                    > 0;
+            let keep = gpu_reference_filter(&[candidate], &plan.configs, &plan.predicates)[0] == 1;
+            if exact {
+                hits += 1;
+                assert!(keep && plan.cpu_pre_spawn_matches(seed), "seed {seed}");
+            } else if !keep {
+                rejected += 1;
+            }
+        }
+        assert!(hits > 0 && rejected > 0);
+    }
+
+    #[test]
+    fn nether_count_does_not_combine_alternatives_or_independent_grids() {
+        for (version, other) in [
+            ("1.16.5", "bastion:128"),
+            ("26.2", "bastion:256"),
+            ("26.2", "bastion,fortress:128"),
+        ] {
+            let specs =
+                conditions_from_flags(&[], &[], &["fortress:192".into(), other.into()], &[], &[])
+                    .unwrap();
+            let filter =
+                CompiledFilter::compile(Version::resolve(version).unwrap(), specs).unwrap();
+            let plan = GpuPlan::compile(&filter).unwrap();
+            assert!(plan.predicates.iter().all(|p| p.minimum == 1));
         }
     }
 

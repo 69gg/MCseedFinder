@@ -65,9 +65,6 @@ static McSeedGpuBiomePlan mcseed_gpu_biome_plan(
                 if (!grid_octaves) grid_octaves = i + 1;
                 error += 6 * (h*h * fabs(config.perlins[a].amplitude)
                             + h2*h2 * fabs(config.perlins[b].amplitude));
-            } else {
-                error += MCSEED_GPU_CLIMATE_BOUND *
-                    (fabs(config.perlins[a].amplitude) + fabs(config.perlins[b].amplitude));
             }
         }
         if (!k) {
@@ -114,10 +111,9 @@ MCSEED_GPU_DEVICE_INLINE unsigned mcseed_gpu_biome_outside(
             if (half) b += sample;
             else a += sample;
             const double value = a + b;
-            // At the last grid octave the interpolation error also covers
-            // the omitted high frequencies. Earlier exits must allow both.
-            const double tail = Grid && i + 1 == count && half ? 0 : plan->remaining[slot];
-            const double slack = tail + (Grid ? axis.grid_error : 0);
+            // The suffix already covers every omitted high frequency,
+            // including at the last interpolated octave.
+            const double slack = plan->remaining[slot] + (Grid ? axis.grid_error : 0);
             if (value + slack < axis.lo) return 1;
             if (value - slack > axis.hi) return 2;
         }
@@ -175,14 +171,25 @@ MCSEED_GPU_DEVICE_INLINE void mcseed_gpu_biome_grid(
 
 MCSEED_GPU_DEVICE_INLINE bool mcseed_gpu_biome_cell(
     const McSeedGpuBiomePlan *plan, const McSeedGpuSpawnConfig *config,
-    const McSeedGpuPerlinNoise *perlins, int x, int z
+    const McSeedGpuBiomeScratch &s, int x, int z, bool grid, int tx, int tz
 )
 {
     McSeedGpuSpawnSample shifted;
-    mcseed_gpu_sample_spawn_shift(config, perlins, x, z, &shifted);
+    mcseed_gpu_sample_spawn_shift(config, s.perlins, x, z, &shifted);
+    if (grid) {
+        // The dilated block mask used the worst possible shift. Now the
+        // exact shifted cell is known and its four corner tests are cached.
+        constexpr int pad = MCSEED_GRID_PAD * MCSEED_GRID_STEP;
+        const int col = (int)((shifted.shifted_x - (tx - pad)) / MCSEED_GRID_STEP);
+        const int row = (int)((shifted.shifted_z - (tz - pad)) / MCSEED_GRID_STEP);
+        const int i = row * MCSEED_GRID_SIDE + col;
+        if (s.outside[i] & s.outside[i+1] &
+            s.outside[i+MCSEED_GRID_SIDE] & s.outside[i+MCSEED_GRID_SIDE+1])
+            return false;
+    }
     for (unsigned j = 0; j < plan->axis_count; ++j)
         if (mcseed_gpu_biome_outside<false>(
-                plan, plan->axes[j], config, perlins, shifted.shifted_x, shifted.shifted_z))
+                plan, plan->axes[j], config, s.perlins, shifted.shifted_x, shifted.shifted_z))
             return false;
     return true;
 }
@@ -232,7 +239,7 @@ void mcseed_gpu_biome_kernel(
                     int64_t dx = mcseed_gpu_quart_distance(qx, x);
                     int64_t dz = mcseed_gpu_quart_distance(qz, z);
                     bool hit = dx*dx + dz*dz <= (int64_t)radius * radius &&
-                        mcseed_gpu_biome_cell(plan, config, s.perlins, qx, qz);
+                        mcseed_gpu_biome_cell(plan, config, s, qx, qz, grid, tx, tz);
                     if (__syncthreads_or(hit)) {
                         if (!lane) matches[index] = 1;
                         return;
