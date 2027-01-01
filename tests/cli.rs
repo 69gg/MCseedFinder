@@ -1367,3 +1367,217 @@ fn tiny_gpu_budget_preserves_results_with_partial_and_disabled_cache() {
         assert_eq!(limited.stdout, plain.stdout);
     }
 }
+
+#[test]
+fn interleaved_flags_keep_declaration_order_across_permutations_and_workers() {
+    let flags = [
+        ["--biome-near", "overworld:forest,plains:96:64"],
+        ["--structure-near", "village:1024"],
+        ["--spawn-biome", "forest,plains"],
+    ];
+    let names = ["biome_near", "structure_near", "spawn_biome"];
+    let mut expected = None;
+    for (order, threads) in [([0, 1, 2], "1"), ([2, 1, 0], "5"), ([1, 2, 0], "3")] {
+        let mut args = vec![
+            "--lang",
+            "en",
+            "find",
+            "--accelerator",
+            "cpu",
+            "--random",
+            "--random-seed",
+            "20270101",
+            "--max-attempts",
+            "93",
+            "--count",
+            "17",
+            "--threads",
+            threads,
+            "--batch-size",
+            "7",
+            "--format",
+            "jsonl",
+        ];
+        for index in order {
+            args.extend(flags[index]);
+        }
+        let output = run(&args);
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut rows = json_lines(&output);
+        assert_eq!(rows.len(), 17);
+        for row in &mut rows {
+            let children = row["filter"]["children"].as_array_mut().unwrap();
+            assert_eq!(children.len(), order.len());
+            for (child, index) in children.iter().zip(order) {
+                assert_eq!(child["condition"], names[index]);
+            }
+            children.sort_by_key(|child| child["condition"].as_str().unwrap().to_owned());
+        }
+        let normalized = serde_json::to_vec(&rows).unwrap();
+        assert_eq!(
+            expected.get_or_insert_with(|| normalized.clone()),
+            &normalized
+        );
+    }
+}
+
+#[test]
+fn nested_json_and_text_preserve_all_children_even_after_short_circuit() {
+    let path = std::env::temp_dir().join(format!("r4_w2_order_{}.json", std::process::id()));
+    let config = serde_json::json!({"conditions":[
+        {"type":"any","conditions":[
+            {"type":"structure_near","any_of":["village"],"radius":1024},
+            {"type":"all","conditions":[
+                {"type":"biome_near","any_of":["forest"],"radius":32,"y":64},
+                {"type":"spawn_biome","any_of":["forest"]}
+            ]}
+        ]},
+        {"type":"spawn_biome","any_of":["forest","plains"]}
+    ]});
+    std::fs::write(&path, config.to_string()).unwrap();
+    let search = |format: &str, threads: &str| {
+        run(&[
+            "--lang",
+            "en",
+            "find",
+            "--accelerator",
+            "cpu",
+            "--end",
+            "65",
+            "--threads",
+            threads,
+            "--count",
+            "66",
+            "--batch-size",
+            "5",
+            "--format",
+            format,
+            "-c",
+            path.to_str().unwrap(),
+        ])
+    };
+    let single = search("jsonl", "1");
+    let parallel = search("jsonl", "4");
+    let text = search("text", "3");
+    std::fs::remove_file(path).unwrap();
+    assert!(single.status.success() && parallel.status.success() && text.status.success());
+    assert_eq!(single.stdout, parallel.stdout);
+    let report = &json_lines(&single)[0]["filter"]["children"];
+    assert_eq!(report[0]["condition"], "any");
+    assert_eq!(report[1]["condition"], "spawn_biome");
+    let branches = &report[0]["children"];
+    assert_eq!(branches[0]["condition"], "structure_near");
+    let all = &branches[1]["children"];
+    assert_eq!(all[0]["condition"], "biome_near");
+    assert_eq!(all[1]["condition"], "spawn_biome");
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    let mut remaining = stdout.as_str();
+    for child in [&branches[0], &all[0], &all[1], &report[1]] {
+        remaining = remaining
+            .split_once(child["description"].as_str().unwrap())
+            .unwrap()
+            .1;
+    }
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn redundant_gpu_masks_can_sleep_and_reprobe_without_changing_reports() {
+    let path = std::env::temp_dir().join(format!("r4_w2_skip_{}.json", std::process::id()));
+    let config = serde_json::json!({"version":"26.2","conditions":[
+        {"type":"structure_near","any_of":["ruined_portal"],"anchor":"origin","radius":1024},
+        {"type":"biome_near","any_of":["plains","forest"],"anchor":"origin","radius":192,"y":64},
+        {"type":"any","conditions":[
+            {"type":"biome_near","any_of":["cherry_grove"],"anchor":"origin","radius":144,"y":64},
+            {"type":"not","condition":{"type":"not","condition":{
+                "type":"biome_near","any_of":["cherry_grove"],"anchor":"origin","radius":96,"y":64
+            }}}
+        ]}
+    ]});
+    std::fs::write(&path, config.to_string()).unwrap();
+    let search = |backend: &str| {
+        run(&[
+            "--lang",
+            "en",
+            "find",
+            "-c",
+            path.to_str().unwrap(),
+            "--accelerator",
+            backend,
+            "--random",
+            "--random-seed",
+            "20270101",
+            "--max-attempts",
+            "257",
+            "--count",
+            "258",
+            "--threads",
+            "4",
+            "--batch-size",
+            "8",
+            "--progress",
+            "--format",
+            "jsonl",
+        ])
+    };
+    let gpu = search(COMPILED_GPU_BACKEND);
+    let cpu = search("cpu");
+    std::fs::remove_file(path).unwrap();
+    let log = String::from_utf8_lossy(&gpu.stderr);
+    if log.contains("devices detected") || log.contains("detect GPU devices failed") {
+        return;
+    }
+    assert!(gpu.status.success() && cpu.status.success(), "{log}");
+    assert_eq!(cpu.stdout, gpu.stdout);
+    assert!(!gpu.stdout.is_empty());
+    assert!(log.contains("GPU skipping low-yield stage"), "{log}");
+    assert!(log.contains("biome climate filter"), "{log}");
+    assert!(!log.contains("Warmup:") && !log.contains("Auto-tune:"));
+}
+
+#[cfg(any(feature = "cuda", feature = "rocm"))]
+#[test]
+fn bypassed_spawn_envelopes_keep_exact_anchors_across_reprobes() {
+    let search = |backend: &str| {
+        run(&[
+            "--lang",
+            "en",
+            "find",
+            "--start",
+            "-80",
+            "--end",
+            "83",
+            "--count",
+            "164",
+            "--threads",
+            "3",
+            "--batch-size",
+            "7",
+            "--accelerator",
+            backend,
+            "--structure-near",
+            "village:1024",
+            "--format",
+            "jsonl",
+            "--progress",
+        ])
+    };
+    let gpu = search(COMPILED_GPU_BACKEND);
+    let log = String::from_utf8_lossy(&gpu.stderr);
+    if log.contains("devices detected") || log.contains("detect GPU devices failed") {
+        return;
+    }
+    let cpu = search("cpu");
+    assert!(cpu.status.success() && gpu.status.success(), "{log}");
+    assert_eq!(cpu.stdout, gpu.stdout);
+    assert!(
+        log.matches("GPU skipping low-yield stage spawn envelopes")
+            .count()
+            >= 2,
+        "{log}"
+    );
+}

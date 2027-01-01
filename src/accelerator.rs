@@ -3,12 +3,13 @@ use std::ffi::{CStr, c_char, c_int};
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 use std::ptr::NonNull;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use clap::ValueEnum;
 use serde::Deserialize;
 
-use crate::config::{Anchor, CompiledCondition, CompiledFilter};
+use crate::config::{Anchor, CompiledCondition, CompiledFilter, climate_cost};
 use crate::domain::{Dimension, project_to_nether};
 #[cfg(any(feature = "cuda", feature = "rocm"))]
 use crate::i18n::tr_gpu_backend_message;
@@ -200,21 +201,28 @@ impl GpuPlan {
             layer_nether: Vec::new(),
             needs_spawn: false,
         };
-        plan.collect_required(&filter.root)?;
+        for condition in filter.requirements.iter() {
+            plan.collect_required(condition)?;
+        }
         plan.require_distinct_nether_starts();
         plan.optimize_predicate_order();
         plan.prepare_coarse_predicates()?;
         plan.prepare_outer_coarse_predicates()?;
         plan.prepare_pre_spawn_filter()?;
-        // Leave multi-structure searches on their selective placement pipeline.
-        // Its CPU validator can short-circuit before an expensive area scan.
-        if plan.predicates.len() > 1 {
-            plan.biomes
-                .retain(|p| p.anchor_kind == GPU_ANCHOR_SPAWN_BIOME);
-        }
-        // The first slot is reserved for the grid fused into spawn estimation.
-        plan.biomes
-            .sort_by_key(|p| (p.anchor_kind != GPU_ANCHOR_SPAWN_BIOME, p.radius));
+        // Spawn climate is consumed inside the estimator. The remaining
+        // disks are individually schedulable, even with multiple structures.
+        plan.biomes.sort_by_key(|p| {
+            (
+                p.anchor_kind != GPU_ANCHOR_SPAWN_BIOME,
+                climate_cost(&p.bounds, p.radius),
+                p.anchor_kind,
+                p.anchor_x,
+                p.anchor_z,
+                p.bounds.min_p,
+                p.bounds.max_p,
+            )
+        });
+        plan.biomes.dedup();
         plan.needs_spawn |= plan
             .biomes
             .iter()
@@ -222,25 +230,10 @@ impl GpuPlan {
         Ok(plan)
     }
 
-    // The backend exports the first eligible grid. Spawn climate may
-    // precede it, and additional predicates still filter the same mask.
-    fn cave_grid(&self) -> Option<&GpuBiomePredicate> {
-        self.biomes.iter().find(|p| p.cave.mask_words != 0)
-    }
-
     fn collect_required(&mut self, condition: &CompiledCondition) -> Result<()> {
         match condition {
-            CompiledCondition::All(children) => {
-                for child in children {
-                    self.collect_required(child)?;
-                }
-            }
             CompiledCondition::SpawnBiome { targets } if self.version.gpu_spawn => {
-                if !self
-                    .biomes
-                    .iter()
-                    .any(|p| p.anchor_kind == GPU_ANCHOR_SPAWN_BIOME)
-                    && let Some(bounds) = native::gpu_biome_bounds(self.version, targets)
+                if let Some(bounds) = native::gpu_biome_bounds(self.version, targets)
                     && let Some(radius) = native::spawn_refinement_radius(self.version)?
                 {
                     self.biomes.push(GpuBiomePredicate {
@@ -314,19 +307,6 @@ impl GpuPlan {
                     )?;
                 }
             }
-            CompiledCondition::StructurePieceNear {
-                parent,
-                anchor,
-                radius,
-                min_count,
-                ..
-            } if *min_count > 0 => {
-                if let Some(config) = native::gpu_structure_config(self.version, parent.id)? {
-                    // 一个或多个匹配部件都必然要求至少有一个父结构候选。
-                    self.push_predicate([config].into_iter(), *anchor, *radius, 1)?;
-                }
-            }
-            // Any/Not 的单个子条件不是整体成立的必要条件，不能安全下推。
             _ => {}
         }
         Ok(())
@@ -935,13 +915,14 @@ fn pair_density_score(configs: &[GpuStructureConfig], predicate: &GpuPairPredica
 }
 
 pub(crate) struct CaveGrids {
+    index: usize,
     plan: Arc<GpuPlan>,
     words: Vec<u32>,
 }
 
 impl CaveGrids {
     pub fn for_query(&self, slot: usize, condition: &CompiledCondition) -> Option<&[u32]> {
-        let p = self.plan.cave_grid()?;
+        let p = &self.plan.biomes[self.index];
         let CompiledCondition::BiomeNear {
             dimension: Dimension::Overworld,
             targets,
@@ -976,6 +957,157 @@ impl CaveGrids {
     }
 }
 
+// The estimator, outer indices and refinement are one dependent chain.
+// Only standalone necessary masks enter the two reorderable queues.
+const LOW_YIELD_BATCHES: u8 = 3;
+const REPROBE_BATCHES: u8 = 16;
+
+#[derive(Default)]
+pub(crate) struct StageFeedback {
+    cost: f64,
+    rejection: f64,
+    low_yield: u8,
+    cooldown: u8,
+}
+
+impl StageFeedback {
+    pub(crate) fn active(&mut self) -> bool {
+        if self.cooldown == 0 {
+            return true;
+        }
+        self.cooldown -= 1;
+        false
+    }
+
+    pub(crate) fn observe(
+        &mut self,
+        n: usize,
+        rejected: usize,
+        elapsed: Duration,
+        validation_ns: f64,
+        reusable: bool,
+    ) {
+        let cost = elapsed.as_nanos().max(1) as f64 / n as f64;
+        let rejection = rejected as f64 / n as f64;
+        let weight = if self.cost == 0.0 { 1.0 } else { 0.25 };
+        self.cost += weight * (cost - self.cost);
+        self.rejection += weight * (rejection - self.rejection);
+        // The cave grid also reduces the CPU cost of surviving candidates.
+        // A zero-reject grid is not necessarily redundant.
+        if !reusable && rejection <= 0.005 && rejection * validation_ns < cost {
+            self.low_yield += 1;
+            if self.low_yield >= LOW_YIELD_BATCHES {
+                self.cooldown = REPROBE_BATCHES;
+                self.low_yield = LOW_YIELD_BATCHES - 1;
+            }
+        } else {
+            self.low_yield = 0;
+        }
+    }
+
+    pub(crate) fn log_pause(&self, label: impl FnOnce() -> String) {
+        if self.cooldown == REPROBE_BATCHES {
+            let name = label();
+            if is_zh() {
+                eprintln!("GPU 暂停低收益阶段 {name}，跳过 {REPROBE_BATCHES} 批后复测");
+            } else {
+                eprintln!(
+                    "GPU skipping low-yield stage {name} for {REPROBE_BATCHES} batches before probing"
+                );
+            }
+        }
+    }
+
+    fn score(&self) -> f64 {
+        self.cost / self.rejection.max(f64::EPSILON)
+    }
+}
+
+pub(crate) struct GpuStage {
+    // None reuses the primary context; its identity must survive sorting.
+    backend: Option<BackendContext>,
+    biome: Option<usize>,
+    pub(crate) feedback: StageFeedback,
+}
+
+impl GpuStage {
+    fn new(backend: Option<BackendContext>, biome: Option<usize>) -> Self {
+        Self {
+            backend,
+            biome,
+            feedback: StageFeedback::default(),
+        }
+    }
+
+    pub(crate) fn filter(
+        &mut self,
+        primary: &mut BackendContext,
+        plan: &Arc<GpuPlan>,
+        candidates: &[GpuCandidate],
+        matches: &mut Vec<u8>,
+        grids: &mut Option<CaveGrids>,
+    ) -> Result<()> {
+        let grid = self
+            .biome
+            .filter(|&i| grids.is_none() && plan.biomes[i].cave.mask_words > 0);
+        let mut words = grid.map_or_else(Vec::new, |i| {
+            vec![0; plan.biomes[i].cave.mask_words as usize * candidates.len()]
+        });
+        self.backend
+            .as_mut()
+            .unwrap_or(primary)
+            .filter_into(candidates, matches, &mut words)?;
+        if let Some(index) = grid {
+            *grids = Some(CaveGrids {
+                plan: Arc::clone(plan),
+                index,
+                words,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn label(&self) -> String {
+        self.biome.map_or_else(
+            || tr("placement", "结构放置").to_owned(),
+            |i| format!("{} #{i}", tr("climate", "气候")),
+        )
+    }
+}
+
+pub(crate) struct StageQueue {
+    stages: Vec<GpuStage>,
+}
+
+impl StageQueue {
+    fn new(stages: Vec<GpuStage>) -> Self {
+        Self { stages }
+    }
+
+    pub fn stages(&mut self) -> &mut [GpuStage] {
+        &mut self.stages
+    }
+
+    pub fn finish(&mut self, progress: bool) {
+        // A downstream mask with no inputs has no measured score yet.
+        for measured in self
+            .stages
+            .chunk_by_mut(|a, b| a.feedback.cost > 0.0 && b.feedback.cost > 0.0)
+        {
+            let first = measured[0].biome;
+            measured.sort_by(|a, b| a.feedback.score().total_cmp(&b.feedback.score()));
+            if progress && measured[0].biome != first {
+                let order = measured
+                    .iter()
+                    .map(GpuStage::label)
+                    .collect::<Vec<_>>()
+                    .join(" → ");
+                eprintln!("{} {order}", tr("GPU filter order", "GPU 预筛顺序"));
+            }
+        }
+    }
+}
+
 pub enum SearchAccelerator {
     Cpu(AcceleratorInfo),
     Gpu {
@@ -985,7 +1117,7 @@ pub enum SearchAccelerator {
         backend: BackendContext,
         coarse_backend: Option<BackendContext>,
         outer_coarse_backend: Option<BackendContext>,
-        pre_spawn_backend: Option<BackendContext>,
+        queues: Box<[StageQueue; 2]>,
     },
 }
 
@@ -1137,13 +1269,21 @@ impl SearchAccelerator {
                 });
             }
             let mut budget = GpuBudget::new(limit_mb);
+            // A context needs at least one predicate. Reserve the primary
+            // for placement and/or fused spawn climate, otherwise give it
+            // the first area scan. Do not run a spawn-only mask as a disk.
+            let fused = plan
+                .biomes
+                .first()
+                .is_some_and(|p| p.anchor_kind == GPU_ANCHOR_SPAWN_BIOME);
+            let primary_biomes = usize::from(fused || exact.is_empty());
             let backend = BackendContext::create_with_spawn(
                 device,
                 &plan.configs,
                 &exact,
                 &[],
                 spawn_config.as_ref(),
-                &plan.biomes,
+                &plan.biomes[..primary_biomes],
                 &mut budget,
             )?;
             let mut create = |predicates: &[GpuPredicate], pairs: &[GpuPairPredicate]| {
@@ -1171,16 +1311,53 @@ impl SearchAccelerator {
             let pre_spawn_backend = (plan.needs_spawn() && plan.has_pre_spawn_stage())
                 .then(|| create(&plan.pre_spawn_predicates, &plan.pair_predicates))
                 .transpose()?;
+            let mut early = Vec::new();
+            let mut late = Vec::new();
+            if let Some(pre) = pre_spawn_backend {
+                early.push(GpuStage::new(Some(pre), None));
+            }
+            if !exact.is_empty() {
+                late.push(GpuStage::new(None, None));
+            }
+            for (i, biome) in plan.biomes.iter().enumerate().skip(usize::from(fused)) {
+                let context = (i >= primary_biomes)
+                    .then(|| {
+                        BackendContext::create_with_spawn(
+                            device,
+                            &[],
+                            &[],
+                            &[],
+                            spawn_config.as_ref(),
+                            std::slice::from_ref(biome),
+                            &mut budget,
+                        )
+                    })
+                    .transpose()?;
+                let queue = if plan.needs_spawn()
+                    && biome.anchor_kind != GPU_ANCHOR_SPAWN
+                    && biome.cave.mask_words == 0
+                {
+                    &mut early
+                } else {
+                    &mut late
+                };
+                queue.push(GpuStage::new(context, Some(i)));
+            }
             #[cfg(any(feature = "cuda", feature = "rocm"))]
             {
                 let mut contexts = [
                     Some(&backend),
                     coarse_backend.as_ref(),
                     outer_coarse_backend.as_ref(),
-                    pre_spawn_backend.as_ref(),
                 ]
                 .into_iter()
                 .flatten()
+                .chain(
+                    early
+                        .iter()
+                        .chain(&late)
+                        .filter_map(|stage| stage.backend.as_ref()),
+                )
                 .map(|ctx| ctx.raw.as_ptr())
                 .collect::<Vec<_>>();
                 let capacity = unsafe {
@@ -1208,7 +1385,7 @@ impl SearchAccelerator {
                 backend,
                 coarse_backend,
                 outer_coarse_backend,
-                pre_spawn_backend,
+                Box::new([StageQueue::new(early), StageQueue::new(late)]),
                 if plan.has_outer_coarse_stage() {
                     budget.cache_stride
                 } else {
@@ -1249,7 +1426,7 @@ impl SearchAccelerator {
             backend: backends.0,
             coarse_backend: backends.1,
             outer_coarse_backend: backends.2,
-            pre_spawn_backend: backends.3,
+            queues: backends.3,
             cache_stride: backends.4,
         })
     }
@@ -1331,7 +1508,7 @@ impl SearchAccelerator {
 
     pub fn has_pre_spawn_stage(&self) -> bool {
         match self {
-            Self::Gpu { plan, .. } => plan.has_pre_spawn_stage(),
+            Self::Gpu { queues, .. } => !queues[0].stages.is_empty(),
             Self::Cpu(_) => false,
         }
     }
@@ -1396,56 +1573,38 @@ impl SearchAccelerator {
         backend.spawn_filter(plan, candidates, indices, matches)
     }
 
-    pub fn filter_pre_spawn(
-        &mut self,
-        candidates: &[GpuCandidate],
-        matches: &mut Vec<u8>,
-    ) -> Result<Option<CaveGrids>> {
-        match self {
-            Self::Gpu { plan, .. } if !plan.needs_spawn() => self.filter(candidates, matches),
-            Self::Gpu {
-                pre_spawn_backend: Some(backend),
-                ..
-            } => backend
-                .filter_into(candidates, matches, &mut [])
-                .map(|()| None),
-            Self::Gpu { .. } => bail!(
-                "{}",
-                tr(
-                    "internal error: current GPU plan has no pre-spawn filter stage",
-                    "内部错误：当前 GPU 计划没有出生点前共址预筛阶段",
-                )
-            ),
-            Self::Cpu(_) => bail!(
-                "{}",
-                tr(
-                    "internal error: CPU search invoked GPU pre-spawn filter",
-                    "内部错误：CPU 搜索调用了 GPU 出生点前共址预筛",
-                )
-            ),
+    pub fn has_independent_stages(&self) -> bool {
+        matches!(self, Self::Gpu { queues, .. } if queues.iter().any(|queue| queue.stages.len() > 1))
+    }
+
+    pub fn begin_search(&mut self) {
+        if let Self::Gpu { queues, .. } = self {
+            for queue in queues.iter_mut() {
+                // A warmup or tuning trial must not suppress a formal stage.
+                queue.stages.sort_by_key(|stage| stage.biome);
+                for stage in &mut queue.stages {
+                    stage.feedback = StageFeedback::default();
+                }
+            }
         }
     }
 
-    pub fn filter(
+    pub fn stages(
         &mut self,
-        candidates: &[GpuCandidate],
-        matches: &mut Vec<u8>,
-    ) -> Result<Option<CaveGrids>> {
+        early: bool,
+    ) -> Result<(&mut BackendContext, &Arc<GpuPlan>, &mut StageQueue)> {
         match self {
-            Self::Gpu { backend, plan, .. } => {
-                let stride = plan.cave_grid().map_or(0, |p| p.cave.mask_words as usize);
-                let mut words = vec![0; stride * candidates.len()];
-                backend.filter_into(candidates, matches, &mut words)?;
-                Ok((stride != 0).then(|| CaveGrids {
-                    plan: Arc::clone(plan),
-                    words,
-                }))
-            }
+            Self::Gpu {
+                backend,
+                plan,
+                queues,
+                ..
+            } => Ok((backend, plan, &mut queues[usize::from(!early)])),
             Self::Cpu(_) => bail!(
                 "{}",
                 tr(
-                    "internal error: CPU search invoked GPU prefilter",
-                    "内部错误：CPU 搜索调用了 GPU 预筛选",
+                    "CPU search invoked GPU prefilter",
+                    "CPU 搜索调用了 GPU 预筛选"
                 )
             ),
         }
@@ -2124,7 +2283,7 @@ mod tests {
             (
                 r#"[{"type":"any","conditions":[{"type":"spawn_biome","any_of":["forest"]}]},
                   {"type":"not","condition":{"type":"spawn_biome","any_of":["desert"]}}]"#,
-                0,
+                1,
             ),
         ] {
             let filter = CompiledFilter::compile(
@@ -2167,9 +2326,12 @@ mod tests {
         ]"#).unwrap();
         let filter = CompiledFilter::compile(Version::default(), specs).unwrap();
         let plan = GpuPlan::compile(&filter).unwrap();
-        assert_eq!(plan.biomes.len(), 1);
-        assert_eq!(plan.biomes[0].radius, 256);
-        assert!(!plan.needs_spawn());
+        assert_eq!(plan.biomes.len(), 2);
+        assert_eq!(
+            plan.biomes.iter().map(|p| p.radius).collect::<Vec<_>>(),
+            [32, 256]
+        );
+        assert!(plan.needs_spawn());
         assert!(plan.predicates.is_empty());
     }
 
@@ -2181,7 +2343,8 @@ mod tests {
             {"type":"structure_near","any_of":["fortress"],"anchor":"origin","radius":192},
             {"type":"structure_near","any_of":["village"],"anchor":{"x":-48,"z":16},"radius":240},
             {"type":"not","condition":{"type":"structure_near","any_of":["village"],"anchor":"origin","radius":32}},
-            {"type":"any","conditions":[{"type":"structure_near","any_of":["village"],"anchor":"origin","radius":32}]},
+            {"type":"any","conditions":[{"type":"structure_near","any_of":["village"],"anchor":"origin","radius":32},
+                {"type":"not","condition":{"type":"structure_near","any_of":["fortress"],"radius":32}}]},
             {"type":"structure_near","any_of":["village"],"anchor":"origin","radius":64,"min_count":0,"max_count":0}
         ]"#).unwrap();
         for name in ["1.7.10", "1.8.9", "1.12.2", "1.16.5", "26.2"] {
@@ -3183,5 +3346,113 @@ mod tests {
                 .err()
                 .expect("CPU 模式应拒绝 GPU 索引");
         assert!(error.to_string().contains("gpu-device"));
+    }
+
+    #[test]
+    fn stage_order_uses_cost_per_rejection_and_reprobes() {
+        use super::{GpuStage, LOW_YIELD_BATCHES, REPROBE_BATCHES, StageQueue};
+        use std::time::Duration;
+        let mut queue = StageQueue::new(vec![
+            GpuStage::new(None, Some(0)),
+            GpuStage::new(None, Some(1)),
+        ]);
+        queue.stages[0]
+            .feedback
+            .observe(100, 1, Duration::from_micros(10), 0.0, false);
+        queue.stages[1]
+            .feedback
+            .observe(100, 80, Duration::from_micros(50), 0.0, false);
+        queue.finish(false);
+        assert_eq!(queue.stages[0].biome, Some(1));
+        let stage = &mut queue.stages[1].feedback;
+        for _ in 0..LOW_YIELD_BATCHES {
+            assert!(stage.active());
+            stage.observe(512, 1, Duration::from_micros(50), 100.0, false);
+        }
+        for _ in 0..REPROBE_BATCHES {
+            assert!(!stage.active());
+        }
+        assert!(stage.active());
+        stage.observe(512, 502, Duration::from_micros(50), 100.0, false);
+        assert!(stage.active());
+        assert_eq!(stage.low_yield, 0);
+        for _ in 0..LOW_YIELD_BATCHES {
+            stage.observe(64, 0, Duration::from_micros(80), 0.0, true);
+        }
+        assert!(
+            stage.active(),
+            "a reusable grid can save CPU work even at full retention"
+        );
+    }
+
+    #[test]
+    fn common_covers_include_parent_counts_heights_and_all_anchors() {
+        let specs = serde_json::from_str(r#"[
+          {"type":"any","conditions":[
+            {"type":"all","conditions":[
+              {"type":"structure_piece_near","structure":"village","any_of":["blacksmith"],"min_count":2,"radius":240},
+              {"type":"biome_near","any_of":["cherry_grove"],"anchor":"origin","radius":32,"y":-9},
+              {"type":"structure_near","any_of":["end_city"],"radius":384},
+              {"type":"structure_near","any_of":["fortress"],"radius":128}]},
+            {"type":"all","conditions":[
+              {"type":"structure_near","any_of":["village"],"min_count":3,"radius":320},
+              {"type":"biome_near","any_of":["cherry_grove"],"anchor":{"x":-7,"z":12},"radius":20,"y":64},
+              {"type":"structure_near","any_of":["end_city"],"radius":448},
+              {"type":"structure_near","any_of":["bastion_remnant"],"radius":160}]}
+          ]},
+          {"type":"biome_near","any_of":["mushroom_fields"],"radius":128},
+          {"type":"spawn_biome","any_of":["plains","forest"]}
+        ]"#).unwrap();
+        let filter = CompiledFilter::compile(Version::default(), specs).unwrap();
+        let plan = GpuPlan::compile(&filter).unwrap();
+        assert_eq!(plan.predicates.len(), 3);
+        assert_eq!(plan.biomes.len(), 3);
+        assert!(plan.has_outer_coarse_stage() && plan.has_pre_spawn_stage());
+        assert!(
+            plan.predicates
+                .iter()
+                .any(|p| p.anchor_kind == super::GPU_ANCHOR_SPAWN
+                    && p.minimum == 1
+                    && p.radius == 320)
+        );
+        assert!(
+            plan.predicates
+                .iter()
+                .any(|p| p.anchor_kind == super::GPU_ANCHOR_NETHER_SPAWN
+                    && p.config_count == 2
+                    && p.radius == 160)
+        );
+        assert!(
+            plan.predicates
+                .iter()
+                .any(|p| p.anchor_kind == GPU_ANCHOR_END_GATEWAY)
+        );
+        assert!(filter.requirements.iter().any(|c| matches!(
+            c,
+            crate::config::CompiledCondition::BiomeNear {
+                y_min: -9,
+                y_max: 64,
+                radius: 39,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn disjunction_with_unconstrained_or_negative_branch_cannot_reject() {
+        for branch in [
+            r#"{"type":"not","condition":{"type":"structure_near","any_of":["village"],"radius":32}}"#,
+            r#"{"type":"structure_near","any_of":["village"],"radius":32,"min_count":0,"max_count":1}"#,
+            r#"{"type":"stronghold_eyes","min_eyes":2}"#,
+        ] {
+            let specs = serde_json::from_str(&format!(
+                r#"[{{"type":"any","conditions":[
+                {{"type":"structure_near","any_of":["village"],"radius":32}}, {branch}]}}]"#
+            ))
+            .unwrap();
+            let filter = CompiledFilter::compile(Version::default(), specs).unwrap();
+            assert!(filter.requirements.is_empty());
+            assert!(GpuPlan::compile(&filter).unwrap().predicates.is_empty());
+        }
     }
 }

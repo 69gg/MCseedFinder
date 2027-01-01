@@ -2,8 +2,10 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::str::FromStr;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
+use clap::CommandFactory;
 use serde::Deserialize;
 
 use crate::accelerator::AcceleratorKind;
@@ -166,9 +168,11 @@ pub struct CompiledFilter {
     pub version: Version,
     pub root: CompiledCondition,
     pub search_root: CompiledCondition,
+    /// Positive implications shared by placement, climate and surface checks.
+    pub requirements: Arc<[CompiledCondition]>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CompiledCondition {
     SpawnBiome {
         targets: Vec<BiomeInfo>,
@@ -209,13 +213,239 @@ pub enum CompiledCondition {
     Not(Box<CompiledCondition>),
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Anchor {
     Origin,
     Spawn,
     NetherSpawn,
     EndGateway,
     Coordinates { x: i32, z: i32 },
+}
+
+// A necessary condition may admit extra seeds. AND concatenates such
+// conditions. OR needs a cover from *every* branch, including negated ones.
+// Keep at most one cover per left-hand requirement rather than expanding DNF.
+impl CompiledCondition {
+    fn requirements(&self, negated: bool, spawn_bound: Option<u32>) -> Vec<Self> {
+        use CompiledCondition::*;
+        let minimum = |min: u64, max: Option<u64>| {
+            if negated {
+                (min == 0).then_some(max).flatten()?.checked_add(1)
+            } else {
+                (min > 0).then_some(min)
+            }
+        };
+        let mut required = Vec::new();
+        match self {
+            Not(child) => return child.requirements(!negated, spawn_bound),
+            All(children) | Any(children) => {
+                let conjunction = matches!(self, All(_)) != negated;
+                let mut branches = children
+                    .iter()
+                    .map(|c| c.requirements(negated, spawn_bound));
+                required = branches.next().unwrap_or_default();
+                for branch in branches {
+                    if conjunction {
+                        for item in branch {
+                            if let SpawnBiome { targets } = &item
+                                && let Some(SpawnBiome { targets: current }) =
+                                    required.iter_mut().find(|c| matches!(c, SpawnBiome { .. }))
+                            {
+                                current.retain(|t| targets.contains(t));
+                            } else if !required.contains(&item) {
+                                required.push(item);
+                            }
+                        }
+                    } else {
+                        required = required
+                            .iter()
+                            .filter_map(|left| {
+                                branch
+                                    .iter()
+                                    .filter_map(|right| left.cover(right, spawn_bound))
+                                    .min_by_key(|(score, _)| *score)
+                                    .map(|(_, cover)| cover)
+                            })
+                            .collect();
+                        if required.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            SpawnBiome { .. } if !negated => required.push(self.clone()),
+            StructurePieceNear {
+                parent,
+                anchor,
+                radius,
+                min_count,
+                max_count,
+                ..
+            } if minimum(*min_count, *max_count).is_some() => {
+                // Several pieces may all belong to the same start.
+                required.push(StructureNear {
+                    dimension: parent.dimension,
+                    targets: vec![parent.clone()],
+                    anchor: *anchor,
+                    radius: *radius,
+                    min_count: 1,
+                    max_count: None,
+                });
+            }
+            StructureNear {
+                min_count,
+                max_count,
+                ..
+            }
+            | BiomeNear {
+                min_count,
+                max_count,
+                ..
+            } => {
+                if let Some(lower) = minimum(*min_count, *max_count) {
+                    let mut leaf = self.clone();
+                    match &mut leaf {
+                        StructureNear {
+                            min_count,
+                            max_count,
+                            ..
+                        }
+                        | BiomeNear {
+                            min_count,
+                            max_count,
+                            ..
+                        } => {
+                            *min_count = lower;
+                            *max_count = None;
+                        }
+                        _ => unreachable!(),
+                    }
+                    required.push(leaf);
+                }
+            }
+            // No placement radius follows from the nearest portal's eyes.
+            _ => {}
+        }
+        required
+    }
+
+    fn cover(&self, other: &Self, spawn_bound: Option<u32>) -> Option<((usize, u32), Self)> {
+        use CompiledCondition::*;
+        fn union<T: Clone + Eq>(a: &[T], b: &[T]) -> Vec<T> {
+            a.iter()
+                .chain(b.iter().filter(|t| !a.contains(t)))
+                .cloned()
+                .collect()
+        }
+        match (self, other) {
+            (SpawnBiome { targets: a }, SpawnBiome { targets: b }) => {
+                let targets = union(a, b);
+                Some(((targets.len(), 0), SpawnBiome { targets }))
+            }
+            (
+                StructureNear {
+                    dimension,
+                    targets: a,
+                    anchor,
+                    radius,
+                    min_count,
+                    ..
+                },
+                StructureNear {
+                    dimension: d,
+                    targets: b,
+                    anchor: center,
+                    radius: r,
+                    min_count: n,
+                    ..
+                },
+            ) if dimension == d => {
+                let targets = union(a, b);
+                let (anchor, radius) = covering_disk(*anchor, *radius, *center, *r, spawn_bound)?;
+                Some((
+                    (targets.len(), radius),
+                    StructureNear {
+                        dimension: *dimension,
+                        targets,
+                        anchor,
+                        radius,
+                        min_count: *min_count.min(n),
+                        max_count: None,
+                    },
+                ))
+            }
+            (
+                BiomeNear {
+                    dimension,
+                    targets: a,
+                    anchor,
+                    radius,
+                    y_min,
+                    y_max,
+                    ..
+                },
+                BiomeNear {
+                    dimension: d,
+                    targets: b,
+                    anchor: center,
+                    radius: r,
+                    y_min: lo,
+                    y_max: hi,
+                    ..
+                },
+            ) if dimension == d => {
+                let targets = union(a, b);
+                let (anchor, radius) = covering_disk(*anchor, *radius, *center, *r, spawn_bound)?;
+                Some((
+                    (targets.len(), radius),
+                    BiomeNear {
+                        dimension: *dimension,
+                        targets,
+                        anchor,
+                        radius,
+                        y_min: *y_min.min(lo),
+                        y_max: *y_max.max(hi),
+                        min_count: 1,
+                        max_count: None,
+                    },
+                ))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn covering_disk(
+    a: Anchor,
+    r: u32,
+    b: Anchor,
+    s: u32,
+    spawn_bound: Option<u32>,
+) -> Option<(Anchor, u32)> {
+    if a == b {
+        return Some((a, r.max(s)));
+    }
+    // Mixed anchors can share a world-origin envelope only when the
+    // version supplies a bound. Projecting to the Nether rounds each axis.
+    let fixed = |anchor, radius: u32| match anchor {
+        Anchor::Origin => Some((0, 0, radius)),
+        Anchor::Coordinates { x, z } => Some((x, z, radius)),
+        Anchor::Spawn => Some((0, 0, radius.checked_add(spawn_bound?)?)),
+        Anchor::NetherSpawn => Some((0, 0, radius.checked_add(spawn_bound?.div_ceil(8) + 2)?)),
+        Anchor::EndGateway => None,
+    };
+    let (ax, az, r) = fixed(a, r)?;
+    let (bx, bz, s) = fixed(b, s)?;
+    // All coordinates are within +/- MAX_RADIUS. Round the distance up,
+    // including both center rounding and quart cells at disk boundaries.
+    let (x, z) = ((ax + bx) / 2, (az + bz) / 2);
+    let extent = |cx: i32, cz: i32, radius: u32| {
+        let d2 = u64::from(x.abs_diff(cx)).pow(2) + u64::from(z.abs_diff(cz)).pow(2);
+        let floor = d2.isqrt();
+        radius + (floor + u64::from(floor * floor < d2)) as u32
+    };
+    let radius = extent(ax, az, r).max(extent(bx, bz, s));
+    (radius <= MAX_RADIUS).then_some((Anchor::Coordinates { x, z }, radius))
 }
 
 impl Anchor {
@@ -253,23 +483,27 @@ pub fn load_file(path: Option<&Path>) -> Result<FileConfig> {
 
 impl CompiledFilter {
     pub fn compile(version: Version, specifications: Vec<ConditionSpec>) -> Result<Self> {
-        let mut conditions = specifications
+        let conditions = specifications
             .into_iter()
             .map(|spec| compile_condition(version, spec))
             .collect::<Result<Vec<_>>>()?;
-        sort_for_report(&mut conditions);
         let root = CompiledCondition::All(conditions);
-        // The report tree retains Phase 1's stable display order, including
-        // nested groups. Only the short-circuit path can flatten conjunctions.
+        // Keep the entire declaration tree intact, even inside any/not.
+        // Only the disposable validation tree may be flattened or reordered.
         let costs = SearchCosts {
+            version,
             gateway_margin: native::end_gateway_gpu_margin(version)?,
             legacy_village: version.legacy_village,
         };
         let search_root = costs.search_order(root.clone());
+        let requirements = root
+            .requirements(false, native::spawn_origin_radius(version)?)
+            .into();
         Ok(Self {
             version,
             root,
             search_root,
+            requirements,
         })
     }
 }
@@ -297,6 +531,30 @@ pub fn conditions_from_flags(
     }
     for specification in stronghold_eyes {
         conditions.push(parse_stronghold_eyes(specification)?);
+    }
+    // FilterArgs groups repeatable flags by type. Recover interleaved positions
+    // with the same clap schema (including aliases and --arg=value). Repeated
+    // --spawn-biome flags describe one disjunction at the first occurrence.
+    let groups = [
+        ("spawn_biome", usize::from(!spawn_biomes.is_empty())),
+        ("biome_near", biome_near.len()),
+        ("structure_near", structure_near.len()),
+        ("piece_near", piece_near.len()),
+        ("stronghold_eyes", stronghold_eyes.len()),
+    ];
+    if groups.iter().filter(|(_, n)| *n > 0).count() > 1
+        && let Ok(matches) = crate::cli::Cli::command().try_get_matches()
+        && let Some(("find" | "check", args)) = matches.subcommand()
+    {
+        let positions: Vec<_> = groups
+            .into_iter()
+            .flat_map(|(id, n)| args.indices_of(id).into_iter().flatten().take(n))
+            .collect();
+        if positions.len() == conditions.len() {
+            let mut indexed: Vec<_> = positions.into_iter().zip(conditions).collect();
+            indexed.sort_unstable_by_key(|(position, _)| *position);
+            return Ok(indexed.into_iter().map(|(_, spec)| spec).collect());
+        }
     }
     Ok(conditions)
 }
@@ -579,11 +837,10 @@ fn compile_condition(version: Version, specification: ConditionSpec) -> Result<C
                     )
                 );
             }
-            let mut compiled = conditions
+            let compiled = conditions
                 .into_iter()
                 .map(|spec| compile_condition(version, spec))
                 .collect::<Result<Vec<_>>>()?;
-            sort_for_report(&mut compiled);
             Ok(CompiledCondition::All(compiled))
         }
         ConditionSpec::Any { conditions } => {
@@ -596,11 +853,10 @@ fn compile_condition(version: Version, specification: ConditionSpec) -> Result<C
                     )
                 );
             }
-            let mut compiled = conditions
+            let compiled = conditions
                 .into_iter()
                 .map(|spec| compile_condition(version, spec))
                 .collect::<Result<Vec<_>>>()?;
-            sort_for_report(&mut compiled);
             Ok(CompiledCondition::Any(compiled))
         }
         ConditionSpec::Not { condition } => Ok(CompiledCondition::Not(Box::new(
@@ -929,36 +1185,6 @@ fn resolve_eye_range(
     Ok((minimum, maximum))
 }
 
-fn sort_for_report(conditions: &mut [CompiledCondition]) {
-    conditions.sort_by_key(report_order);
-}
-
-fn report_order(condition: &CompiledCondition) -> u8 {
-    match condition {
-        CompiledCondition::SpawnBiome { .. } => 1,
-        CompiledCondition::StructureNear { targets, .. } => {
-            if targets.iter().any(|target| target.name == "stronghold") {
-                4
-            } else {
-                2
-            }
-        }
-        CompiledCondition::StructurePieceNear { parent, .. } => {
-            if parent.name == "stronghold" {
-                5
-            } else {
-                4
-            }
-        }
-        CompiledCondition::StrongholdEyes { .. } => 5,
-        CompiledCondition::BiomeNear { .. } => 3,
-        CompiledCondition::All(children) | CompiledCondition::Any(children) => {
-            children.iter().map(report_order).min().unwrap_or(1)
-        }
-        CompiledCondition::Not(child) => report_order(child),
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum SearchCost {
     FixedStructure,
@@ -973,7 +1199,26 @@ enum SearchCost {
     BiomeScan,
 }
 
+// A cold-start hint only. Map the open-ended climate box to a bounded
+// volume around zero, with the native fixed-point climate unit as scale.
+// This estimate is never used as an acceptance test.
+pub(crate) fn climate_cost(bounds: &native::GpuBiomeBounds, radius: u32) -> u64 {
+    // Estimate overlap with the nominal [-1, 1] interval on each axis.
+    // Outlying boxes still reach the native kernel with unmodified bounds.
+    const CLIMATE_UNIT: f64 = 10_000.0;
+    let cdf = |value: i32| (0.5 + f64::from(value) / (2.0 * CLIMATE_UNIT)).clamp(0.0, 1.0);
+    let retained: f64 = bounds
+        .min_p
+        .iter()
+        .zip(bounds.max_p)
+        .map(|(&lo, hi)| cdf(hi) - cdf(lo))
+        .product();
+    let side = f64::from(radius) + 1.0;
+    (side * side / (1.0 - retained).max(f64::EPSILON)).ceil() as u64
+}
+
 struct SearchCosts {
+    version: Version,
     gateway_margin: Option<u32>,
     legacy_village: bool,
 }
@@ -990,13 +1235,32 @@ impl SearchCosts {
                         other => required.push(other),
                     }
                 }
-                required.sort_by_key(|child| self.search_cost(child));
+                required.sort_by_cached_key(|child| {
+                    let cost = self.search_cost(child);
+                    let climate = match child {
+                        CompiledCondition::BiomeNear {
+                            targets,
+                            radius,
+                            dimension: Dimension::Overworld,
+                            ..
+                        } if self.version.gpu_spawn => {
+                            native::gpu_biome_bounds(self.version, targets)
+                                .map_or(u64::MAX, |bounds| climate_cost(&bounds, *radius))
+                        }
+                        _ => 0,
+                    };
+                    (cost, climate)
+                });
                 All(required)
             }
-            Any(children) => Any(children
-                .into_iter()
-                .map(|child| self.search_order(child))
-                .collect()),
+            Any(children) => {
+                let mut branches: Vec<_> = children
+                    .into_iter()
+                    .map(|child| self.search_order(child))
+                    .collect();
+                branches.sort_by_key(|child| self.search_cost(child));
+                Any(branches)
+            }
             Not(child) => Not(Box::new(self.search_order(*child))),
             leaf => leaf,
         }
@@ -1195,6 +1459,7 @@ mod tests {
             display.as_slice(),
             [
                 SpawnBiome { .. },
+                BiomeNear { .. },
                 StructureNear {
                     anchor: Anchor::Spawn,
                     ..
@@ -1207,7 +1472,6 @@ mod tests {
                     anchor: Anchor::EndGateway,
                     ..
                 },
-                BiomeNear { .. },
                 StructurePieceNear { radius: 512, .. },
                 StructurePieceNear { radius: 256, .. },
                 StrongholdEyes { .. },
@@ -1387,5 +1651,51 @@ mod tests {
             CompiledFilter::compile(Version::resolve(&file.version).unwrap(), file.conditions)
                 .expect("示例条件应可编译");
         }
+    }
+
+    #[test]
+    fn common_disks_require_proven_anchor_bounds() {
+        use super::{MAX_RADIUS, covering_disk};
+        let fixed = Anchor::Coordinates { x: -3, z: 9 };
+        assert_eq!(covering_disk(Anchor::Spawn, 12, fixed, 8, None), None);
+        assert_eq!(
+            covering_disk(Anchor::EndGateway, 12, fixed, 8, Some(80)),
+            None
+        );
+        assert_eq!(
+            covering_disk(Anchor::NetherSpawn, 3, Anchor::Origin, 1, Some(81)),
+            Some((Anchor::Coordinates { x: 0, z: 0 }, 16))
+        );
+        assert!(covering_disk(Anchor::Spawn, MAX_RADIUS, fixed, 8, Some(80)).is_none());
+        for a in -4i32..5 {
+            for b in -4i32..5 {
+                let other = Anchor::Coordinates { x: a, z: b };
+                let (Anchor::Coordinates { x, z }, radius) =
+                    covering_disk(fixed, 7, other, 9, None).unwrap()
+                else {
+                    panic!()
+                };
+                for (cx, cz, r) in [(-3, 9, 7), (a, b, 9)] {
+                    assert!(x.abs_diff(cx).pow(2) + z.abs_diff(cz).pow(2) <= (radius - r).pow(2));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn de_morgan_preserves_only_necessary_positive_counts() {
+        let specs = serde_json::from_str(
+            r#"[{"type":"not","condition":{"type":"any","conditions":[
+            {"type":"structure_near","any_of":["village"],"radius":256,"min_count":0,"max_count":2},
+            {"type":"structure_near","any_of":["village"],"radius":64,"min_count":1,"max_count":5},
+            {"type":"not","condition":{"type":"spawn_biome","any_of":["plains","forest"]}}
+        ]}},{"type":"spawn_biome","any_of":["forest","desert"]}]"#,
+        )
+        .unwrap();
+        let filter = CompiledFilter::compile(Version::default(), specs).unwrap();
+        assert!(matches!(&*filter.requirements, [
+            CompiledCondition::StructureNear {min_count:3,max_count:None, ..},
+            CompiledCondition::SpawnBiome {targets}
+        ] if targets.len()==1 && targets[0].name=="forest"));
     }
 }

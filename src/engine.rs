@@ -8,7 +8,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 
-use crate::accelerator::{AcceleratorInfo, AcceleratorKind, CaveGrids, GpuPlan, SearchAccelerator};
+use crate::accelerator::{
+    AcceleratorInfo, AcceleratorKind, CaveGrids, GpuPlan, SearchAccelerator, StageFeedback,
+};
 use crate::config::{Anchor, CompiledCondition, CompiledFilter};
 use crate::domain::{Dimension, Position, SpawnInfo, project_to_nether};
 use crate::i18n::{is_zh, tr};
@@ -309,7 +311,252 @@ impl GpuStageTimings {
     }
 }
 
+// Stable slot numbers belong to edges of the search tree, never to their
+// current position. Each worker writes a private batch of counters.
+const SAMPLE_INTERVAL: u64 = 128;
+const MIN_OBSERVATIONS: u64 = 16;
+
+#[derive(Clone, Copy, Default)]
+struct Observations {
+    evals: u64,
+    rejects: u64,
+    samples: u64,
+    elapsed_ns: u64,
+    phase: u64,
+}
+
+impl Observations {
+    #[inline]
+    fn sampling(&self) -> bool {
+        (self.phase + self.evals).is_multiple_of(SAMPLE_INTERVAL)
+    }
+
+    #[inline]
+    fn record(&mut self, matched: bool, timer: Option<Instant>) {
+        self.evals += 1;
+        self.rejects += u64::from(!matched);
+        if let Some(start) = timer {
+            self.elapsed_ns += start.elapsed().as_nanos() as u64;
+            self.samples += 1;
+        }
+    }
+
+    // Preserve the sampling phase across small batches and sparse tails.
+    fn drain(batch: &mut [Self]) -> Vec<Self> {
+        batch
+            .iter_mut()
+            .map(|s| {
+                let local = std::mem::take(s);
+                s.phase = (local.phase + local.evals) % SAMPLE_INTERVAL;
+                local
+            })
+            .collect()
+    }
+
+    fn merge(&mut self, batch: Self) {
+        self.evals += batch.evals;
+        self.rejects += batch.rejects;
+        self.samples += batch.samples;
+        self.elapsed_ns += batch.elapsed_ns;
+    }
+
+    fn score(self) -> f64 {
+        let average = self.elapsed_ns as f64 / self.samples.max(1) as f64;
+        // Beta(1, 1) keeps an all-pass sample finite.
+        average * (self.evals + 2) as f64 / (self.rejects + 1) as f64
+    }
+}
+
+#[derive(Clone, Default)]
+struct ValidationOrder {
+    index: usize,
+    slot: usize,
+    children: Vec<Self>,
+}
+
+impl ValidationOrder {
+    fn build(condition: &CompiledCondition, slots: &mut usize) -> Self {
+        use CompiledCondition::*;
+        let children = match condition {
+            All(children) | Any(children) => children.as_slice(),
+            Not(child) => std::slice::from_ref(child.as_ref()),
+            _ => return Self::default(),
+        };
+        let adaptive = matches!(condition, All(_)) && children.len() > 1;
+        let children = children
+            .iter()
+            .enumerate()
+            .map(|(index, child)| {
+                let slot = *slots;
+                *slots += usize::from(adaptive);
+                Self {
+                    index,
+                    slot,
+                    ..Self::build(child, slots)
+                }
+            })
+            .collect();
+        Self {
+            children,
+            ..Self::default()
+        }
+    }
+
+    fn matches(
+        &self,
+        condition: &CompiledCondition,
+        eval: &mut Evaluation<'_>,
+        stats: &mut [Observations],
+    ) -> Result<bool> {
+        use CompiledCondition::*;
+        match condition {
+            All(children) if children.len() > 1 => {
+                for step in &self.children {
+                    let child = &children[step.index];
+                    let slot = step.slot;
+                    let timer = if stats[slot].sampling() {
+                        // Charge a shared spawn once per seed, outside the
+                        // sampled marginal cost of an individual query.
+                        if matches!(
+                            child,
+                            StructureNear {
+                                anchor: Anchor::Spawn | Anchor::NetherSpawn,
+                                ..
+                            } | StructurePieceNear {
+                                anchor: Anchor::Spawn | Anchor::NetherSpawn,
+                                ..
+                            } | StrongholdEyes {
+                                anchor: Anchor::Spawn | Anchor::NetherSpawn,
+                                ..
+                            } | BiomeNear {
+                                anchor: Anchor::Spawn | Anchor::NetherSpawn,
+                                ..
+                            }
+                        ) {
+                            eval.native.spawn_anchor(None)?;
+                        }
+                        Some(Instant::now())
+                    } else {
+                        None
+                    };
+                    let matched = step.matches(child, eval, stats)?;
+                    stats[slot].record(matched, timer);
+                    if !matched {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            All(children) | Any(children) => {
+                let all = matches!(condition, All(_));
+                for step in &self.children {
+                    if step.matches(&children[step.index], eval, stats)? != all {
+                        return Ok(!all);
+                    }
+                }
+                Ok(all)
+            }
+            Not(child) => Ok(!self.children[0].matches(child, eval, stats)?),
+            _ => Ok(eval.evaluate(condition, false)?.matched),
+        }
+    }
+
+    fn reorder(&mut self, condition: &CompiledCondition, stats: &[Observations], progress: bool) {
+        use CompiledCondition::*;
+        let children = match condition {
+            All(children) | Any(children) => children.as_slice(),
+            Not(child) => std::slice::from_ref(child.as_ref()),
+            _ => return,
+        };
+        for step in &mut self.children {
+            step.reorder(&children[step.index], stats, progress);
+        }
+        if !matches!(condition, All(_)) || children.len() < 2 {
+            return;
+        }
+        // Keep fixed-anchor starts before spawn and preserve the viable
+        // village -> gateway / selective eyes -> layout short circuit.
+        let protected = children
+            .iter()
+            .any(|c| matches!(c, StructurePieceNear {parent, ..} if parent.name == "village"))
+            && children.iter().any(|c| matches!(c, StructureNear {targets,..} if targets.iter().any(|t| t.name == "village"))
+                || matches!(c, StrongholdEyes {min_eyes, max_eyes,..} if *min_eyes > 1 || *max_eyes == 0));
+        let group = |step: &ValidationOrder| match &children[step.index] {
+            StructureNear {
+                anchor: Anchor::Origin | Anchor::Coordinates { .. },
+                ..
+            } => 0,
+            SpawnBiome { .. } => 1,
+            StructureNear { targets, .. }
+                if protected && targets.iter().any(|t| t.name == "village") =>
+            {
+                2
+            }
+            StrongholdEyes {
+                min_eyes, max_eyes, ..
+            } if protected && (*min_eyes > 1 || *max_eyes == 0) => 3,
+            StructurePieceNear { parent, .. } if parent.name == "village" && protected => 4,
+            _ => 5,
+        };
+        let ready = |step: &ValidationOrder| stats[step.slot].evals >= MIN_OBSERVATIONS;
+        for group in self
+            .children
+            .chunk_by_mut(|a, b| group(a) == group(b) && ready(a) && ready(b))
+        {
+            if group.len() < 2 {
+                continue;
+            }
+            let first = group[0].slot;
+            group.sort_by(|a, b| stats[a.slot].score().total_cmp(&stats[b.slot].score()));
+            if progress && group[0].slot != first {
+                eprintln!(
+                    "{} {:?}",
+                    tr("CPU validation order (slots)", "CPU 复核顺序（条件编号）"),
+                    group.iter().map(|s| s.slot).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+}
+
+struct ValidationFeedback<'a> {
+    root: &'a CompiledCondition,
+    order: Arc<ValidationOrder>,
+    stats: Vec<Observations>,
+    progress: bool,
+}
+
+impl<'a> ValidationFeedback<'a> {
+    fn new(root: &'a CompiledCondition, progress: bool) -> Self {
+        let mut slots = 0;
+        let order = Arc::new(ValidationOrder::build(root, &mut slots));
+        Self {
+            root,
+            order,
+            stats: vec![Observations::default(); slots],
+            progress,
+        }
+    }
+
+    fn finish_batch(&mut self) {
+        if self.stats.is_empty() {
+            return;
+        }
+        Arc::make_mut(&mut self.order).reorder(self.root, &self.stats, self.progress);
+        // Age a long history so later changes in selectivity can be learned.
+        for stat in &mut self.stats {
+            if stat.evals >= (SAMPLE_INTERVAL * SAMPLE_INTERVAL) && stat.samples > 1 {
+                stat.evals /= 2;
+                stat.rejects /= 2;
+                stat.elapsed_ns /= 2;
+                stat.samples /= 2;
+            }
+        }
+    }
+}
+
 struct WorkItem {
+    order: Arc<ValidationOrder>,
     start: u128,
     shards: Shards,
     result_limit: usize,
@@ -415,7 +662,7 @@ enum SpawnPreparation {
 enum WorkerCommand {
     Search(Arc<WorkItem>),
     PrepareSpawn(Arc<CandidateJob>, Vec<PreparedCandidate>),
-    Evaluate(Arc<CandidateJob>, usize),
+    Evaluate(Arc<CandidateJob>, usize, Arc<ValidationOrder>),
 }
 
 struct IndexedReport {
@@ -424,12 +671,14 @@ struct IndexedReport {
 }
 
 struct WorkResult {
+    stats: Vec<Observations>,
     reports: Vec<IndexedReport>,
     checked: u128,
 }
 
 #[derive(Default)]
 struct GpuSpawnPipelineBatch {
+    skip_coarse: bool,
     grids: Option<CaveGrids>,
     end: u128,
     active_workers: usize,
@@ -508,14 +757,30 @@ fn plan_validation(filter: &mut CompiledFilter) {
     if filter.version.legacy_village {
         return;
     }
-    let CompiledCondition::All(required) = &mut filter.search_root else {
-        return;
+    plan_conjunctions(&mut filter.search_root, filter.version.gpu_stronghold);
+}
+
+fn plan_conjunctions(condition: &mut CompiledCondition, gpu_stronghold: bool) {
+    use CompiledCondition::*;
+    let all = matches!(condition, All(_));
+    let required = match condition {
+        All(children) | Any(children) => {
+            for child in children.iter_mut() {
+                plan_conjunctions(child, gpu_stronghold);
+            }
+            children
+        }
+        Not(child) => return plan_conjunctions(child, gpu_stronghold),
+        _ => return,
     };
+    if !all {
+        return;
+    }
     let eyes = required.iter().position(|condition| {
         matches!(
             condition,
             CompiledCondition::StrongholdEyes { min_eyes, max_eyes, .. }
-                if filter.version.gpu_stronghold && (*min_eyes > 1 || *max_eyes == 0)
+                if gpu_stronghold && (*min_eyes > 1 || *max_eyes == 0)
         )
     });
     let Some((village, viable)) = required[..eyes.unwrap_or(required.len())]
@@ -564,16 +829,16 @@ fn plan_validation(filter: &mut CompiledFilter) {
     }
 }
 
-// Only a direct conjunct can reject a seed on its own. Nested mandatory
-// conjunctions have already been flattened in the search tree.
+// The same implication analysis guards the exact surface check and
+// the GPU climate mask. Never test just one disjunct here.
 fn required_spawn_biomes(filter: &CompiledFilter) -> Option<&[native::BiomeInfo]> {
-    let CompiledCondition::All(required) = &filter.search_root else {
-        return None;
-    };
-    required.iter().find_map(|condition| match condition {
-        CompiledCondition::SpawnBiome { targets } => Some(targets.as_slice()),
-        _ => None,
-    })
+    filter
+        .requirements
+        .iter()
+        .find_map(|condition| match condition {
+            CompiledCondition::SpawnBiome { targets } => Some(targets.as_slice()),
+            _ => None,
+        })
 }
 
 pub fn search(
@@ -603,7 +868,10 @@ pub fn search(
             )
         }));
     }
-    let early_biomes = required_spawn_biomes(&filter).filter(|_| accelerator.has_biome_filter());
+    let early_biomes = accelerator
+        .has_biome_filter()
+        .then(|| required_spawn_biomes(&filter))
+        .flatten();
     let cpu_prefilter = if accelerator.is_gpu() {
         accelerator.layer_spawn_plan().cloned()
     } else {
@@ -615,6 +883,8 @@ pub fn search(
         usize::try_from(candidate_count).unwrap_or(settings.threads),
     );
 
+    let mut feedback = ValidationFeedback::new(&filter.search_root, settings.progress);
+    let slots = feedback.stats.len();
     std::thread::scope(|scope| -> Result<SearchOutcome> {
         let mut task_senders = Vec::with_capacity(worker_count);
         let mut reply_receivers = Vec::with_capacity(worker_count);
@@ -640,6 +910,7 @@ pub fn search(
                     if reply_sender.send(WorkerReply::Ready(Ok(()))).is_err() {
                         return;
                     }
+                    let mut stats = vec![Observations::default(); slots];
                     while let Ok(command) = task_receiver.recv() {
                         let reply = match command {
                             WorkerCommand::Search(work) => {
@@ -649,6 +920,7 @@ pub fn search(
                                     &filter,
                                     cpu_prefilter,
                                     &mut native,
+                                    &mut stats,
                                 ))
                             }
                             WorkerCommand::PrepareSpawn(job, buffer) => {
@@ -661,9 +933,16 @@ pub fn search(
                                     fixed,
                                 ))
                             }
-                            WorkerCommand::Evaluate(job, result_limit) => WorkerReply::Complete(
-                                evaluate_prepared_range(&job, result_limit, &filter, &mut native),
-                            ),
+                            WorkerCommand::Evaluate(job, result_limit, order) => {
+                                WorkerReply::Complete(evaluate_prepared_range(
+                                    &job,
+                                    result_limit,
+                                    &filter,
+                                    &mut native,
+                                    &order,
+                                    &mut stats,
+                                ))
+                            }
                         };
                         if reply_sender.send(reply).is_err() {
                             break;
@@ -708,7 +987,7 @@ pub fn search(
                     &task_senders,
                     &reply_receivers,
                     candidate_count,
-                    worker_count,
+                    &mut feedback,
                     started,
                 );
             }
@@ -726,6 +1005,7 @@ pub fn search(
                 let remaining = settings.result_limit(reports.len());
 
                 let work = Arc::new(WorkItem {
+                    order: Arc::clone(&feedback.order),
                     start: cursor,
                     shards: Shards::new(batch_length as usize, active_workers),
                     result_limit: remaining,
@@ -742,8 +1022,13 @@ pub fn search(
                         })?;
                 }
 
-                checked +=
-                    collect_reports(&reply_receivers[..active_workers], &mut reports, remaining)?;
+                drop(work);
+                checked += collect_reports(
+                    &reply_receivers[..active_workers],
+                    &mut reports,
+                    remaining,
+                    &mut feedback,
+                )?;
                 cursor = batch_end;
                 if settings.probe_finished(started) {
                     break;
@@ -804,6 +1089,7 @@ fn collect_reports(
     receivers: &[mpsc::Receiver<WorkerReply>],
     reports: &mut Vec<SeedReport>,
     remaining: usize,
+    feedback: &mut ValidationFeedback<'_>,
 ) -> Result<u128> {
     let mut batch = Vec::new();
     let mut checked = 0;
@@ -825,9 +1111,13 @@ fn collect_reports(
             );
         };
         let result = result?;
+        for (total, local) in feedback.stats.iter_mut().zip(result.stats) {
+            total.merge(local);
+        }
         checked += result.checked;
         batch.extend(result.reports);
     }
+    feedback.finish_batch();
     batch.sort_unstable_by_key(|report| report.index);
     reports.extend(
         batch
@@ -840,6 +1130,9 @@ fn collect_reports(
 
 #[derive(Default)]
 struct GpuBuffers {
+    coarse: StageFeedback,
+    progress: bool,
+    validation_ns: f64,
     input: Vec<GpuCandidate>,
     mask: Vec<u8>,
     state_indices: Vec<u32>,
@@ -937,11 +1230,33 @@ impl GpuBuffers {
         accelerator: &mut SearchAccelerator,
         batch: &mut GpuSpawnPipelineBatch,
     ) -> Result<()> {
-        if accelerator.has_outer_coarse_stage() || accelerator.has_spawn_climate() {
+        if !batch.skip_coarse
+            && (accelerator.has_outer_coarse_stage() || accelerator.has_spawn_climate())
+        {
             self.estimate(accelerator, batch, false)?;
+            // Outer and inner masks share cached slots. Measure the chain
+            // as a unit and never pair an inner scan with stale outer slots.
+            let input = batch.outer_coarse_candidates.max(batch.coarse_candidates) as usize;
+            if input > 0 {
+                let elapsed = batch.timings.spawn_outer_estimation
+                    + batch.timings.spawn_estimation
+                    + batch.timings.outer_coarse_filter
+                    + batch.timings.coarse_filter;
+                self.coarse.observe(
+                    input,
+                    input - batch.candidates.len(),
+                    elapsed,
+                    self.validation_ns,
+                    false,
+                );
+                if self.progress {
+                    self.coarse
+                        .log_pause(|| tr("spawn envelopes", "出生点包络").to_owned());
+                }
+            }
         } else if accelerator.has_gpu_spawn_estimator() {
-            // A biome-only plan needs no outer placement mask. Run both
-            // searches together and refine the exact surface before scanning.
+            // Without the masks, run the full estimator in one launch.
+            // The surface refinement and exact validation are unchanged.
             let started = Instant::now();
             self.load(&batch.candidates, SpawnPreparation::None)?;
             let estimates = accelerator.estimate_spawns(&self.input)?;
@@ -959,15 +1274,55 @@ impl GpuBuffers {
         Ok(())
     }
 
+    fn run_stages(
+        &mut self,
+        accelerator: &mut SearchAccelerator,
+        batch: &mut GpuSpawnPipelineBatch,
+        preparation: SpawnPreparation,
+    ) -> Result<()> {
+        let early = accelerator.needs_spawn() && matches!(preparation, SpawnPreparation::None);
+        let (primary, plan, queue) = accelerator.stages(early)?;
+        for stage in queue.stages() {
+            if batch.candidates.is_empty() {
+                break;
+            }
+            if !stage.feedback.active() {
+                continue;
+            }
+            let started = Instant::now();
+            self.load(&batch.candidates, preparation)?;
+            let had_grid = batch.grids.is_some();
+            stage.filter(primary, plan, &self.input, &mut self.mask, &mut batch.grids)?;
+            // Bind each candidate to the exporting pass's slot, before any
+            // further compaction or reordering by the parallel workers.
+            if !had_grid && batch.grids.is_some() {
+                for (slot, candidate) in batch.candidates.iter_mut().enumerate() {
+                    candidate.grid_slot = slot;
+                }
+            }
+            self.retain(&mut batch.candidates);
+            stage.feedback.observe(
+                self.input.len(),
+                self.input.len() - batch.candidates.len(),
+                started.elapsed(),
+                self.validation_ns,
+                !had_grid && batch.grids.is_some(),
+            );
+            if self.progress {
+                stage.feedback.log_pause(|| stage.label());
+            }
+        }
+        queue.finish(self.progress);
+        Ok(())
+    }
+
     fn pre_filter(
         &mut self,
         accelerator: &mut SearchAccelerator,
         batch: &mut GpuSpawnPipelineBatch,
     ) -> Result<()> {
         let start = Instant::now();
-        self.load(&batch.candidates, SpawnPreparation::None)?;
-        batch.grids = accelerator.filter_pre_spawn(&self.input, &mut self.mask)?;
-        self.retain(&mut batch.candidates);
+        self.run_stages(accelerator, batch, SpawnPreparation::None)?;
         if !accelerator.needs_spawn() && accelerator.has_biome_filter() {
             batch.timings.exact_filter += start.elapsed();
             return Ok(());
@@ -1010,7 +1365,8 @@ impl GpuBuffers {
         if accelerator.needs_spawn() && accelerator.has_pre_spawn_stage() {
             self.pre_filter(accelerator, &mut batch)?;
         }
-        if accelerator.has_outer_coarse_stage() {
+        batch.skip_coarse = !self.coarse.active();
+        if !batch.skip_coarse && accelerator.has_outer_coarse_stage() {
             self.estimate(accelerator, &mut batch, true)?;
         }
         Ok(batch)
@@ -1083,15 +1439,20 @@ fn search_gpu_pipeline(
     task_senders: &[mpsc::Sender<WorkerCommand>],
     reply_receivers: &[mpsc::Receiver<WorkerReply>],
     candidate_count: u128,
-    worker_count: usize,
+    feedback: &mut ValidationFeedback<'_>,
     started: Instant,
 ) -> Result<SearchOutcome> {
+    accelerator.begin_search();
+    let worker_count = task_senders.len();
     let mut workers = GpuWorkers {
         tasks: task_senders,
         replies: reply_receivers,
         buffers: (0..worker_count).map(|_| Vec::new()).collect(),
     };
-    let mut buffers = GpuBuffers::default();
+    let mut buffers = GpuBuffers {
+        progress: settings.progress,
+        ..Default::default()
+    };
     let layer_coarse = accelerator.layer_spawn_plan().is_some();
     let separate_surface = accelerator.needs_spawn() && !accelerator.refine_during_validation();
     // A full spawn search and CPU validation are independent across seeds.
@@ -1159,16 +1520,7 @@ fn search_gpu_pipeline(
             current.timings.spawn_refinement += start.elapsed();
 
             let start = Instant::now();
-            buffers.load(&current.candidates, SpawnPreparation::Exact)?;
-            current.grids = accelerator.filter(&buffers.input, &mut buffers.mask)?;
-            // Parallel spawn workers return groups in completion order.
-            // Bind the grid before compaction and sorting by search index.
-            if current.grids.is_some() {
-                for (slot, candidate) in current.candidates.iter_mut().enumerate() {
-                    candidate.grid_slot = slot;
-                }
-            }
-            buffers.retain(&mut current.candidates);
+            buffers.run_stages(accelerator, &mut current, SpawnPreparation::Exact)?;
             current.timings.exact_filter += start.elapsed();
         }
 
@@ -1185,7 +1537,11 @@ fn search_gpu_pipeline(
         let validation = Arc::new(validation);
         for sender in task_senders.iter().take(current.active_workers) {
             sender
-                .send(WorkerCommand::Evaluate(Arc::clone(&validation), remaining))
+                .send(WorkerCommand::Evaluate(
+                    Arc::clone(&validation),
+                    remaining,
+                    Arc::clone(&feedback.order),
+                ))
                 .context(tr(
                     "failed to dispatch exact validation",
                     "无法派发精确复核任务",
@@ -1199,8 +1555,13 @@ fn search_gpu_pipeline(
             &reply_receivers[..current.active_workers],
             &mut reports,
             remaining,
+            feedback,
         )?;
         current.timings.cpu_validation += validation_started.elapsed();
+        if survivor_count > 0 {
+            buffers.validation_ns =
+                current.timings.cpu_validation.as_nanos() as f64 / survivor_count as f64;
+        }
         spare = recycle_candidates(validation);
 
         // Every stage counts a subset of the search domain (at most 2^64).
@@ -1290,6 +1651,7 @@ fn search_index_range(
     filter: &CompiledFilter,
     prefilter: Option<&GpuPlan>,
     native: &mut NativeContext,
+    stats: &mut [Observations],
 ) -> Result<WorkResult> {
     let mut reports = Vec::new();
     let mut checked = 0_u128;
@@ -1327,7 +1689,9 @@ fn search_index_range(
         }
         let mut evaluation = Evaluation::new(native);
         evaluation.keep_scan_hits = work.result_limit > 0;
-        let matched = evaluation.evaluate(&filter.search_root, false)?.matched;
+        let matched = work
+            .order
+            .matches(&filter.search_root, &mut evaluation, stats)?;
         if matched && work.result_limit > 0 {
             reports.push(IndexedReport {
                 index,
@@ -1338,7 +1702,11 @@ fn search_index_range(
             }
         }
     }
-    Ok(WorkResult { reports, checked })
+    Ok(WorkResult {
+        reports,
+        checked,
+        stats: Observations::drain(stats),
+    })
 }
 
 fn prepare_spawn_job(
@@ -1384,6 +1752,8 @@ fn evaluate_prepared_range(
     result_limit: usize,
     filter: &CompiledFilter,
     native: &mut NativeContext,
+    order: &ValidationOrder,
+    stats: &mut [Observations],
 ) -> Result<WorkResult> {
     let mut reports = Vec::new();
     let mut checked = 0_u128;
@@ -1402,7 +1772,7 @@ fn evaluate_prepared_range(
             evaluation.cave_grid = job.grids.as_ref().map(|grids| (grids, candidate.grid_slot));
             // Preserve exact witnesses for the report, except during probes.
             evaluation.keep_scan_hits = result_limit > 0;
-            if evaluation.evaluate(&filter.search_root, false)?.matched && result_limit > 0 {
+            if order.matches(&filter.search_root, &mut evaluation, stats)? && result_limit > 0 {
                 reports.push(IndexedReport {
                     index: candidate.index,
                     report: evaluation.report(candidate.seed, filter)?,
@@ -1415,7 +1785,11 @@ fn evaluate_prepared_range(
             }
         }
     }
-    Ok(WorkResult { reports, checked })
+    Ok(WorkResult {
+        reports,
+        checked,
+        stats: Observations::drain(stats),
+    })
 }
 
 impl<'a> Evaluation<'a> {
@@ -2232,7 +2606,10 @@ mod tests {
         )
         .unwrap();
         let filter = CompiledFilter::compile(Version::default(), specs).unwrap();
-        assert!(super::required_spawn_biomes(&filter).is_none());
+        assert_eq!(
+            super::required_spawn_biomes(&filter).unwrap()[0].name,
+            "plains"
+        );
     }
 
     #[test]
@@ -2408,5 +2785,163 @@ mod tests {
         let mut assigned = assigned;
         assigned.sort_unstable();
         assert_eq!(assigned, (0..10_000_u128).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn smith_feedback_moves_only_validation_slots_in_nested_groups() {
+        use super::{Observations, ValidationFeedback};
+        use crate::config::CompiledFilter;
+        use crate::native::{NativeContext, Version};
+        let specs = serde_json::from_str(
+            r#"[
+            {"type":"not","condition":{"type":"any","conditions":[
+                {"type":"all","conditions":[
+                    {"type":"biome_near","anchor":"origin","any_of":["forest"],"radius":16},
+                    {"type":"biome_near","anchor":"origin","any_of":["plains"],"radius":32}
+                ]}
+            ]}}
+        ]"#,
+        )
+        .unwrap();
+        let filter = CompiledFilter::compile(Version::default(), specs).unwrap();
+        let mut feedback = ValidationFeedback::new(&filter.search_root, false);
+        let original = Arc::clone(&feedback.order);
+        let sample = |cost, rejects| Observations {
+            evals: 100,
+            rejects,
+            samples: 1,
+            elapsed_ns: cost,
+            ..Default::default()
+        };
+        // A more expensive check wins by rejecting many more candidates.
+        feedback.stats[0].merge(sample(100, 1));
+        feedback.stats[1].merge(sample(500, 90));
+        feedback.finish_batch();
+        let first_slot = |order: &super::ValidationOrder| {
+            order.children[0].children[0].children[0].children[0].slot
+        };
+        assert_eq!(first_slot(&original), 0);
+        assert_eq!(first_slot(&feedback.order), 1);
+        let mut native = NativeContext::new(filter.version).unwrap();
+        let mut stats = vec![Observations::default(); 2];
+        for seed in -8..8 {
+            let expected = super::evaluate_seed(seed, &filter).unwrap();
+            native.set_seed(seed);
+            let mut eval = super::Evaluation::new(&mut native);
+            eval.keep_scan_hits = true;
+            let matched = feedback
+                .order
+                .matches(&filter.search_root, &mut eval, &mut stats)
+                .unwrap();
+            assert_eq!(matched, expected.matched);
+            assert_eq!(
+                serde_json::to_vec(&eval.report(seed, &filter).unwrap()).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+        }
+        assert_eq!(stats[1].evals, 16);
+        assert_eq!(stats[0].evals, 16 - stats[1].rejects);
+    }
+
+    #[test]
+    fn one_seed_batches_preserve_each_workers_sampling_interval() {
+        use super::{Observations, SAMPLE_INTERVAL};
+        let mut local = [Observations::default()];
+        let mut total = Observations::default();
+        for i in 0..(SAMPLE_INTERVAL * 3 + 1) {
+            let timer = local[0].sampling().then(std::time::Instant::now);
+            local[0].record(i % 2 == 0, timer);
+            total.merge(Observations::drain(&mut local)[0]);
+        }
+        assert_eq!(total.samples, 4);
+        assert_eq!(total.rejects, total.evals / 2);
+    }
+
+    #[test]
+    fn feedback_preserves_parent_and_eye_short_circuits() {
+        use super::{Observations, ValidationFeedback};
+        use crate::config::{CompiledCondition::*, CompiledFilter, conditions_from_flags};
+        let specs = conditions_from_flags(
+            &[],
+            &[],
+            &["end_city:512".into()],
+            &["village:blacksmith:384".into()],
+            &["3..12".into()],
+        )
+        .unwrap();
+        let mut filter = CompiledFilter::compile(crate::native::Version::default(), specs).unwrap();
+        super::plan_validation(&mut filter);
+        let All(children) = &filter.search_root else {
+            panic!()
+        };
+        let mut feedback = ValidationFeedback::new(&filter.search_root, false);
+        for (i, stat) in feedback.stats.iter_mut().enumerate() {
+            *stat = Observations {
+                evals: 100,
+                rejects: 1 + i as u64,
+                samples: 1,
+                elapsed_ns: 10,
+                ..Default::default()
+            };
+        }
+        feedback.finish_batch();
+        let ordered: Vec<_> = feedback
+            .order
+            .children
+            .iter()
+            .map(|step| &children[step.index])
+            .collect();
+        assert!(matches!(ordered.as_slice(), [
+            StructureNear {targets,..}, StructureNear {anchor: crate::config::Anchor::EndGateway,..},
+            StrongholdEyes {..}, StructurePieceNear {..}
+        ] if targets[0].name == "village"));
+    }
+
+    #[test]
+    fn nested_disjunction_is_conservative_against_unplanned_exact_reports() {
+        use crate::config::CompiledFilter;
+        use crate::native::Version;
+        let specs = serde_json::from_str(r#"[
+          {"type":"any","conditions":[
+            {"type":"all","conditions":[
+              {"type":"structure_near","any_of":["ruined_portal"],"radius":384},
+              {"type":"structure_near","any_of":["fortress"],"radius":220},
+              {"type":"spawn_biome","any_of":["plains"]}]},
+            {"type":"all","conditions":[
+              {"type":"spawn_biome","any_of":["forest"]},
+              {"type":"structure_near","any_of":["fortress"],"radius":260},
+              {"type":"not","condition":{"type":"structure_near","any_of":["ruined_portal"],"radius":512,"min_count":0,"max_count":0}}
+            ]}
+          ]}
+        ]"#).unwrap();
+        let filter = Arc::new(CompiledFilter::compile(Version::default(), specs).unwrap());
+        let expected: Vec<_> = (-48..48)
+            .map(|seed| super::evaluate_seed(seed, &filter).unwrap())
+            .filter(|r| r.matched)
+            .collect();
+        assert!(!expected.is_empty() && expected.len() < 96);
+        for accelerator in [AcceleratorKind::Cpu, AcceleratorKind::Auto] {
+            let mut settings = SearchSettings {
+                mode: SearchMode::Sequential {
+                    start: -48,
+                    end: 48,
+                },
+                results: 96,
+                threads: 4,
+                batch_size: 7,
+                accelerator,
+                gpu_device: None,
+                gpu_memory_limit_mb: None,
+                probe_duration: None,
+                progress: false,
+            };
+            let mut backend = settings.prepare(&filter).unwrap();
+            let actual = super::search(Arc::clone(&filter), &settings, &mut backend).unwrap();
+            assert_eq!(actual.checked, 96);
+            assert_eq!(
+                serde_json::to_vec(&actual.reports).unwrap(),
+                serde_json::to_vec(&expected).unwrap()
+            );
+        }
     }
 }

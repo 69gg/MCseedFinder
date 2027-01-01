@@ -155,6 +155,7 @@ pub fn tune(
     let started = Instant::now();
     let stride = warmup.gpu_cache_stride();
     let gpu = warmup.is_gpu();
+    let adaptive = warmup.has_independent_stages();
     let available = default_thread_count();
     // Tiny warmup batches disproportionately measure thread creation and
     // kernel launch latency. Calibrate with sustained work on the warm device.
@@ -211,7 +212,17 @@ pub fn tune(
     ];
     threads.sort_unstable();
     threads.dedup();
-    let sizes = batch_sizes(gpu, rate, best.batch_size);
+    let mut sizes = batch_sizes(gpu, rate, best.batch_size);
+    if adaptive {
+        // Also try a window small enough for several feedback updates in
+        // one trial. The formal search starts with fresh statistics.
+        let feedback_batch = ((rate * TRIAL.as_secs_f64() / 4.0) as usize)
+            .clamp(available, available.max(GPU_BATCHES[0]))
+            .min(capacity);
+        if !sizes.contains(&feedback_batch) {
+            sizes.insert(0, feedback_batch);
+        }
+    }
     for threads in threads.into_iter().rev().filter(|&n| n > 0) {
         if !gpu && threads != available {
             try_config(
