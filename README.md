@@ -1,8 +1,10 @@
 # MCSeed Finder
 
-English | [简体中文](README.zh-CN.md)
+English | [简体中文](README.zh-CN.md) | [Online Config Builder](https://69gg.github.io/MCseedFinder/)
 
 One command-line binary supports 15 Minecraft Java Edition releases. The default is **26.4.1**. It filters seeds by spawn biome, nearby biomes, structures across all three dimensions, and specific pieces inside structures—such as village blacksmiths and house variants, shipwreck types, buried treasure chests, preset Eyes of Ender in the nearest stronghold portal, or End ships. Searches use multiple CPU cores by default. CUDA acceleration supports Linux x86_64 and Windows x86_64 (MSVC). ROCm/HIP supports Linux x86_64.
+
+Use the [Online Config Builder](https://69gg.github.io/MCseedFinder/) (or open `web/index.html` locally offline) to edit templates, combine conditions visually in English or Chinese, and export JSON configs or CLI commands.
 
 The world generation core lives alongside the project under `vendor/cubiomes/` and is compiled statically at build time. Building, running, and testing never read `sources/`, Minecraft JARs, game installation directories, or any other Git-ignored inputs.
 

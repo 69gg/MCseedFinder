@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      var savedScheme = localStorage.getItem("mcseed-color-scheme");
+      if (savedScheme === "light" || savedScheme === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = savedScheme;
+      }
+    } catch (_) {}
+  </script>
+  <title>MCSeed Finder — 种子筛选配置器</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2316794c'/%3E%3Cpath d='M9 9h6v6H9zm8 0h6v6h-6zm-8 8h6v6H9zm8 2h6v4h-6z' fill='%23ffffff'/%3E%3C/svg%3E">
+  <meta name="description" content="Visual bilingual JSON configuration and CLI builder for MCSeed Finder across 15 Minecraft Java Edition releases.">
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./data.js"></script>
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <a class="brand-title" href="./">MCSeed Finder</a>
+        <span class="brand-sub" data-i18n="subtitle">种子筛选配置器</span>
+      </div>
+
+      <nav class="topbar-actions" aria-label="Primary actions">
+        <button type="button" class="btn btn-secondary" id="open-templates-btn">
+          <svg class="icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <rect x="3" y="3" width="6" height="6" rx="1"></rect>
+            <rect x="11" y="3" width="6" height="6" rx="1"></rect>
+            <rect x="3" y="11" width="6" height="6" rx="1"></rect>
+            <rect x="11" y="11" width="6" height="6" rx="1"></rect>
+          </svg>
+          <span data-i18n="templates">模板库</span>
+        </button>
+
+        <button type="button" class="btn btn-secondary" id="open-import-btn">
+          <svg class="icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <path d="M10 12V3m0 0L7 6m3-3l3 3M4 14v2a1 1 0 001 1h10a1 1 0 001-1v-2"></path>
+          </svg>
+          <span data-i18n="importJson">导入 JSON</span>
+        </button>
+
+        <div class="segmented" role="group" aria-label="Language">
+          <button type="button" class="seg-btn" id="lang-zh-btn" data-lang="zh" aria-pressed="true">中文</button>
+          <button type="button" class="seg-btn" id="lang-en-btn" data-lang="en" aria-pressed="false">EN</button>
+        </div>
+
+        <button type="button" class="btn btn-icon" id="theme-toggle-btn" aria-label="Switch color theme">
+          <svg class="icon icon-sun" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <circle cx="10" cy="10" r="3.5"></circle>
+            <path d="M10 2.5v2M10 15.5v2M2.5 10h2M15.5 10h2M4.7 4.7l1.4 1.4M13.9 13.9l1.4 1.4M15.3 4.7l-1.4 1.4M6.1 13.9l-1.4 1.4"></path>
+          </svg>
+          <svg class="icon icon-moon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+            <path d="M16.2 12.2A6.8 6.8 0 017.8 3.8a6.8 6.8 0 108.4 8.4z"></path>
+          </svg>
+        </button>
+
+        <a class="nav-link" href="https://github.com/69gg/MCseedFinder" target="_blank" rel="noopener noreferrer">
+          <svg class="icon" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true">
+            <path fill-rule="evenodd" clip-rule="evenodd" d="M10 2a8 8 0 00-2.53 15.59c.4.07.55-.17.55-.38v-1.48c-2.23.49-2.7-.95-2.7-.95-.36-.92-.89-1.17-.89-1.17-.73-.5.06-.49.06-.49.8.06 1.23.83 1.23.83.72 1.23 1.88.87 2.34.67.07-.52.28-.87.5-1.07-1.78-.2-3.65-.89-3.65-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.22 2.2.82a7.6 7.6 0 014 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.28.82 2.15 0 3.07-1.87 3.75-3.66 3.95.29.25.54.73.54 1.48v2.2c0 .21.14.46.55.38A8 8 0 0010 2z"></path>
+          </svg>
+          <span>GitHub</span>
+        </a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <main class="editor-pane" id="main-content">
+      <div class="page-head">
+        <div>
+          <h1 data-i18n="pageHeading">筛选配置</h1>
+          <p class="page-lead" data-i18n="pageLead">选择版本与模板，自由增删条件，生成可直接交给 mcseed-finder 使用的 JSON 配置与命令。</p>
+        </div>
+        <div class="head-actions">
+          <button type="button" class="btn btn-ghost" id="reset-blank-btn" data-i18n="clearAll">清空条件</button>
+        </div>
+      </div>
+
+      <section class="panel" aria-labelledby="section-target-title">
+        <div class="panel-header">
+          <h2 id="section-target-title" data-i18n="targetAndSearch">版本与搜索方式</h2>
+        </div>
+
+        <div class="form-grid form-grid-top">
+          <div class="field">
+            <label for="mc-version-select" data-i18n="mcVersion">Minecraft 版本</label>
+            <select id="mc-version-select" name="version"></select>
+            <p class="field-hint" id="version-meta-hint"></p>
+          </div>
+
+          <fieldset class="field fieldset-inline">
+            <legend data-i18n="searchMode">搜索模式</legend>
+            <div class="radio-row">
+              <label class="radio-option">
+                <input type="radio" name="search_mode" value="random" checked>
+                <span data-i18n="modeRandom">随机遍历</span>
+              </label>
+              <label class="radio-option">
+                <input type="radio" name="search_mode" value="sequential">
+                <span data-i18n="modeSequential">顺序区间</span>
+              </label>
+            </div>
+          </fieldset>
+
+          <div class="field">
+            <label for="search-results" data-i18n="resultsCount">目标结果数</label>
+            <input type="number" id="search-results" name="results" min="1" step="1" placeholder="5" inputmode="numeric">
+          </div>
+        </div>
+
+        <div class="form-grid form-grid-mode" id="mode-random-fields">
+          <div class="field">
+            <label for="search-random-seed" data-i18n="randomSeed">随机键（可选）</label>
+            <div class="input-with-action">
+              <input type="text" id="search-random-seed" name="random_seed" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" data-i18n-placeholder="randomSeedPlaceholder">
+              <button type="button" class="btn btn-secondary btn-sm" id="gen-random-seed-btn" data-i18n="generateSeed">随机</button>
+            </div>
+          </div>
+          <div class="field">
+            <label for="search-max-attempts" data-i18n="maxAttempts">最大检查数（可选）</label>
+            <input type="text" id="search-max-attempts" name="max_attempts" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" data-i18n-placeholder="maxAttemptsPlaceholder">
+          </div>
+        </div>
+
+        <div class="form-grid form-grid-mode" id="mode-seq-fields" hidden>
+          <div class="field">
+            <label for="search-start" data-i18n="startSeed">起始种子（含）</label>
+            <input type="text" id="search-start" name="start" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="0">
+          </div>
+          <div class="field">
+            <label for="search-end" data-i18n="endSeed">结束种子（不含）</label>
+            <input type="text" id="search-end" name="end" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false" placeholder="1000000">
+          </div>
+        </div>
+
+        <details class="advanced-details" id="advanced-search-details">
+          <summary data-i18n="advancedSearch">性能与硬件参数（线程、批大小、GPU、自动调参）</summary>
+          <div class="advanced-body">
+            <div class="form-grid form-grid-adv">
+              <div class="field">
+                <label for="search-accelerator" data-i18n="accelerator">加速后端</label>
+                <select id="search-accelerator" name="accelerator">
+                  <option value="" data-i18n="accelDefault">默认 (auto)</option>
+                  <option value="auto">auto</option>
+                  <option value="cpu">cpu</option>
+                  <option value="cuda">cuda (NVIDIA)</option>
+                  <option value="rocm">rocm (AMD)</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="search-threads" data-i18n="threads">线程数</label>
+                <input type="number" id="search-threads" name="threads" min="1" step="1" data-i18n-placeholder="defaultAuto">
+              </div>
+              <div class="field">
+                <label for="search-batch-size" data-i18n="batchSize">批大小</label>
+                <input type="number" id="search-batch-size" name="batch_size" min="1" step="1" placeholder="4096">
+              </div>
+              <div class="field">
+                <label for="search-gpu-device" data-i18n="gpuDevice">GPU 设备索引</label>
+                <input type="number" id="search-gpu-device" name="gpu_device" min="0" step="1" placeholder="0">
+              </div>
+              <div class="field">
+                <label for="search-gpu-mem" data-i18n="gpuMemory">GPU 显存上限 (MiB)</label>
+                <input type="number" id="search-gpu-mem" name="gpu_memory_limit_mb" min="1" step="1" data-i18n-placeholder="unlimited">
+              </div>
+              <div class="field">
+                <label for="search-warmup-seeds" data-i18n="warmupSeeds">预热种子数</label>
+                <input type="number" id="search-warmup-seeds" name="warmup_seeds" min="1" step="1" data-i18n-placeholder="optional">
+              </div>
+            </div>
+
+            <div class="checkbox-row">
+              <label class="checkbox-option">
+                <input type="checkbox" id="search-warmup" name="warmup">
+                <span data-i18n="enableWarmup">启用搜索前预热 (warmup)</span>
+              </label>
+              <label class="checkbox-option">
+                <input type="checkbox" id="search-auto-tune" name="auto_tune">
+                <span data-i18n="enableAutoTune">启用自动调参 (auto_tune)</span>
+              </label>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <section class="panel" aria-labelledby="section-conditions-title">
+        <div class="panel-header panel-header-wrap">
+          <div>
+            <h2 id="section-conditions-title" data-i18n="conditionsHeading">约束条件</h2>
+            <p class="panel-note" data-i18n="conditionsNote">顶层条件之间为“全部满足 (AND)”，支持嵌套组合与排除。</p>
+          </div>
+          <div class="active-template-meta" id="active-template-label" hidden></div>
+        </div>
+
+        <div class="add-bar" role="toolbar" aria-label="Add condition">
+          <div class="add-bar-group">
+            <button type="button" class="btn btn-add" data-add-type="spawn_biome">+ <span data-i18n="type_spawn_biome">出生生物群系</span></button>
+            <button type="button" class="btn btn-add" data-add-type="biome_near">+ <span data-i18n="type_biome_near">周边生物群系</span></button>
+            <button type="button" class="btn btn-add" data-add-type="structure_near">+ <span data-i18n="type_structure_near">周边结构</span></button>
+            <button type="button" class="btn btn-add" data-add-type="structure_piece_near">+ <span data-i18n="type_structure_piece_near">结构部件</span></button>
+            <button type="button" class="btn btn-add" data-add-type="stronghold_eyes">+ <span data-i18n="type_stronghold_eyes">要塞眼数</span></button>
+          </div>
+          <div class="add-bar-group">
+            <button type="button" class="btn btn-add btn-add-logic" data-add-type="any">+ <span data-i18n="type_any">任一 (OR)</span></button>
+            <button type="button" class="btn btn-add btn-add-logic" data-add-type="all">+ <span data-i18n="type_all">全部 (AND)</span></button>
+            <button type="button" class="btn btn-add btn-add-logic" data-add-type="not">+ <span data-i18n="type_not">排除 (NOT)</span></button>
+          </div>
+        </div>
+
+        <div id="conditions-list" class="conditions-list"></div>
+      </section>
+    </main>
+
+    <aside class="output-pane" aria-label="Generated output">
+      <div class="output-sticky">
+        <div class="validation-box" id="validation-box" hidden role="alert">
+          <div class="validation-head">
+            <strong id="validation-title"></strong>
+          </div>
+          <ul class="validation-list" id="validation-list"></ul>
+        </div>
+
+        <div class="output-tabs" role="tablist" aria-label="Output format">
+          <button type="button" class="tab-btn" id="tab-json" role="tab" aria-selected="true" aria-controls="panel-json" data-i18n="tabJson">JSON 配置</button>
+          <button type="button" class="tab-btn" id="tab-cli" role="tab" aria-selected="false" aria-controls="panel-cli" data-i18n="tabCli">命令行</button>
+        </div>
+
+        <div id="panel-json" class="output-panel" role="tabpanel" aria-labelledby="tab-json">
+          <div class="output-toolbar">
+            <button type="button" class="btn btn-primary" id="copy-json-btn">
+              <svg class="icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <rect x="7" y="7" width="9" height="9" rx="1.5"></rect>
+                <path d="M5 13H4.5A1.5 1.5 0 013 11.5v-7A1.5 1.5 0 014.5 3h7A1.5 1.5 0 0113 4.5V5"></path>
+              </svg>
+              <span data-i18n="copyJson">复制 JSON</span>
+            </button>
+            <button type="button" class="btn btn-secondary" id="download-json-btn">
+              <svg class="icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                <path d="M10 3v9m0 0l-3-3m3 3l3-3M4 14v2a1 1 0 001 1h10a1 1 0 001-1v-2"></path>
+              </svg>
+              <span data-i18n="downloadJson">下载 .json</span>
+            </button>
+          </div>
+          <figure class="code-figure">
+            <figcaption id="json-code-caption" class="visually-hidden">Generated JSON configuration</figcaption>
+            <pre class="code-block" role="region" aria-labelledby="json-code-caption" tabindex="0"><code id="json-output"></code></pre>
+          </figure>
+        </div>
+
+        <div id="panel-cli" class="output-panel" role="tabpanel" aria-labelledby="tab-cli" hidden>
+          <div class="cli-section">
+            <div class="cli-head">
+              <h3 data-i18n="cliWithConfig">使用配置文件搜索</h3>
+              <button type="button" class="btn btn-secondary btn-sm" id="copy-cli-config-btn" data-i18n="copy">复制</button>
+            </div>
+            <pre class="code-block code-block-sm" role="region" aria-label="Find command with config file" tabindex="0"><code id="cli-config-output"></code></pre>
+          </div>
+
+          <div class="cli-section">
+            <div class="cli-head">
+              <h3 data-i18n="cliDirect">单行命令（无需配置文件）</h3>
+              <button type="button" class="btn btn-secondary btn-sm" id="copy-cli-direct-btn" data-i18n="copy">复制</button>
+            </div>
+            <p class="field-hint" id="cli-direct-note" hidden></p>
+            <pre class="code-block code-block-sm" id="cli-direct-pre" role="region" aria-label="Direct inline find command" tabindex="0"><code id="cli-direct-output"></code></pre>
+          </div>
+
+          <div class="cli-section">
+            <div class="cli-head">
+              <h3 data-i18n="cliCheck">验证单个种子</h3>
+              <button type="button" class="btn btn-secondary btn-sm" id="copy-cli-check-btn" data-i18n="copy">复制</button>
+            </div>
+            <div class="check-seed-row">
+              <label for="check-seed-input" data-i18n="seedValue">种子号</label>
+              <input type="text" id="check-seed-input" value="0" inputmode="numeric" autocorrect="off" autocapitalize="none" spellcheck="false">
+            </div>
+            <pre class="code-block code-block-sm" role="region" aria-label="Check single seed command" tabindex="0"><code id="cli-check-output"></code></pre>
+          </div>
+        </div>
+
+        <footer class="output-footer">
+          <a href="https://github.com/69gg/MCseedFinder/releases" target="_blank" rel="noopener noreferrer" data-i18n="downloadReleases">下载预编译程序 (Releases)</a>
+          <span aria-hidden="true">·</span>
+          <a href="https://69gg.github.io/" target="_blank" rel="noopener noreferrer" data-i18n="authorHome">作者主页</a>
+        </footer>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Template Picker Modal -->
+  <dialog id="templates-dialog" class="modal modal-lg" closedby="any" aria-labelledby="templates-dialog-title">
+    <div class="modal-head">
+      <h1 id="templates-dialog-title" data-i18n="templatesTitle">选择预设模板</h1>
+      <button type="button" class="btn btn-icon" data-close-dialog="templates-dialog" aria-label="Close">
+        <svg class="icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <path d="M5 5l10 10M15 5L5 15"></path>
+        </svg>
+      </button>
+    </div>
+
+    <div class="modal-toolbar">
+      <search class="template-search-wrap">
+        <label for="template-search" class="visually-hidden" data-i18n="searchTemplates">搜索模板</label>
+        <input type="search" id="template-search" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false" data-i18n-placeholder="searchTemplatesPlaceholder">
+      </search>
+      <div class="category-pills" id="template-categories" role="group" aria-label="Template categories"></div>
+    </div>
+
+    <div class="modal-body">
+      <div class="template-list" id="template-list"></div>
+    </div>
+  </dialog>
+
+  <!-- Import JSON Modal -->
+  <dialog id="import-dialog" class="modal" closedby="any" aria-labelledby="import-dialog-title">
+    <div class="modal-head">
+      <h1 id="import-dialog-title" data-i18n="importTitle">导入 JSON 配置</h1>
+      <button type="button" class="btn btn-icon" data-close-dialog="import-dialog" aria-label="Close">
+        <svg class="icon" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <path d="M5 5l10 10M15 5L5 15"></path>
+        </svg>
+      </button>
+    </div>
+
+    <div class="modal-body">
+      <div class="field">
+        <label for="import-file-input" data-i18n="importFromFile">从本地文件选择 .json</label>
+        <input type="file" id="import-file-input" accept=".json,application/json">
+      </div>
+      <div class="field">
+        <label for="import-textarea" data-i18n="importPaste">或直接粘贴 JSON 内容</label>
+        <textarea id="import-textarea" rows="12" autocorrect="off" autocapitalize="none" spellcheck="false" data-i18n-placeholder="importPlaceholder"></textarea>
+      </div>
+      <p class="error-inline" id="import-error" hidden role="alert"></p>
+    </div>
+
+    <div class="modal-foot">
+      <button type="button" class="btn btn-secondary" data-close-dialog="import-dialog" data-i18n="cancel">取消</button>
+      <button type="button" class="btn btn-primary" id="confirm-import-btn" data-i18n="applyImport">导入到编辑器</button>
+    </div>
+  </dialog>
+
+  <div class="toast" id="status-toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
