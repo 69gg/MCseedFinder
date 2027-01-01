@@ -196,6 +196,12 @@ pub fn tr_gpu_backend_message(message: &str) -> String {
         ("allocate GPU structure configs", "分配 GPU 结构配置"),
         ("upload GPU structure configs", "上传 GPU 结构配置"),
         ("allocate GPU predicates", "分配 GPU 条件配置"),
+        ("allocate GPU biome predicates", "分配 GPU 生物群系条件配置"),
+        ("upload GPU biome predicates", "上传 GPU 生物群系条件配置"),
+        (
+            "launch GPU biome filter kernel",
+            "启动 GPU 生物群系预筛内核",
+        ),
         ("upload GPU predicates", "上传 GPU 条件配置"),
         ("allocate GPU pair predicates", "分配 GPU 共址条件配置"),
         ("upload GPU pair predicates", "上传 GPU 共址条件配置"),

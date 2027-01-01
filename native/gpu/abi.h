@@ -96,6 +96,26 @@ typedef struct McSeedGpuCandidate {
     int32_t spawn_z;
 } McSeedGpuCandidate;
 
+/* Horizontal axes in spawn noise order after shift: T, H, C, E, W.
+ * INT32_MIN/MAX denote open ends of nearest-leaf regions. */
+enum { MCSEED_GPU_BIOME_AXES = MCSEED_GPU_SPAWN_NOISE_COUNT - 1 };
+/* At coordinate u the fade-weighted mean squared corner distance is
+ * u^2 + (1-2u)*fade(u) <= u*(1-u) <= 1/4. Gradient norm sqrt(2)
+ * gives |Perlin| <= sqrt(2*3/4) by Cauchy-Schwarz. Round upwards. */
+#define MCSEED_GPU_CLIMATE_BOUND 1.225
+typedef struct McSeedGpuBiomeBounds {
+    int32_t min_p[MCSEED_GPU_BIOME_AXES];
+    int32_t max_p[MCSEED_GPU_BIOME_AXES];
+} McSeedGpuBiomeBounds;
+
+typedef struct McSeedGpuBiomePredicate {
+    McSeedGpuBiomeBounds bounds;
+    uint32_t radius;
+    int32_t anchor_kind;
+    int32_t anchor_x;
+    int32_t anchor_z;
+} McSeedGpuBiomePredicate;
+
 typedef struct McSeedGpuSpawnNoise {
     uint32_t octave_a_offset;
     uint32_t octave_a_count;
@@ -138,6 +158,7 @@ typedef struct McSeedGpuSpawnConfig {
 } McSeedGpuSpawnConfig;
 
 #ifdef __cplusplus
+static_assert(sizeof(McSeedGpuBiomePredicate) == 56, "GPU biome predicate ABI changed");
 static_assert(sizeof(McSeedGpuStructureConfig) == 24, "GPU config ABI changed");
 static_assert(sizeof(McSeedGpuPredicate) == 32, "GPU predicate ABI changed");
 static_assert(sizeof(McSeedGpuPairPredicate) == 32, "GPU pair predicate ABI changed");
@@ -146,6 +167,7 @@ static_assert(sizeof(McSeedGpuSpawnNoise) == 24, "GPU spawn noise ABI changed");
 static_assert(sizeof(McSeedGpuSpawnPerlin) == 56, "GPU spawn Perlin ABI changed");
 static_assert(sizeof(McSeedGpuSpawnConfig) == 2984, "GPU spawn config ABI changed");
 #else
+_Static_assert(sizeof(McSeedGpuBiomePredicate) == 56, "GPU biome predicate ABI changed");
 _Static_assert(sizeof(McSeedGpuStructureConfig) == 24, "GPU config ABI changed");
 _Static_assert(sizeof(McSeedGpuPredicate) == 32, "GPU predicate ABI changed");
 _Static_assert(sizeof(McSeedGpuPairPredicate) == 32, "GPU pair predicate ABI changed");
@@ -157,6 +179,10 @@ _Static_assert(sizeof(McSeedGpuSpawnConfig) == 2984, "GPU spawn config ABI chang
 
 /** Return 1 and fill config when the selected version supports GPU spawn estimation. */
 int32_t mcseed_gpu_spawn_config(int32_t version_id, McSeedGpuSpawnConfig *config);
+
+/** Return 1 only for a nonempty target with at least one selective axis. */
+int32_t mcseed_gpu_biome_bounds(int32_t version_id, const int32_t *biome_ids,
+    size_t biome_count, McSeedGpuBiomeBounds *out);
 
 /** Shared allocation budget during setup. Each plan debits its fixed tables.
  * The host then reserves staging space for all plans before enabling caching. */

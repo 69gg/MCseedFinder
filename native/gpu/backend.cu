@@ -61,6 +61,7 @@ typedef cudaStream_t McSeedGpuStream;
 
 #include "placement.h"
 #include "spawn.h"
+#include "biome.h"
 
 enum {
     MCSEED_GPU_FILTER_THREADS = 256,
@@ -80,6 +81,8 @@ typedef struct McSeedGpuContext {
     McSeedGpuStructureConfig *configs;
     McSeedGpuPredicate *predicates;
     McSeedGpuPairPredicate *pair_predicates;
+    McSeedGpuBiomePlan *biomes;
+    size_t biome_count;
     McSeedGpuSpawnConfig *spawn_config;
     McSeedGpuSpawnOffset *outer_spawn_offsets;
     McSeedGpuSpawnOffset *inner_spawn_offsets;
@@ -252,6 +255,8 @@ static void mcseed_gpu_context_cleanup(McSeedGpuContext *context)
         (void)mcseed_gpu_free(context->predicates);
     if (context->pair_predicates)
         (void)mcseed_gpu_free(context->pair_predicates);
+    if (context->biomes)
+        (void)mcseed_gpu_free(context->biomes);
     if (context->spawn_config)
         (void)mcseed_gpu_free(context->spawn_config);
     if (context->outer_spawn_offsets)
@@ -425,21 +430,26 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
     const McSeedGpuPairPredicate *pair_predicates,
     size_t pair_predicate_count,
     const McSeedGpuSpawnConfig *spawn_config,
+    const McSeedGpuBiomePredicate *biomes,
+    size_t biome_count,
     McSeedGpuBudget *budget,
     char *error,
     size_t error_capacity
 )
 {
     McSeedGpuContext *context;
-    if (!configs || config_count == 0 ||
+    if ((!config_count && (predicate_count || pair_predicate_count)) ||
+        (config_count && !configs) ||
+        (biome_count && (!biomes || !spawn_config)) ||
         (!predicates && predicate_count != 0) ||
         (!pair_predicates && pair_predicate_count != 0) ||
-        (predicate_count == 0 && pair_predicate_count == 0)) {
+        (predicate_count == 0 && pair_predicate_count == 0 && !biome_count)) {
         if (error && error_capacity)
             snprintf(error, error_capacity, "GPU prefilter plan cannot be empty");
         return NULL;
     }
     if (!mcseed_gpu_charge(budget, config_count, sizeof(*configs), error, error_capacity) ||
+        !mcseed_gpu_charge(budget, biome_count, sizeof(McSeedGpuBiomePlan), error, error_capacity) ||
         !mcseed_gpu_charge(budget, predicate_count, sizeof(*predicates), error, error_capacity) ||
         !mcseed_gpu_charge(budget, pair_predicate_count, sizeof(*pair_predicates), error, error_capacity))
         return NULL;
@@ -457,6 +467,7 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
     context->config_count = config_count;
     context->predicate_count = predicate_count;
     context->pair_predicate_count = pair_predicate_count;
+    context->biome_count = biome_count;
 
     if (!mcseed_gpu_check(
             mcseed_gpu_set_device(device), error, error_capacity, "select GPU device"
@@ -472,8 +483,11 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
             error,
             error_capacity,
             "create GPU transfer stream"
-        ) ||
-        !mcseed_gpu_check(
+        )) {
+        mcseed_gpu_context_cleanup(context);
+        return NULL;
+    }
+    if (config_count && (!mcseed_gpu_check(
             mcseed_gpu_malloc((void **)&context->configs, config_count * sizeof(*configs)),
             error,
             error_capacity,
@@ -490,7 +504,7 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
             error,
             error_capacity,
             "upload GPU structure configs"
-        )) {
+        ))) {
         mcseed_gpu_context_cleanup(context);
         return NULL;
     }
@@ -549,6 +563,23 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
         )) {
         mcseed_gpu_context_cleanup(context);
         return NULL;
+    }
+    if (biome_count) {
+        if (!mcseed_gpu_check(mcseed_gpu_malloc((void **)&context->biomes,
+                biome_count * sizeof(*context->biomes)), error, error_capacity,
+                "allocate GPU biome predicates")) {
+            mcseed_gpu_context_cleanup(context);
+            return NULL;
+        }
+        for (size_t i = 0; i < biome_count; ++i) {
+            const auto plan = mcseed_gpu_biome_plan(biomes[i], *spawn_config);
+            if (!mcseed_gpu_check(mcseed_gpu_memcpy(context->biomes + i, &plan, sizeof(plan),
+                    MCSEED_GPU_COPY_HOST_TO_DEVICE), error, error_capacity,
+                    "upload GPU biome predicates")) {
+                mcseed_gpu_context_cleanup(context);
+                return NULL;
+            }
+        }
     }
     if (!mcseed_gpu_check(
             mcseed_gpu_stream_synchronize(context->stream),
@@ -801,7 +832,17 @@ static int mcseed_gpu_enqueue(
             return 0;
     }
     if (plan) {
-        mcseed_gpu_launch_filter(plan, stream, device, count, mask);
+        bool placement = plan->predicate_count || plan->pair_predicate_count;
+        if (placement)
+            mcseed_gpu_launch_filter(plan, stream, device, count, mask);
+        for (size_t i = 0; i < plan->biome_count; ++i) {
+            mcseed_gpu_biome_kernel<<<(unsigned)count, MCSEED_BIOME_THREADS, 0, stream>>>(
+                device, plan->spawn_config, plan->biomes + i, placement || i != 0, mask
+            );
+            if (!mcseed_gpu_check(mcseed_gpu_get_last_error(), error, error_capacity,
+                    "launch GPU biome filter kernel"))
+                return 0;
+        }
         if (!mcseed_gpu_check(mcseed_gpu_get_last_error(), error, error_capacity,
                 "launch GPU prefilter kernel") ||
             !mcseed_gpu_check(mcseed_gpu_copy(
@@ -841,7 +882,7 @@ static int32_t mcseed_gpu_run_batch(
             snprintf(error, error_capacity, "GPU spawn estimation is not enabled for this context");
         return -2;
     }
-    if (candidate_count > (estimates ? (size_t)INT32_MAX :
+    if (candidate_count > (estimates || (plan && plan->biome_count) ? (size_t)INT32_MAX :
             (size_t)INT32_MAX * MCSEED_GPU_FILTER_THREADS)) {
         if (error && error_capacity)
             snprintf(error, error_capacity, "GPU batch candidate count is too large");

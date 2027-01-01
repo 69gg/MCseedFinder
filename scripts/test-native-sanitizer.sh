@@ -35,6 +35,7 @@ clang \
     -I vendor/cubiomes \
     native/version.c \
     native/gpu/spawn_config.c \
+    native/gpu/biome_config.c \
     native/bridge.c \
     native/gpu/reference.c \
     native/jigsaw.c \
