@@ -312,6 +312,44 @@ fn new_forest_and_cave_filters_keep_exact_witnesses() {
 }
 
 #[test]
+fn cave_grids_match_quart_scans_at_fixed_and_multiple_heights() {
+    version_cases(&MODERN[..4], |ctx, version, index| {
+        let caves: Vec<_> = [
+            c"ice_caves",
+            c"sulfur_caves",
+            c"deep_dark",
+            c"dripstone_caves",
+            c"lush_caves",
+        ]
+        .into_iter()
+        .map(|name| unsafe { mcseed_biome_id_from_name(version, name.as_ptr()) })
+        .filter(|&id| id >= 0)
+        .collect();
+        let mut selectors: Vec<_> = caves.iter().map(|&id| vec![id]).collect();
+        selectors.push(caves.clone());
+        let plains = unsafe { mcseed_biome_id_from_name(version, c"plains".as_ptr()) };
+        selectors.push(vec![plains, caves[0]]);
+        // 覆盖深度极值、负数取整、地表与洞穴并选，以及两种端点规则。
+        for (i, (low, high)) in [(-64, -64), (-16, -16), (-17, -9), (0, 0), (319, 319)]
+            .into_iter()
+            .enumerate()
+        {
+            let seed = sample_seed(5 * index + i);
+            unsafe { mcseed_context_set_seed(ctx, seed) };
+            let area = Area {
+                dim: 0,
+                x: (seed as i32) % 30_000_000,
+                z: ((seed >> 32) as i32) % 30_000_000,
+                radius: 47,
+                low,
+                high,
+            };
+            compare_area(ctx, area, &selectors);
+        }
+    });
+}
+
+#[test]
 fn rare_biomes_and_tile_boundaries_keep_the_first_witness() {
     let version = unsafe { mcseed_version_id_from_name(c"26.2".as_ptr()) };
     let ctx = Context(NonNull::new(unsafe { mcseed_context_create_for_version(version) }).unwrap());
@@ -436,6 +474,28 @@ fn jigsaw_and_legacy_prefixes_match_full_layout() {
             let prefix = pieces(ctx, version, at, 1024, n, true);
             assert_eq!(prefix.len(), full.len().min(n as usize));
             for (a, b) in prefix.iter().zip(&full) {
+                assert_eq!(a.fields(), b.fields(), "version={version} seed={seed}");
+            }
+        }
+    });
+}
+
+#[test]
+fn legacy_piece_scans_match_with_and_without_the_spawn_map() {
+    version_cases(&[c"1.7.10", c"1.8.9", c"1.12.2"], |ctx, version, index| {
+        for i in 0..24 {
+            let seed = sample_seed(3 * i + index);
+            let mut spawn = Hit::default();
+            unsafe {
+                mcseed_context_set_seed(ctx, seed);
+                assert_eq!(mcseed_spawn(ctx, &mut spawn, std::ptr::null_mut()), 0);
+            }
+            let at = (spawn.x, spawn.z);
+            let cached = pieces(ctx, version, at, 512, u64::MAX, true);
+            unsafe { mcseed_context_set_seed(ctx, seed) };
+            let fresh = pieces(ctx, version, at, 512, u64::MAX, true);
+            assert_eq!(cached.len(), fresh.len(), "version={version} seed={seed}");
+            for (a, b) in cached.iter().zip(&fresh) {
                 assert_eq!(a.fields(), b.fields(), "version={version} seed={seed}");
             }
         }

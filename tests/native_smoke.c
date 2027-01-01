@@ -66,6 +66,8 @@ static void assert_climate_witnesses(int32_t version_id)
     static const int axes[] = {
         NP_TEMPERATURE, NP_HUMIDITY, NP_CONTINENTALNESS, NP_EROSION, NP_WEIRDNESS
     };
+    McSeedContext *ctx = mcseed_context_create_for_version(version_id);
+    assert(ctx);
     Generator g;
     setupGenerator(&g, mcseed_version_at(version_id)->mc, 0);
     for (size_t i = 0; i < sizeof(samples) / sizeof(*samples); ++i) {
@@ -77,6 +79,15 @@ static void assert_climate_witnesses(int32_t version_id)
         if (samples[i].mc == MC_26_4)
             assert(getBiomeAt(&g, 1, x, y, z) == biome);
         assert(getBiomeAt(&g, 4, x >> 2, y >> 2, z >> 2) == biome);
+        /* Exercise a full grid and a partial edge tile under ASan. */
+        mcseed_context_set_seed(ctx, samples[i].seed);
+        uint64_t found;
+        int32_t limited;
+        McSeedHit first;
+        assert(mcseed_find_biomes(ctx, DIM_OVERWORLD, &biome, 1, x, z,
+            537, y, y, 1, &first, 1, &found, &limited) == 0);
+        assert(found == 1 && limited && first.id == biome && first.y == y);
+        assert(getBiomeAt(&g, 4, first.x >> 2, y >> 2, first.z >> 2) == biome);
         McSeedGpuBiomeBounds bounds;
         int active = mcseed_gpu_biome_bounds(version_id, &biome, 1, &bounds);
         if (biome == sulfur_caves || biome == ice_caves || biome == dappled_forest)
@@ -89,6 +100,7 @@ static void assert_climate_witnesses(int32_t version_id)
                 assert(bounds.min_p[j] <= np[axes[j]] && np[axes[j]] <= bounds.max_p[j]);
         }
     }
+    mcseed_context_destroy(ctx);
 }
 
 static void assert_gpu_placements_match_cubiomes(int32_t version_id)

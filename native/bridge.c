@@ -378,8 +378,9 @@ typedef struct ClimateFilter {
     int special;
     int exclusive_max;
     int noise_stack;
-    int grid_axes;
+    int grid_axes, step, pad;
     int64_t depth_slack;
+    int last_credit;
     DoublePerlinNoise coarse[NP_MAX];
     double error[NP_MAX];
 } ClimateFilter;
@@ -467,6 +468,7 @@ struct McSeedContext {
     int spawn_height_biome;
     McSeedBiomeCache biomes;
     int *spawn_map;
+    uint8_t pending_ocean_mix;
     Range spawn_area, ocean_area;
     int ocean_map[16*16];
     Pos spawn;
@@ -745,6 +747,26 @@ static inline double fade(double x)
     return x*x*x * (x * (x*6.0-15.0) + 10.0);
 }
 
+typedef struct PerlinCell {
+    uint8_t aa, ab, ba, bb;
+} PerlinCell;
+
+static inline PerlinCell perlin_cell(const uint8_t *d, uint8_t hx, uint8_t hy, uint8_t hz)
+{
+    uint8_t a = d[hx] + hy, b = d[hx+1] + hy;
+    return (PerlinCell){d[a] + hz, d[a+1] + hz, d[b] + hz, d[b+1] + hz};
+}
+
+static inline double interpolate_cell(const uint8_t *d, PerlinCell cell,
+    double x, double y, double z, double ty)
+{
+    return lerp3(fade(x), ty, fade(z),
+        gradient(d[cell.aa], x,y,z), gradient(d[cell.ba], x-1,y,z),
+        gradient(d[cell.ab], x,y-1,z), gradient(d[cell.bb], x-1,y-1,z),
+        gradient(d[cell.aa+1], x,y,z-1), gradient(d[cell.ba+1], x-1,y,z-1),
+        gradient(d[cell.ab+1], x,y-1,z-1), gradient(d[cell.bb+1], x-1,y-1,z-1));
+}
+
 static inline double perlin(const PerlinNoise *p, double x, double y, double z,
     double yamp, double ymax, double yshift)
 {
@@ -753,7 +775,7 @@ static inline double perlin(const PerlinNoise *p, double x, double y, double z,
     double ix = floor(x), iz = floor(z);
     x -= ix;
     z -= iz;
-    double tx = fade(x), tz = fade(z), ty = p->t2;
+    double ty = p->t2;
     uint8_t hx = (int64_t)ix, hz = (int64_t)iz, hy = p->h2;
     if (y == 0) {
         y = p->d2;
@@ -766,14 +788,7 @@ static inline double perlin(const PerlinNoise *p, double x, double y, double z,
     }
     if (yamp)
         y -= floor((ymax >= 0 && ymax < y ? ymax : y) / yamp + yshift) * yamp;
-    const uint8_t *d = p->d;
-    uint8_t a = d[hx] + hy, b = d[hx+1] + hy;
-    uint8_t aa = d[a] + hz, ab = d[a+1] + hz, ba = d[b] + hz, bb = d[b+1] + hz;
-    return lerp3(tx, ty, tz,
-        gradient(d[aa], x,y,z), gradient(d[ba], x-1,y,z),
-        gradient(d[ab], x,y-1,z), gradient(d[bb], x-1,y-1,z),
-        gradient(d[aa+1], x,y,z-1), gradient(d[ba+1], x-1,y,z-1),
-        gradient(d[ab+1], x,y-1,z-1), gradient(d[bb+1], x-1,y-1,z-1));
+    return interpolate_cell(p->d, perlin_cell(p->d, hx, hy, hz), x, y, z, ty);
 }
 
 static const double perlin_ratio = 337.0 / 331.0;
@@ -855,9 +870,13 @@ static int spawn_ocean_map(const Layer *layer, int *out, int x, int z, int w, in
 
 /* River IDs are reduced only after all zooms. Do that once per parent
  * cell, then compare five consecutive streams without data-dependent
- * branches. The compact output never overtakes the top input row. */
+ * branches. A separate destination row lets the compiler vectorize
+ * the comparisons despite the overlap between input and output maps. */
 static int spawn_rivers(const Layer *layer, int *out, int x, int z, int w, int h)
 {
+    enum { MAX_WIDTH = SPAWN_MAP_SIDE + 2 }; /* mapSmooth's one-cell border */
+    if (w > MAX_WIDTH)
+        return mapRiver(layer, out, x, z, w, h);
     int stride = w+2;
     int err = layer->p->getMap(layer->p, out, x-1, z-1, stride, h+2);
     if (err)
@@ -866,16 +885,18 @@ static int spawn_rivers(const Layer *layer, int *out, int x, int z, int w, int h
         out[i] = out[i] >= 2 ? 2 + (out[i] & 1) : out[i];
     for (int j = 0; j < h; ++j) {
         const int *row = out + (j+1)*stride + 1;
+        int result[MAX_WIDTH];
         for (int i = 0; i < w; ++i) {
             int same = (row[i] == row[i-1]) & (row[i] == row[i+1]) &
                 (row[i] == row[i-stride]) & (row[i] == row[i+stride]);
-            out[j*w+i] = same ? -1 : river;
+            result[i] = same ? -1 : river;
         }
+        memcpy(out + j*w, result, w*sizeof(int));
     }
     return 0;
 }
 
-static void generate_spawn_map(McSeedContext *ctx, Range r)
+static void generate_spawn_map(McSeedContext *ctx, Range r, int locating)
 {
     Generator *g = &ctx->overworld;
     Layer *ocean = &g->ls.layers[L_DEEP_OCEAN_256];
@@ -885,7 +906,11 @@ static void generate_spawn_map(McSeedContext *ctx, Range r)
     Layer *rivers = &g->ls.layers[L_RIVER_4];
     mapfunc_t *original_rivers = rivers->getMap;
     rivers->getMap = spawn_rivers;
-    genBiomes(g, ctx->spawn_map, r);
+    /* Ocean temperatures only replace ocean IDs. None are eligible
+     * for the spawn lottery. Resolve them if a later kernel needs one. */
+    ctx->pending_ocean_mix = locating && g->mc >= MC_1_13;
+    const Layer *entry = ctx->pending_ocean_mix ? &g->ls.layers[L_RIVER_MIX_4] : g->ls.entry_4;
+    genArea(entry, ctx->spawn_map, r.x, r.z, r.sx, r.sz);
     rivers->getMap = original_rivers;
     *ocean = original;
     ctx->spawn_area = r;
@@ -897,7 +922,7 @@ static Pos estimate_layer_spawn(McSeedContext *ctx, const Generator *g)
         (1ULL << taiga_hills) | (1ULL << wooded_hills) | (1ULL << jungle) | (1ULL << jungle_hills);
     int start = -LAYER_SPAWN_SEARCH / 4;
     Range r = {4, start, start, SPAWN_MAP_SIDE, SPAWN_MAP_SIDE, 63, 1};
-    generate_spawn_map(ctx, r);
+    generate_spawn_map(ctx, r, 1);
     uint64_t rng;
     setSeed(&rng, g->seed);
     int selected = -1, n = 0;
@@ -925,10 +950,19 @@ static const int *spawn_kernel(McSeedContext *ctx, int x, int z)
 {
     Range a = ctx->spawn_area;
     int dx = x-a.x, dz = z-a.z;
-    if (dx < 2 || dz < 2 || dx+2 >= a.sx || dz+2 >= a.sz) {
+    int refill = dx < 2 || dz < 2 || dx+2 >= a.sx || dz+2 >= a.sz;
+    if (!refill && ctx->pending_ocean_mix) {
+        for (int j = dz-2; !refill && j <= dz+2; ++j)
+            for (int i = dx-2; i <= dx+2; ++i)
+                if (isOceanic(ctx->spawn_map[j*a.sx+i])) {
+                    refill = 1;
+                    break;
+                }
+    }
+    if (refill) {
         enum { SIDE = 32 };
         a = (Range){4, x-SIDE/2, z-SIDE/2, SIDE, SIDE, 0, 1};
-        generate_spawn_map(ctx, a);
+        generate_spawn_map(ctx, a, 0);
         dx = dz = SIDE/2;
     }
     return ctx->spawn_map + dz*a.sx + dx;
@@ -992,9 +1026,41 @@ static double layer_surface(const SurfaceNoise *sn, int x, int y, int z)
     return clampedLerp(t, a, b);
 }
 
+/* If levels 7, 8 and 9 are negative, the search starts with hi=8
+ * and can only finish at or below level 7 (56 blocks). Test the two
+ * blend limits from their largest octave down. Even after Y clamping
+ * each gradient dot is <=2 and the remaining weights sum to less than
+ * the current weight. Leave a rounding margin and fall back on doubt. */
+static int below_grass(const SurfaceNoise *sn, int x, int z, double scale, double depth)
+{
+    double sx = 684.412 * sn->xzScale, sy = 684.412 * sn->yScale;
+    for (int k = 7; k <= 9; ++k) {
+        double fall = scale * (1 - 2*k/32.0 + (17./64)/40 - 0.46875 + depth);
+        if (fall >= 0)
+            return 0;
+        double lo = fall, hi = fall;
+        /* Bound the yet unsampled part of each 16-octave limit,
+         * spending at most six octaves before the exact fallback. */
+        double bound = 2.001 * (1 << sn->octmin.octcnt) / 512.0;
+        int i = sn->octmin.octcnt;
+        while (lo >= -bound || hi >= -bound) {
+            if (i <= sn->octmin.octcnt-6 || i == 0 || lo > bound || hi > bound)
+                return 0;
+            --i;
+            bound *= 0.5;
+            double weight = (1 << i) / 512.0;
+            double step = sy / (1 << i);
+            double px = x*sx / (1 << i), pz = z*sx / (1 << i);
+            lo += weight * perlin(sn->octmin.octaves+i, px, k*step, pz, step, k*step, 0);
+            hi += weight * perlin(sn->octmax.octaves+i, px, k*step, pz, step, k*step, 0);
+        }
+    }
+    return 1;
+}
+
 /* Single-column mapApproxHeight. Keep the float kernel, double reductions
  * and search order. Consecutive probes often share a height sample. */
-static float layer_height(McSeedContext *ctx, const int *center, int x, int z)
+static float layer_height(McSeedContext *ctx, const int *center, int x, int z, int grass)
 {
     const SurfaceNoise *sn = spawn_surface_noise(ctx);
     double wt = 0, ws = 0, wd = 0, d0 = 0;
@@ -1013,6 +1079,8 @@ static float layer_height(McSeedContext *ctx, const int *center, int x, int z)
     }
     double scale = 96 / ((ws/wt)*0.9 + 0.1);
     double depth = ((wd/wt)*4 - 1) / 8 * 17 / 64;
+    if (grass > 56 && below_grass(sn, x, z, scale, depth))
+        return 0;
     double off = sampleOctaveAmp(&sn->octdepth, x*200, 10, z*200, 1, 0, 1);
     off *= 65535./8000;
     if (off < 0) off *= -0.3;
@@ -1070,7 +1138,7 @@ static int layer_spawn_cell(McSeedContext *ctx, int x, int z)
     getBiomeDepthAndScale(*center, NULL, NULL, &grass);
     if (grass <= 0)
         return 0;
-    float y = layer_height(ctx, center, x, z);
+    float y = layer_height(ctx, center, x, z, grass);
     if (y < grass)
         return 0;
     save_spawn_height(ctx, y, *center);
@@ -1244,7 +1312,7 @@ int32_t mcseed_spawn(McSeedContext *context, McSeedHit *spawn, int32_t *biome_id
             if (generator->mc <= MC_1_17) {
                 const int *center = spawn_kernel(context, x, z);
                 id = *center;
-                height = layer_height(context, center, x, z);
+                height = layer_height(context, center, x, z, 0);
             } else if (mapApproxHeight(&height, &id, generator, NULL, x, z, 1, 1)) {
                 height = 64.0f;
             }
@@ -2038,8 +2106,8 @@ static BiomeTree climate_tree(int mc)
 }
 #undef TREE
 
-enum { BIOME_TILE = 256, FLAT_TILE = 64, GRID_STEP = 8, GRID_PAD = 2,
-       GRID_SIDE = BIOME_TILE / GRID_STEP + 2 * GRID_PAD + 1 };
+enum { GRID_STEP = 8, BIOME_TILE = 256 + GRID_STEP, FLAT_TILE = 64, GRID_PAD = 2,
+       CAVE_STEP = GRID_STEP / 2, GRID_SIDE = (BIOME_TILE + 2 * GRID_PAD * GRID_STEP) / CAVE_STEP + 1 };
 
 static void extend_box(ClimateBox *box, const BiomeTree *tree, uint64_t node)
 {
@@ -2138,13 +2206,11 @@ static int prepare_climate_filter(ClimateFilter *f, const BiomeNoise *bn,
 
     /* Between the planes the maximum depth advantage is half their
      * separation, squared. Outside them a contained interval cannot
-     * gain at all. A protruding target (e.g. deep dark or sulfur caves)
-     * may have an unbounded advantage, so use the exact distance below. */
+     * gain at all. Deep dark extends past the second plane, so its
+     * advantage needs the actual depth range. */
     int64_t half = (f->surface.hi[NP_DEPTH] - f->surface.lo[NP_DEPTH]) / 2;
     f->depth_slack = half * half;
-    for (int k = 0; k < NP_MAX; ++k)
-        if (f->target.lo[k] < f->surface.lo[k] || f->target.hi[k] > f->surface.hi[k])
-            f->depth_slack = INT64_MAX;
+    f->step = f->special ? CAVE_STEP : GRID_STEP;
 
     double costs[NP_MAX];
     int n = 0;
@@ -2161,9 +2227,15 @@ static int prepare_climate_filter(ClimateFilter *f, const BiomeNoise *bn,
          * supply their exact float values for the final biome lookup. */
         int width = (f->target.hi[k] < f->surface.hi[k] ? f->target.hi[k] : f->surface.hi[k])
                   - (f->target.lo[k] > f->surface.lo[k] ? f->target.lo[k] : f->surface.lo[k]);
-        costs[k] = (left || right) ? width * bn->climate[k].octA.octcnt : INFINITY;
-        if (!f->special && (left || right)) {
-            prepare_suffix(f, &bn->climate[k], k);
+        /* A cave grid needs all three spline inputs. Any other axis
+         * can be omitted only when its distance difference is zero. */
+        int grid = f->special ? (k != NP_TEMPERATURE && k != NP_HUMIDITY) ||
+            f->target.lo[k] != f->surface.lo[k] || f->target.hi[k] != f->surface.hi[k]
+            : left || right;
+        costs[k] = grid ? width * bn->climate[k].octA.octcnt : INFINITY;
+        if (grid) {
+            if (!f->special)
+                prepare_suffix(f, &bn->climate[k], k);
             f->grid_axes++;
         }
         int j = n++;
@@ -2172,6 +2244,14 @@ static int prepare_climate_filter(ClimateFilter *f, const BiomeNoise *bn,
             --j;
         }
         f->order[j] = k;
+    }
+    /* Never reject a partial sum before the last axis that can reduce it. */
+    if (f->special) {
+        for (int i = 0; i < n; ++i) {
+            int k = f->order[i];
+            if (f->target.lo[k] < f->surface.lo[k] || f->target.hi[k] > f->surface.hi[k])
+                f->last_credit = i;
+        }
     }
     return 1;
 }
@@ -2234,6 +2314,7 @@ static void prepare_grid(ClimateFilter *f, const BiomeNoise *bn)
         f->grid_axes = 0;
         return;
     }
+    f->pad = (int)ceil((max_shift + 0.01)/f->step);
     for (int i = 0; i < f->grid_axes; ++i) {
         int k = f->order[i];
         DoublePerlinNoise *p = &f->coarse[k];
@@ -2247,8 +2328,116 @@ static void prepare_grid(ClimateFilter *f, const BiomeNoise *bn)
                     (fabs(p->octA.octaves[n].amplitude) + fabs(p->octB.octaves[n].amplitude));
         }
         f->error[k] = slack + 10000 * fabs(p->amplitude) *
-            (octave_error(&p->octA, GRID_STEP) + octave_error(&p->octB, GRID_STEP*perlin_ratio));
+            (octave_error(&p->octA, f->step) + octave_error(&p->octB, f->step*perlin_ratio));
     }
+}
+
+typedef struct ClimateRange {
+    double lo, hi;
+} ClimateRange;
+
+static void include_range(ClimateRange *range, double lo, double hi)
+{
+    if (lo < range->lo) range->lo = lo;
+    if (hi > range->hi) range->hi = hi;
+}
+
+/* getSpline is cubic Hermite interpolation. The endpoint weights are
+ * 1-s and s, where s=t*t*(3-2*t) increases on [0,1]. The two derivative
+ * terms have magnitudes <= 4/27 times slope*span. Only ridge splines
+ * have nonzero slopes. Bound each intersected segment, including the
+ * linear extrapolations at both ends. The offset tree has <=4 levels,
+ * |values|<16, |slope*span|<4 on the supported noise domain. Allow 1e-4
+ * per level for the float operations and conversion of spline inputs. */
+static ClimateRange spline_range(const Spline *sp, const ClimateRange params[4])
+{
+    if (sp->len == 1) {
+        double v = ((const FixSpline *)sp)->val;
+        return (ClimateRange){v, v};
+    }
+    ClimateRange x = params[sp->typ], bounds = {INFINITY, -INFINITY};
+    int i = 0;
+    while (i + 1 < sp->len && sp->loc[i+1] < x.lo)
+        ++i;
+    ClimateRange a = spline_range(sp->val[i], params);
+    if (x.lo <= sp->loc[i] || i + 1 == sp->len) {
+        double l = (x.lo - sp->loc[i]) * sp->der[i];
+        double h = (x.hi - sp->loc[i]) * sp->der[i];
+        include_range(&bounds, a.lo + fmin(0, fmin(l,h)), a.hi + fmax(0, fmax(l,h)));
+    }
+    while (i + 1 < sp->len && x.hi >= sp->loc[i]) {
+        ClimateRange b = spline_range(sp->val[i+1], params);
+        double span = (double)sp->loc[i+1] - sp->loc[i];
+        double m = span * (fabs(sp->der[i]) + fabs(sp->der[i+1])) * (4.0/27.0);
+        double l = fmax(0, (x.lo - sp->loc[i]) / span);
+        double h = fmin(1, (x.hi - sp->loc[i]) / span);
+        l = l*l*(3-2*l);
+        h = h*h*(3-2*h);
+        include_range(&bounds, lerp(a.lo < b.lo ? l : h, a.lo, b.lo) - m,
+            lerp(a.hi < b.hi ? h : l, a.hi, b.hi) + m);
+        a = b;
+        ++i;
+    }
+    if (x.hi > sp->loc[i]) {
+        double d = sp->der[i] * (x.hi - sp->loc[i]);
+        include_range(&bounds, a.lo + fmin(d,0), a.hi + fmax(d,0));
+    }
+    return (ClimateRange){bounds.lo - 0.0001, bounds.hi + 0.0001};
+}
+
+/* A squared distance difference has its minimum at an endpoint or
+ * where the two distances vanish. Include negative differences when
+ * the cave extends beyond the surface (ice/sulfur weirdness). */
+static int64_t minimum_excess(const ClimateFilter *f, int k, int lo, int hi)
+{
+    int64_t a = axis_distance(lo, &f->target, k) - axis_distance(lo, &f->surface, k);
+    int64_t b = axis_distance(hi, &f->target, k) - axis_distance(hi, &f->surface, k);
+    if (lo <= f->target.hi[k] && hi >= f->target.lo[k] && a > 0 && b > 0)
+        return 0;
+    return a < b ? a : b;
+}
+
+static double ridge(double w)
+{
+    return -(fabs(fabs(w) - 0.6666667) - 0.33333334) * 3;
+}
+
+/* Bound all shifted points in this cell and all requested quart heights.
+ * A depth advantage can peak only at an endpoint or at the switch of
+ * nearest surface plane. Keep ties, including 26.4's half-open planes. */
+static int possible_cave_cell(const ClimateFilter *f, const Spline *sp, Range r,
+    const double a[NP_MAX], const double b[NP_MAX], const double c[NP_MAX], const double d[NP_MAX])
+{
+    int64_t excess = 0;
+    ClimateRange params[4] = {0};
+    for (int j = 0; j < f->grid_axes; ++j) {
+        int k = f->order[j];
+        double lo = fmin(fmin(a[k], b[k]), fmin(c[k], d[k])) - f->error[k];
+        double hi = fmax(fmax(a[k], b[k]), fmax(c[k], d[k])) + f->error[k];
+        excess += minimum_excess(f, k, (int)floor(lo), (int)ceil(hi));
+        if (k == NP_CONTINENTALNESS || k == NP_EROSION || k == NP_WEIRDNESS) {
+            int p = k == NP_CONTINENTALNESS ? SP_CONTINENTALNESS :
+                k == NP_EROSION ? SP_EROSION : SP_WEIRDNESS;
+            params[p] = (ClimateRange){lo/10000, hi/10000};
+        }
+    }
+    if (f->target.hi[NP_DEPTH] <= f->surface.hi[NP_DEPTH] && excess > f->depth_slack)
+        return 0;
+    ClimateRange w = params[SP_WEIRDNESS];
+    double u = ridge(w.lo), v = ridge(w.hi);
+    ClimateRange peaks = {fmin(u,v), fmax(u,v)};
+    if (w.lo <= 0 && w.hi >= 0)
+        include_range(&peaks, ridge(0), ridge(0));
+    if ((w.lo <= 0.6666667 && w.hi >= 0.6666667) || (w.lo <= -0.6666667 && w.hi >= -0.6666667))
+        peaks.hi = 1.000001;
+    params[SP_RIDGES] = (ClimateRange){peaks.lo - 0.00001, peaks.hi + 0.00001};
+    ClimateRange offsets = spline_range(sp, params);
+    double bias = 1 - 83.0/160 + 0.015;
+    int lo = (int)floor(10000 * (bias - (r.y+r.sy-1)/32.0 + offsets.lo)) - 2;
+    int hi = (int)ceil(10000 * (bias - r.y/32.0 + offsets.hi)) + 2;
+    int mid = (f->surface.lo[NP_DEPTH] + f->surface.hi[NP_DEPTH]) / 2;
+    return cave_possible(f, lo, excess) || cave_possible(f, hi, excess) ||
+        (lo <= mid && hi >= mid - f->exclusive_max && excess <= f->depth_slack);
 }
 
 typedef struct ClimateGrid {
@@ -2259,24 +2448,42 @@ typedef struct ClimateGrid {
 
 /* A common outside half-space at all four corners excludes a grid cell.
  * Dilate the surviving cells by the maximum horizontal shift. */
-static int climate_grid(const ClimateFilter *f, Range r, ClimateGrid *grid)
+static int climate_grid(const ClimateFilter *f, const Spline *sp, Range r, ClimateGrid *grid,
+    int anchor_x, int anchor_z, uint32_t radius)
 {
-    grid->x = r.x - GRID_PAD*GRID_STEP;
-    grid->z = r.z - GRID_PAD*GRID_STEP;
+    grid->x = r.x - f->pad*f->step;
+    grid->z = r.z - f->pad*f->step;
     uint16_t prev[GRID_SIDE] = {0};
-    int w = (r.sx + GRID_STEP-1)/GRID_STEP + 2*GRID_PAD;
-    int h = (r.sz + GRID_STEP-1)/GRID_STEP + 2*GRID_PAD;
+    int w = (r.sx + f->step-1)/f->step + 2*f->pad;
+    int h = (r.sz + f->step-1)/f->step + 2*f->pad;
+    /* A corner can influence at most one grid step plus the maximum
+     * horizontal shift in each direction. Include all four blocks in
+     * the outermost quart before intersecting with the search circle. */
+    int reach = 4 * (f->pad+1) * f->step;
+    double corners[2][GRID_SIDE][NP_MAX];
     int any = 0;
     for (int j = 0; j <= h; ++j) {
         uint16_t left = 0, diagonal = 0;
         for (int i = 0; i <= w; ++i) {
-            int x = grid->x + i*GRID_STEP;
-            int z = grid->z + j*GRID_STEP;
+            int x = grid->x + i*f->step;
+            int z = grid->z + j*f->step;
+            int64_t bx = (int64_t)x*4, bz = (int64_t)z*4;
+            int nx = clamp_i64_to_i32(clamp_i64(anchor_x, bx-reach, bx+reach+3));
+            int nz = clamp_i64_to_i32(clamp_i64(anchor_z, bz-reach, bz+reach+3));
+            if (!within_radius(nx, nz, anchor_x, anchor_z, radius)) {
+                diagonal = prev[i];
+                prev[i] = left = UINT16_MAX;
+                continue;
+            }
             uint16_t outside = 0;
             for (int a = 0; a < f->grid_axes; ++a) {
                 int k = f->order[a];
                 double value;
                 const DoublePerlinNoise *p = &f->coarse[k];
+                if (f->special) {
+                    corners[j&1][i][k] = 10000 * climate_plane(p, x, z);
+                    continue;
+                }
                 int n = p->octA.octcnt;
                 if (f->bounded[k] && n > 0 && n == p->octB.octcnt) {
                     /* Omitted octaves already occur in the suffix. */
@@ -2290,16 +2497,20 @@ static int climate_grid(const ClimateFilter *f, Range r, ClimateGrid *grid)
                     if (value - f->error[k] > f->target.hi[k]) outside |= 2u << (2*a);
                 }
             }
-            if (i && j && !(outside & left & diagonal & prev[i])) {
+            int candidate = i && j && left != UINT16_MAX && diagonal != UINT16_MAX &&
+                prev[i] != UINT16_MAX && !(outside & left & diagonal & prev[i]);
+            diagonal = prev[i];
+            prev[i] = left = outside;
+            if (candidate && (!f->special || possible_cave_cell(f, sp, r,
+                    corners[j&1][i], corners[j&1][i-1],
+                    corners[1-(j&1)][i], corners[1-(j&1)][i-1]))) {
                 any = 1;
                 grid->shifted[j-1][i-1] = 1;
-                int i0 = i > 2*GRID_PAD ? i - 1 - 2*GRID_PAD : 0;
-                int j0 = j > 2*GRID_PAD ? j - 1 - 2*GRID_PAD : 0;
+                int i0 = i > 2*f->pad ? i - 1 - 2*f->pad : 0;
+                int j0 = j > 2*f->pad ? j - 1 - 2*f->pad : 0;
                 for (int b = j0; b < j; ++b)
                     memset(&grid->possible[b][i0], 1, i-i0);
             }
-            diagonal = prev[i];
-            prev[i] = left = outside;
         }
     }
     return any;
@@ -2360,7 +2571,7 @@ static int climate_column(const ClimateFilter *f, const ClimateGrid *grid,
     double px = x + biome_plane(bn, NP_SHIFT, x, z)*4.0;
     double pz = z + biome_shift_z(bn, z, x)*4.0;
     if (f->grid_axes) {
-        int i = (int)((px-grid->x)/GRID_STEP), j = (int)((pz-grid->z)/GRID_STEP);
+        int i = (int)((px-grid->x)/f->step), j = (int)((pz-grid->z)/f->step);
         if (!grid->shifted[j][i])
             return 0;
     }
@@ -2378,7 +2589,8 @@ static int climate_column(const ClimateFilter *f, const ClimateGrid *grid,
         np[k] = (int64_t)(10000.0F * values[k]);
         if (f->special) {
             *excess += axis_distance(np[k], &f->target, k) - axis_distance(np[k], &f->surface, k);
-            if (*excess > f->depth_slack)
+            if (i >= f->last_credit && f->target.hi[NP_DEPTH] <= f->surface.hi[NP_DEPTH] &&
+                *excess > f->depth_slack)
                 return 0;
         } else if (np[k] < f->target.lo[k] || np[k] > f->target.hi[k]) {
             return 0;
@@ -2516,7 +2728,10 @@ int32_t mcseed_find_biomes(
             if (total == limit && (!capacity || !earlier(first, hits[capacity-1])))
                 goto done;
             ClimateGrid grid = {0};
-            if (filter.grid_axes && !climate_grid(&filter, r, &grid))
+            if (filter.special)
+                r.sy = (int)(qy_max - qy_min + 1);
+            if (filter.grid_axes && !climate_grid(&filter, generator->bn.sp, r, &grid,
+                    anchor_x, anchor_z, radius))
                 continue;
             int *flat = modern ? NULL : flat_biomes(context, generator, r);
             if (!modern && !flat)
@@ -2525,8 +2740,8 @@ int32_t mcseed_find_biomes(
                 int qz = r.z + j;
                 int nz = near_cell(anchor_z, qz);
                 for (int i = 0; i < r.sx; ++i) {
-                    if (filter.grid_axes && !grid.possible[j/GRID_STEP][i/GRID_STEP]) {
-                        i += GRID_STEP - 1 - i%GRID_STEP;
+                    if (filter.grid_axes && !grid.possible[j/filter.step][i/filter.step]) {
+                        i += filter.step - 1 - i%filter.step;
                         continue;
                     }
                     int qx = r.x + i;
@@ -2948,8 +3163,11 @@ static McSeedTerrainColumn *terrain_noise_column(McSeedContext *ctx, int cx, int
     sampleNoiseParameters(&tn->g.bn, cx, cz, np);
     col->depth = getSpline(tn->g.bn.sp, np) - 0.50375f;
     col->factor = getSpline(tn->factorSpline, np);
-    double jagged = sampleDoublePerlin(&tn->noises[OTP_JAGGED], cx*6000.0, 0, cz*6000.0);
-    col->jagged = (jagged >= 0 ? jagged : jagged / 2) * getSpline(tn->jaggednessSpline, np);
+    col->jagged = getSpline(tn->jaggednessSpline, np);
+    if (col->jagged != 0) {
+        double jagged = sampleDoublePerlin(&tn->noises[OTP_JAGGED], cx*6000.0, 0, cz*6000.0);
+        col->jagged *= jagged >= 0 ? jagged : jagged / 2;
+    }
 
     /* slideOverworld is negative from Y=256. Below it, a negative
      * sloped_cheese uses min(sloped_cheese, 5*entrances), and the
@@ -2999,15 +3217,22 @@ static int32_t village_surface_height(void *opaque, int32_t x, int32_t z)
     /* The original bridge kept four pointers into a 256-slot map. In
      * case of aliasing the last corner won. Preserve that observable
      * layout even though the new cache itself cannot alias neighbours. */
-    for (int i = 3; i >= 0; --i) {
-        int qx = cx + (i >> 1), qz = cz + (i & 1);
-        slots[i] = terrain_column_hash(qx, qz) & (MCSEED_ORIGINAL_COLUMN_SLOTS - 1);
-        cols[i] = NULL;
+    for (int i = 0; i < 4; ++i)
+        slots[i] = terrain_column_hash(cx + (i >> 1), cz + (i & 1)) &
+            (MCSEED_ORIGINAL_COLUMN_SLOTS - 1);
+    /* At a lattice boundary lerp(0,a,b) is exactly a. Resolve the
+     * original slot aliases first, including zero-weight corners. */
+    int active = (dx != 0 ? 2 : 0) | (dz != 0 ? 1 : 0);
+    for (int i = 0; i < 4; ++i) {
+        if ((i & active) != i) {
+            cols[i] = cols[i & active];
+            continue;
+        }
+        int last = i;
         for (int j = i + 1; j < 4; ++j)
             if (slots[i] == slots[j])
-                cols[i] = cols[j];
-        if (!cols[i])
-            cols[i] = terrain_noise_column(ctx, qx, qz);
+                last = j;
+        cols[i] = terrain_noise_column(ctx, cx + (last >> 1), cz + (last & 1));
         if (cols[i]->top > top)
             top = cols[i]->top;
     }
@@ -3299,16 +3524,20 @@ static uint16_t legacy_village_selector_mask(
 
 static int32_t generate_legacy_village(McSeedContext *context, Pos parent, int biome, VillageQuery *query)
 {
-    (void)biome;
     _Static_assert(MCSEED_PIECE_BUFFER_CAPACITY >= MCSEED_JIGSAW_BUFFER_CAPACITY,
                    "legacy village scratch buffer too small");
     StructureVariant variant;
     context->stronghold_pieces = 0; /* shares piece_buffer */
+    Layer *ocean = &context->overworld.ls.layers[L_DEEP_OCEAN_256];
+    Layer saved = *ocean;
+    ocean->getMap = spawn_ocean_map;
+    ocean->data = context;
     int count = mcseed_scan_legacy_village(
         &context->overworld, parent, context->piece_buffer,
         MCSEED_JIGSAW_BUFFER_CAPACITY, &variant, &context->biomes,
-        query ? query->legacy_mask : 0, query ? query->remaining : 0
+        biome, query ? query->legacy_mask : 0, query ? query->remaining : 0
     );
+    *ocean = saved;
     if (!query)
         return count;
     for (int i = 0; i < count; i++) {
@@ -3624,6 +3853,69 @@ typedef struct StrongholdCandidate {
     uint64_t rng, distance, lower, remaining_min;
 } StrongholdCandidate;
 
+enum { LOCATE_RADIUS = STRONGHOLD_RADIUS / 4, LOCATE_SIDE = 2 * LOCATE_RADIUS + 1 };
+
+typedef struct LocateRow {
+    double x[LOCATE_SIDE], z[LOCATE_SIDE];
+    double xmin, xmax, zmin, zmax;
+} LocateRow;
+
+/* Most low-frequency octaves put the complete shifted row in one
+ * lattice cell. The eight gradients and the Y interpolation are then
+ * constant. Keep lerp3 and the original octave accumulation order. */
+static void locate_octave(const PerlinNoise *p, const LocateRow *row, double *out)
+{
+    double f = p->lacunarity;
+    double ix = floor(row->xmin*f + p->a), iz = floor(row->zmin*f + p->c);
+    if (row->xmax*f + p->a >= ix+1 || row->zmax*f + p->c >= iz+1) {
+        for (int i = 0; i < LOCATE_SIDE; ++i)
+            out[i] += climate_octave(p, row->x[i], row->z[i]);
+        return;
+    }
+    PerlinCell cell = perlin_cell(p->d, (int64_t)ix, p->h2, (int64_t)iz);
+    for (int i = 0; i < LOCATE_SIDE; ++i) {
+        double x = (row->x[i]*f + p->a) - ix, z = (row->z[i]*f + p->c) - iz;
+        out[i] += p->amplitude * interpolate_cell(p->d, cell, x, p->d2, z, p->t2);
+    }
+}
+
+static void locate_row(const BiomeNoise *bn, int x, int z, float values[NP_MAX][LOCATE_SIDE])
+{
+    LocateRow a, b;
+    a.xmin = a.zmin = INFINITY;
+    a.xmax = a.zmax = -INFINITY;
+    for (int i = 0; i < LOCATE_SIDE; ++i) {
+        a.x[i] = x+i + biome_plane(bn, NP_SHIFT, x+i, z)*4;
+        a.z[i] = z + biome_shift_z(bn, z, x+i)*4;
+        b.x[i] = a.x[i] * perlin_ratio;
+        b.z[i] = a.z[i] * perlin_ratio;
+        if (a.x[i] < a.xmin) a.xmin = a.x[i];
+        if (a.x[i] > a.xmax) a.xmax = a.x[i];
+        if (a.z[i] < a.zmin) a.zmin = a.z[i];
+        if (a.z[i] > a.zmax) a.zmax = a.z[i];
+    }
+    b.xmin = a.xmin * perlin_ratio;
+    b.xmax = a.xmax * perlin_ratio;
+    b.zmin = a.zmin * perlin_ratio;
+    b.zmax = a.zmax * perlin_ratio;
+    for (int k = 0; k < NP_MAX; ++k) {
+        if (k == NP_DEPTH) continue;
+        const DoublePerlinNoise *p = &bn->climate[k];
+        if (bn->mc >= MC_26_3) {
+            for (int i = 0; i < LOCATE_SIDE; ++i)
+                values[k][i] = (float)sampleNoiseStack(p, a.x[i], 0, a.z[i]);
+            continue;
+        }
+        double left[LOCATE_SIDE] = {0}, right[LOCATE_SIDE] = {0};
+        for (int i = 0; i < p->octA.octcnt; ++i)
+            locate_octave(p->octA.octaves+i, &a, left);
+        for (int i = 0; i < p->octB.octcnt; ++i)
+            locate_octave(p->octB.octaves+i, &b, right);
+        for (int i = 0; i < LOCATE_SIDE; ++i)
+            values[k][i] = (float)((left[i] + right[i])*p->amplitude);
+    }
+}
+
 /* Specialize locateBiome for y=0. Preserve the complete Z/X walk, the
  * float-to-integer conversions, and every reservoir draw, even on ties. */
 static Pos locate_stronghold(const LocateClimate *c, const BiomeNoise *bn,
@@ -3632,17 +3924,18 @@ static Pos locate_stronghold(const LocateClimate *c, const BiomeNoise *bn,
     Pos p = candidate->approx;
     uint64_t rng = candidate->rng, dat = 0;
     int found = 0;
-    enum { R = STRONGHOLD_RADIUS / 4 };
-    for (int j = -R; j <= R; ++j) {
-        for (int i = -R; i <= R; ++i) {
-            int x = (candidate->approx.x >> 2)+i, z = (candidate->approx.z >> 2)+j;
-            double px = x + biome_plane(bn, NP_SHIFT, x, z)*4;
-            double pz = z + biome_shift_z(bn, z, x)*4;
+    int x0 = (candidate->approx.x >> 2) - LOCATE_RADIUS;
+    int z0 = (candidate->approx.z >> 2) - LOCATE_RADIUS;
+    for (int j = 0; j < LOCATE_SIDE; ++j) {
+        float row[NP_MAX][LOCATE_SIDE];
+        locate_row(bn, x0, z0+j, row);
+        for (int i = 0; i < LOCATE_SIDE; ++i) {
+            int x = x0+i, z = z0+j;
             float values[NP_MAX];
             int64_t np[NP_MAX];
             for (int k = 0; k < NP_MAX; ++k) {
                 if (k == NP_DEPTH) continue;
-                values[k] = (float)biome_plane(bn, k, px, pz);
+                values[k] = row[k][i];
                 np[k] = (int64_t)(10000.0F * values[k]);
             }
             float depth = (float)(1.0 - 83.0/160.0 + climate_offset(bn, values));
@@ -3930,7 +4223,13 @@ int32_t mcseed_find_structure_pieces(
             generator = generator_for_dimension(context, info->dimension);
             if (!generator)
                 return -3;
-            viable = viable_start(context, info, generator, position);
+            if (info->id == MCSEED_ID_VILLAGE && context->version->legacy_village) {
+                /* Pass a known start biome or defer its layer lookup until
+                 * after the layout's initial weight draw. */
+                viable = cached_layer_biome(context, (position.x >> 2)+2, (position.z >> 2)+2);
+            } else {
+                viable = viable_start(context, info, generator, position);
+            }
             if (!viable)
                 continue;
             status = evaluate_piece_candidate(

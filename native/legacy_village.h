@@ -30,10 +30,11 @@ int *mcseed_biome_buffer(McSeedBiomeCache *cache, const Generator *g, Range area
 
 /* A zero mask and zero limit request start validity only. With a nonzero
  * mask the scan may discard layouts that cannot contain any matching type.
- * The caller owns the reusable biome buffer. */
+ * Pass the cached 1:4 biome at chunk offset (8,8), or none to sample it
+ * after the weight draw. The caller owns the reusable biome buffer. */
 int mcseed_scan_legacy_village(
     const Generator *generator, Pos parent, Piece *pieces, int capacity,
-    StructureVariant *variant, McSeedBiomeCache *cache, uint16_t mask, uint64_t limit
+    StructureVariant *variant, McSeedBiomeCache *cache, int start_biome, uint16_t mask, uint64_t limit
 );
 
 /**

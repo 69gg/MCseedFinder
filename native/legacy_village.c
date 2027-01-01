@@ -306,7 +306,7 @@ int *mcseed_biome_buffer(McSeedBiomeCache *cache, const Generator *g, Range area
 
 static int generate(
     const Generator *g, Pos parent, Piece *pieces, int capacity, StructureVariant *variant,
-    McSeedBiomeCache *cache, uint16_t mask, uint64_t limit, int need_style
+    McSeedBiomeCache *cache, int start_biome, uint16_t mask, uint64_t limit, int need_style
 )
 {
     const int margin = BIOME_RADIUS + 2;
@@ -340,6 +340,16 @@ static int generate(
             if (v.remaining[i])
                 possible |= 1u << i;
         if (!(possible & mask))
+            return 0;
+    }
+    if (!need_style) {
+        /* Through 1.12 the village start tests the river-mix quart at
+         * chunk offset (8,8). A viable ID comes from shore via zoom and
+         * smooth: neither these layers nor the river mix can create a
+         * new village biome. The earlier shore veto is thus redundant. */
+        if (start_biome == none)
+            start_biome = getBiomeAt(g, 4, (parent.x >> 2)+2, 0, (parent.z >> 2)+2);
+        if (!isViableFeatureBiome(g->mc, Village, start_biome))
             return 0;
     }
     if (g->mc < MC_1_10) {
@@ -382,10 +392,10 @@ static int generate(
 
 int mcseed_scan_legacy_village(
     const Generator *g, Pos parent, Piece *pieces, int capacity, StructureVariant *variant,
-    McSeedBiomeCache *cache, uint16_t mask, uint64_t limit
+    McSeedBiomeCache *cache, int start_biome, uint16_t mask, uint64_t limit
 )
 {
-    return generate(g, parent, pieces, capacity, variant, cache, mask, limit, 0);
+    return generate(g, parent, pieces, capacity, variant, cache, start_biome, mask, limit, 0);
 }
 
 int mcseed_generate_legacy_village(
@@ -393,7 +403,7 @@ int mcseed_generate_legacy_village(
 )
 {
     McSeedBiomeCache cache = {0};
-    int count = generate(g, parent, pieces, capacity, variant, &cache, 0, UINT64_MAX, 1);
+    int count = generate(g, parent, pieces, capacity, variant, &cache, none, 0, UINT64_MAX, 1);
     free(cache.data);
     return count;
 }

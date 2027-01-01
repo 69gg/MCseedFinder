@@ -77,6 +77,9 @@ struct McJigsawWorkspace {
     McJigsawPieceState states[MCJIGSAW_PIECE_CAPACITY];
     size_t state_count;
     size_t next_state;
+    /* Indexed by element within this village. Larger custom pools simply
+     * compute the metadata on demand. */
+    int expansion[MCJIGSAW_MAX_POOL_TEMPLATES];
 };
 
 typedef struct McJigsawWorkspace McJigsawEnvironment;
@@ -525,6 +528,33 @@ static int expansion_height(
     return pool->max_height > fallback->max_height ? pool->max_height : fallback->max_height;
 }
 
+/* Rotation preserves containment of every adjoining block. Compute
+ * expansion in local coordinates once, independently of shuffle order. */
+static int template_expansion(McJigsawEnvironment *env, uint16_t id)
+{
+    const McJigsawElementData *element = &env->data->elements[id];
+    if (id < MCJIGSAW_MAX_POOL_TEMPLATES && env->expansion[id])
+        return env->expansion[id] - 1;
+    int ok = 1, height = 0;
+    McJigsawVector origin = {0};
+    McJigsawBox box = element_box(element, origin, 0, &ok);
+    if (!ok || element->connector_count > MCJIGSAW_MAX_CONNECTORS)
+        return -1;
+    if (box.max_y - box.min_y + 1 <= 16) {
+        for (uint16_t i = 0; i < element->connector_count; ++i) {
+            McJigsawConnector connector;
+            if (!transformed_connector(env->data, id, i, origin, 0, &connector))
+                return -1;
+            int h = expansion_height(env, &connector, &box);
+            if (h > height)
+                height = h;
+        }
+    }
+    if (id < MCJIGSAW_MAX_POOL_TEMPLATES)
+        env->expansion[id] = height + 1;
+    return height;
+}
+
 static int try_placing_children(
     McJigsawEnvironment *environment,
     uint16_t source_piece_id,
@@ -602,6 +632,7 @@ static int try_placing_children(
                 return 0;
         }
 
+        uint64_t rejected[MCJIGSAW_MAX_POOL_TEMPLATES / 64] = {0};
         for (target_template_order = 0;
              target_template_order < target_template_count;
              target_template_order++) {
@@ -609,51 +640,38 @@ static int try_placing_children(
             const McJigsawElementData *target_element;
             uint8_t rotations[4] = {0, 1, 2, 3};
             size_t rotation_order;
-            int expand_to = 0;
+
             if (target_element_id >= environment->data->element_count)
                 return 0;
             target_element = &environment->data->elements[target_element_id];
             if (target_element->kind == MCJIGSAW_ELEMENT_EMPTY)
                 break;
             shuffle_u8(rotations, 4, &environment->random);
+            /* A repeated weight after a full failure retries exactly the
+             * same placements. Consume all four connector shuffles, even
+             * rejection draws in nextInt, without repeating the geometry. */
+            if (target_element_id < MCJIGSAW_MAX_POOL_TEMPLATES) {
+                uint64_t *word = &rejected[target_element_id / 64];
+                uint64_t bit = UINT64_C(1) << (target_element_id % 64);
+                if (*word & bit) {
+                    for (int r = 0; r < 4; ++r)
+                        for (int n = target_element->connector_count; n > 1; --n)
+                            nextInt(&environment->random, n);
+                    continue;
+                }
+                *word |= bit;
+            }
+            int expand_to = template_expansion(environment, target_element_id);
+            if (expand_to < 0)
+                return 0;
 
             for (rotation_order = 0; rotation_order < 4; rotation_order++) {
                 uint8_t target_rotation = rotations[rotation_order];
                 uint16_t target_indices[MCJIGSAW_MAX_CONNECTORS];
                 size_t target_count;
                 size_t target_order;
-                McJigsawBox hack_box = element_box(
-                    target_element,
-                    (McJigsawVector){0, 0, 0},
-                    target_rotation,
-                    &ok
-                );
-                if (!ok || !shuffled_connectors(
-                        environment,
-                        target_element_id,
-                        target_indices,
-                        &target_count))
+                if (!shuffled_connectors(environment, target_element_id, target_indices, &target_count))
                     return 0;
-
-                /* Rotating a template preserves connector containment and
-                 * expansion height. Still shuffle every rotation for RNG. */
-                if (!rotation_order && hack_box.max_y - hack_box.min_y + 1 <= 16) {
-                    for (target_order = 0; target_order < target_count; target_order++) {
-                        McJigsawConnector connector;
-                        int height;
-                        if (!transformed_connector(
-                                environment->data,
-                                target_element_id,
-                                target_indices[target_order],
-                                (McJigsawVector){0, 0, 0},
-                                target_rotation,
-                                &connector))
-                            return 0;
-                        height = expansion_height(environment, &connector, &hack_box);
-                        if (height > expand_to)
-                            expand_to = height;
-                    }
-                }
 
                 for (target_order = 0; target_order < target_count; target_order++) {
                     McJigsawConnector target_connector;
@@ -868,6 +886,7 @@ int32_t mcjigsaw_generate_until(
         return -1;
     if (capacity > MCJIGSAW_PIECE_CAPACITY)
         capacity = MCJIGSAW_PIECE_CAPACITY;
+    memset(environment->expansion, 0, sizeof(environment->expansion));
     environment->piece_count = 0;
     environment->space_count = 0;
     environment->occupation_count = 0;

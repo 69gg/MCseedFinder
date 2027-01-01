@@ -37,7 +37,9 @@ void mcseed_context_set_seed(McSeedContext *context, uint64_t seed);
 /** Restore the exact horizontal spawn previously computed for this seed. */
 void mcseed_context_set_spawn_anchor(McSeedContext *context, int32_t x, int32_t z);
 
-/** A null biome_id requests only X/Z, deferring height and biome until needed. */
+/** A null biome_id requests only X/Z, deferring height and biome until needed.
+ * A legacy estimate retains its layer map and RNG until the seed changes.
+ * Ocean variants are resolved on demand before reading a coastal kernel. */
 int32_t mcseed_spawn(
     McSeedContext *context,
     McSeedHit *spawn,
@@ -108,6 +110,8 @@ int32_t mcseed_piece_selector_valid(int32_t version_id, int32_t structure_id, co
 /**
  * Count intersecting quart cells, capped at limit. Witnesses are always
  * returned in Y/Z/X scan order, independent of the internal tile order.
+ * Both Y endpoints are inclusive. Modern cave pruning bounds the whole
+ * interval in quart coordinates and verifies surviving cells exactly.
  * A null hits pointer requests the count and limit flag only.
  */
 int32_t mcseed_find_biomes(
