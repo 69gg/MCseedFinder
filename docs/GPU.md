@@ -110,7 +110,7 @@ The CPU and GPU first test required placements at the origin, fixed coordinates 
 - In 1.16.5, Cubiomes uses its 1.13–1.17 search. Each axis of `locateBiome(0, 63, 0, 256)` lies in [−256, 256] on a four-block grid, including the fallback of 8. Chunk alignment subtracts at most 12, the spiral moves [−15, 16] chunks, and samples add 0, 4, 8 or 12. Refinement therefore shifts each axis by [−252, 268], including the chunk-centre fallback. Final coordinates have magnitude at most 524 per axis. The horizontal bounds are `ceil(√2 × 268) = 380` from the estimate and `ceil(√2 × 524) = 742` from the origin. Projecting with `ceil(r / 8) + 2` gives 50 and 95 in the Nether. The GPU tests origin envelopes and pairs, the CPU estimates spawn, the CPU checks the estimate envelope and refines survivors while its biome map is still cached. The version still reports `gpu_spawn: false`.
 - With a proven envelope, one `spawn` structure and one `nether_spawn` structure suffice for a pair. The planner ranks potential shared Overworld placements by scan area and region density, projecting with floor division by eight. It skips dense optional pair scans while retaining individual tests and exact validation.
 
-`find` compiles a separate order for short-circuiting conjunctions. It prioritizes inexpensive fixed anchors, small structure searches and cheap pieces. When the gateway search radius exceeds the exit margin, real terrain validation follows inexpensive starts and legacy village checks, ahead of Jigsaw villages and broad biome scans. Workers initialize dimensions on demand and defer spawn height and biome until a condition or report needs them. Reports retain the condition groups and use their own display order.
+`find` compiles a separate order for short-circuiting conjunctions. It initially prioritizes inexpensive fixed anchors, small structure searches and cheap pieces. When the gateway search radius exceeds the exit margin, real terrain validation follows inexpensive starts and legacy village checks, ahead of Jigsaw villages and broad biome scans. Workers initialize dimensions on demand and defer spawn height and biome until a condition or report needs them. Reports retain the condition groups and preserve field declaration order.
 
 ### Village searches
 
@@ -131,9 +131,17 @@ On all three legacy releases the CPU builds the layout even for `structure_near`
 ### Filters shared by CUDA and ROCm
 
 - **Nether placement pairs.** A fortress and a bastion on the same grid cannot occupy one start. When both are required around `nether_spawn` and the fortress radius contains the bastion radius, the planner adds the strongest contained bastion minimum to the required number of candidate starts. Alternatives in one `any_of` do not add up.
-- **Climate grids.** For a required Overworld `biome_near`, the kernel reuses low-frequency grid vertices across neighboring cells. Each partial octave sum includes bounds for the remaining octaves and interpolation error. A cell can be discarded when all four corners fall outside the same side of a target interval even with these margins. With multiple placement predicates, the planner leaves the area scan to CPU validation.
+- **Climate grids.** For a required Overworld `biome_near`, the kernel reuses low-frequency grid vertices across neighboring cells. Each partial octave sum includes bounds for the remaining octaves and interpolation error. A cell can be discarded when all four corners fall outside the same side of a target interval even with these margins. Multiple placement predicates can coexist with area scans.
 - **Spawn biome.** The estimator can test one required `spawn_biome` with selective bounds using its existing Perlin tables. The grid covers the entire possible refinement area including horizontal noise shifts. The CPU checks the actual biome at the refined surface. Try `mcseed-finder find --spawn-biome plains,forest --count 3 --accelerator auto`.
 - **End city foundations.** For eligible `end_city` starts, the kernel reuses a 3×3 grid of density columns to bound the height at four rotated corners. One corner unable to reach the required height of 60 rules out that start. The kernel accounts for the legacy column offset and leaves uncertain candidates to the CPU.
+
+### Cave grids and sample reuse
+
+For `ice_caves`, `sulfur_caves`, `dripstone_caves`, `deep_dark` and `lush_caves` where available, the GPU uses the inclusive interval `[y_min, y_max]` and terrain offset splines to bound the depth advantage of each target climate tree leaf over the nearest surface plane. A cell is excluded only if no target leaf can make up its horizontal climate distance penalty at any requested height. Ties and uncertain cases survive.
+
+For a single target that fits the grid buffer, the GPU returns a coarse bitmask and the index of the first potentially matching group in row-major order. The CPU skips the excluded prefix and uses the mask for the rest of the disk. A batch carries at most one such grid per candidate. Multiple targets in one predicate or an oversized radius disable grid export for that predicate. The CPU builds its own grid as needed and verifies remaining columns exactly.
+
+The native fused kernel can test multiple required area predicates in one launch. Each seed’s thread block initializes the required Perlin permutation tables once or reuses cached spawn tables within the VRAM budget. The first failed predicate ends the scan for that seed. Adjacent surface scans can reuse coordinate shifts (`shift`) at shared points. Consecutive single-tile cave scans with the same anchor and radius can share grid vertices. The current `find` scheduler submits area predicates as separate stages so it can reorder or pause them independently.
 
 ### CPU work around the GPU stages
 
@@ -168,7 +176,7 @@ The GPU filters 20 random-region families in 26.2 and 21 from 26.3 onward, inclu
 - Biomes, full terrain, and spawn biome checks.
 - Nearest stronghold and preset End portal eye counts.
 - Final evaluation of Jigsaw, legacy village and other structure pieces.
-- `any`, `not`, and max-count-only exclusion predicates.
+- Full `any` and `not` semantics and upper count limits. The planner can still extract necessary checks that cover every alternative or follow from a negated limit.
 
 Positive piece conditions safely offload the necessary parent-structure existence check while piece generation and verification remain on the CPU. If an "any of structures" condition contains a non-offloadable family, the whole condition stays on CPU rather than partially offloading to prevent false negatives.
 
@@ -178,9 +186,13 @@ Check the reported retention at each stage. Selective placements or climate rang
 
 Within a query, prefilter, coarse, and exact stages sort predicates by scan area and estimated placement density so selective predicates short-circuit early. Stronghold rings advance RNG sequentially per seed and are placed after cheaper random-spread checks, parallelized across seeds by the GPU without entering inapplicable random-spread pair scans. Reordering only permutes required AND predicates and preserves semantics.
 
+Before and after spawn preparation, `find` ranks independent filters within each queue by measured mean time per candidate divided by rejection rate. Spawn dependencies stay fixed. If a stage rejects at most 0.5% of inputs and costs more than the estimated CPU validation it saves for three consecutive batches, the scheduler skips 16 batches before retrying it. A stage exporting a reusable cave grid is exempt because it also reduces validation work for survivors.
+
+Use `--progress` to inspect order changes and pauses. [CPU validation](OPTIMIZATIONS.md#planning-and-online-feedback) also adapts within `all`. Online feedback runs by default, while `--warmup` and `--auto-tune` remain off.
+
 `--threads` controls parallelism for survivor spawn refinement and exact CPU validation in GPU mode and can generally stay at the system default. Work is split into more shards than threads and pulled dynamically so idle cores pick up remaining long-tail chunks.
 
-`--gpu-memory-limit-mb N` or `search.gpu_memory_limit_mb` caps pipeline allocations in MiB (1048576 bytes each). The backend charges every plan's resident tables and spawn configuration, then shrinks the batch as needed to reserve candidates, masks and indices across all stages. Remaining space holds a partial or full Perlin cache. The inner pass recomputes uncached slots. Driver context and pinned host memory are separate. Omitting the limit uses available device memory.
+`--gpu-memory-limit-mb N` or `search.gpu_memory_limit_mb` caps pipeline allocations in MiB (1048576 bytes each). The backend charges every plan's resident tables, terrain splines and spawn configuration, then shrinks the batch as needed to reserve candidates, masks, cave grids and indices across all stages. Remaining space holds a partial or full Perlin cache. The inner pass recomputes uncached slots. Driver context and pinned host memory are separate. Omitting the limit uses available device memory.
 
 `--auto-tune` warms up, then compares the original budget with a smaller cache budget. Each trial releases its GPU contexts before the next one starts. The winner keeps the device and formal search window. To specify candidates, run `python3 scripts/autotune.py --backend rocm --structure-near village:128 --gpu-memory-limits-mb 16,64,256`. Use `--backend cuda` for CUDA.
 

@@ -355,6 +355,14 @@ Supported conditions:
 
 `anchor` can be `origin`, `spawn`, `nether_spawn`, `end_gateway`, or custom coordinates such as `{"x": 1200, "z": -300}`. `end_gateway` refers to the outer-island exit linked to the first main-island End gateway created after the first Ender Dragon kill (alias `end_gateway_exit`). End conditions use this anchor where available and default to `origin` otherwise. Explicit `origin` always selects `(0, 0)`. Use `min_count: 0, max_count: 0` to express "must not appear within radius". Config parsing uses strict field validation (`deny_unknown_fields`), so typos fail immediately.
 
+### Combining conditions
+
+Write nested `all`, `any` and `not` conditions in the order you want to read them in the report. No preset or manual cost ordering is required. `find` derives conservative necessary conditions and builds a sequence of GPU and CPU filters. For example, if every alternative requires a village, the planner can check for a village start before generating any layouts.
+
+During the search, the CPU shares climate samples, structure starts and stronghold locations across conditions for the same seed. It adjusts the order of checks within `all` using measured cost and rejection rate. The GPU can reorder independent stages and periodically retry stages it paused for low yield. Use `--progress` to see order changes and pauses. This feedback runs even with `--warmup` and `--auto-tune` off (the default). Matches, traversal order and the declared order of report fields stay the same.
+
+For cave searches, specify `y` for one height or `y_min` and `y_max` for an inclusive interval. The GPU uses these bounds to rule out impossible cells. For eligible single-biome queries the CPU reuses the coarse grid and skips the prefix already ruled out by the GPU. See the [GPU guide](docs/GPU.md#cave-grids-and-sample-reuse) for limits.
+
 ## Scope & Accuracy
 
 `list structures` lists 23 structure families in 26.4.1, including `abandoned_camp`, `village`, `desert_pyramid`, `igloo`, `jungle_pyramid`, `swamp_hut`, `pillager_outpost`, `ancient_city`, `monument`, `mansion`, `buried_treasure`, `mineshaft`, `ruined_portal`, `ruined_portal_nether`, `shipwreck`, `ocean_ruin`, `fortress`, `bastion_remnant`, `nether_fossil`, `end_city`, `stronghold`, `trail_ruins`, and `trial_chambers` (with separate Overworld and Nether names for ruined portals).
@@ -411,7 +419,7 @@ These examples use 26.4.1. Run `list pieces --structure STRUCTURE` for the selec
 
 ### GPU prefiltering
 
-The GPU can screen 20 random-region families in 26.2 and 21 from 26.3 onward, including `abandoned_camp`. It also checks approximate stronghold rings. Mineshafts stay on the CPU. The planner uses required positive structures, parent placements for piece searches, and compatible `spawn_biome` and `biome_near` climate bounds. It leaves `any`, `not` and upper-bound-only conditions to CPU validation.
+The GPU can screen 20 random-region families in 26.2 and 21 from 26.3 onward, including `abandoned_camp`. It also checks approximate stronghold rings. Mineshafts stay on the CPU. The planner uses required positive structures, parent placements for piece searches, and compatible `spawn_biome` and `biome_near` climate bounds. The CPU verifies the full expression, including exclusions.
 
 For spawn-dependent structures, the GPU starts with a bound around the origin, then narrows the search around the outer and inner estimates. It checks whether the same spawn can satisfy both Overworld and Nether radii. For End cities it screens possible gateway exits and the four foundation heights. The CPU verifies the terrain, actual gateway exit and pieces. See [GPU acceleration](docs/GPU.md) for the bounds and version rules.
 
