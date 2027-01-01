@@ -33,6 +33,9 @@ typedef struct McSeedPieceHit {
 McSeedContext *mcseed_context_create(void);
 McSeedContext *mcseed_context_create_for_version(int32_t version_id);
 void mcseed_context_destroy(McSeedContext *context);
+/** Start a new sampling epoch, even when reusing the same seed. Exact
+ * Overworld columns, structure starts, ring positions and witnesses are
+ * worker-local. Version-specific climate filters survive seed changes. */
 void mcseed_context_set_seed(McSeedContext *context, uint64_t seed);
 /** Restore the exact horizontal spawn previously computed for this seed. */
 void mcseed_context_set_spawn_anchor(McSeedContext *context, int32_t x, int32_t z);
@@ -112,6 +115,8 @@ int32_t mcseed_piece_selector_valid(int32_t version_id, int32_t structure_id, co
  * returned in Y/Z/X scan order, independent of the internal tile order.
  * Both Y endpoints are inclusive. Modern cave pruning bounds the whole
  * interval in quart coordinates and verifies surviving cells exactly.
+ * Overlapping scans can share shifted X/Z, completed climate axes and the
+ * terrain spline. Each scan applies its own grid, depth and target tests.
  * A null hits pointer requests the count and limit flag only.
  */
 int32_t mcseed_find_biomes(

@@ -2,6 +2,7 @@
 #define MCSEED_GPU_BIOME_H
 
 #include "spawn.h"
+#include <type_traits>
 
 enum {
     MCSEED_BIOME_THREADS = 256,
@@ -28,6 +29,7 @@ struct McSeedGpuBiomePlan {
     uint64_t perlin_mask;
     double remaining[MCSEED_GPU_SPAWN_MAX_PERLINS];
     bool grid;
+    bool reuse_vertices;
     int cave_error[MCSEED_GPU_BIOME_AXES];
     int cave_pad;
 };
@@ -186,13 +188,11 @@ struct McSeedGpuNoClimate {
         const McSeedGpuPerlinNoise *, int, int) const {}
 };
 
-struct McSeedGpuBiomeScratch {
-    McSeedGpuPerlinNoise perlins[MCSEED_GPU_SPAWN_MAX_PERLINS];
+struct McSeedGpuSurfaceGrid {
     uint16_t outside[MCSEED_GRID_SIDE * MCSEED_GRID_SIDE];
     unsigned rows[MCSEED_TILE_SIDE];
 };
 
-static_assert(sizeof(McSeedGpuBiomeScratch) <= 48 * 1024, "biome shared memory limit");
 static_assert(MCSEED_BIOME_SIDE * MCSEED_BIOME_SIDE == MCSEED_BIOME_THREADS, "quart block");
 
 // Bound the shifted domain first. A grid cell is excluded only when all
@@ -200,7 +200,7 @@ static_assert(MCSEED_BIOME_SIDE * MCSEED_BIOME_SIDE == MCSEED_BIOME_THREADS, "qu
 // Dilate the remaining cells by the maximum possible shift on both axes.
 MCSEED_GPU_DEVICE_INLINE void mcseed_gpu_biome_grid(
     const McSeedGpuBiomePlan *plan, const McSeedGpuSpawnConfig *config,
-    McSeedGpuBiomeScratch &s, int x, int z
+    const McSeedGpuPerlinNoise *perlins, McSeedGpuSurfaceGrid &s, int x, int z
 )
 {
     constexpr int side = MCSEED_GRID_SIDE;
@@ -214,7 +214,7 @@ MCSEED_GPU_DEVICE_INLINE void mcseed_gpu_biome_grid(
         unsigned outside = 0;
         for (unsigned j = 0; j < plan->axis_count; ++j) {
             outside |= mcseed_gpu_biome_outside<true>(
-                plan, plan->axes[j], config, s.perlins, qx, qz
+                plan, plan->axes[j], config, perlins, qx, qz
             ) << (2*j);
         }
         s.outside[i] = (uint16_t)outside;
@@ -234,13 +234,29 @@ MCSEED_GPU_DEVICE_INLINE void mcseed_gpu_biome_grid(
     __syncthreads();
 }
 
+// The first occupied square of aligned disks often has the same quarts.
+// Each lane owns its own entry, including across early exits. Never reuse
+// a classification: all bounds and shifted grid tests remain plan-specific.
+struct McSeedGpuShift {
+    int x, z;
+    double px, pz;
+};
+
 MCSEED_GPU_DEVICE_INLINE bool mcseed_gpu_biome_cell(
     const McSeedGpuBiomePlan *plan, const McSeedGpuSpawnConfig *config,
-    const McSeedGpuBiomeScratch &s, int x, int z, bool grid, int tx, int tz
+    const McSeedGpuPerlinNoise *perlins, const McSeedGpuSurfaceGrid &s, int x, int z,
+    bool grid, int tx, int tz, McSeedGpuShift *saved
 )
 {
     McSeedGpuSpawnSample shifted;
-    mcseed_gpu_sample_spawn_shift(config, s.perlins, x, z, &shifted);
+    if (saved && saved->x == x && saved->z == z) {
+        shifted.shifted_x = saved->px;
+        shifted.shifted_z = saved->pz;
+    } else {
+        mcseed_gpu_sample_spawn_shift(config, perlins, x, z, &shifted);
+        if (saved && saved->x == INT32_MIN)
+            *saved = {x, z, shifted.shifted_x, shifted.shifted_z};
+    }
     if (grid) {
         // The dilated block mask used the worst possible shift. Now the
         // exact shifted cell is known and its four corner tests are cached.
@@ -254,7 +270,7 @@ MCSEED_GPU_DEVICE_INLINE bool mcseed_gpu_biome_cell(
     }
     for (unsigned j = 0; j < plan->axis_count; ++j)
         if (mcseed_gpu_biome_outside<false>(
-                plan, plan->axes[j], config, s.perlins, shifted.shifted_x, shifted.shifted_z))
+                plan, plan->axes[j], config, perlins, shifted.shifted_x, shifted.shifted_z))
             return false;
     return true;
 }
@@ -265,24 +281,12 @@ MCSEED_GPU_DEVICE_INLINE int64_t mcseed_gpu_quart_distance(int q, int anchor)
     return delta > 0 ? delta : delta < -3 ? -delta - 3 : 0;
 }
 
-#if defined(MCSEED_GPU_CUDA)
-__global__ static __launch_bounds__(MCSEED_BIOME_THREADS, 2)
-#else
-__global__ static __launch_bounds__(MCSEED_BIOME_THREADS)
-#endif
-void mcseed_gpu_biome_kernel(
-    const McSeedGpuCandidate *candidates, const McSeedGpuSpawnConfig *config,
-    const McSeedGpuBiomePlan *plan, bool intersect, uint8_t *matches
-)
+MCSEED_GPU_DEVICE_INLINE bool mcseed_gpu_surface_matches(
+    const McSeedGpuCandidate &candidate, const McSeedGpuSpawnConfig *config,
+    const McSeedGpuBiomePlan *plan, const McSeedGpuPerlinNoise *perlins,
+    McSeedGpuSurfaceGrid &s, McSeedGpuShift *saved)
 {
-    __shared__ McSeedGpuBiomeScratch s;
-    const unsigned index = blockIdx.x, lane = threadIdx.x;
-    if (intersect && !matches[index])
-        return;
-    const auto &candidate = candidates[index];
-    if (lane < config->perlin_count && ((plan->perlin_mask >> lane) & 1))
-        mcseed_gpu_initialize_perlin(&s.perlins[lane], &config->perlins[lane], candidate.seed);
-    __syncthreads();
+    const unsigned lane = threadIdx.x;
     const auto &p = plan->predicate;
     const int x = p.anchor_kind == MCSEED_GPU_ANCHOR_SPAWN ? candidate.spawn_x : p.anchor_x;
     const int z = p.anchor_kind == MCSEED_GPU_ANCHOR_SPAWN ? candidate.spawn_z : p.anchor_z;
@@ -292,7 +296,7 @@ void mcseed_gpu_biome_kernel(
         for (int tx = (x - radius) >> 2; tx <= xmax; tx += MCSEED_TILE_QUARTS) {
             bool grid = plan->grid && radius >= MCSEED_TILE_QUARTS / 2;
             if (grid)
-                mcseed_gpu_biome_grid(plan, config, s, tx, tz);
+                mcseed_gpu_biome_grid(plan, config, perlins, s, tx, tz);
             for (int row = 0; row < MCSEED_TILE_SIDE; ++row) {
                 if (tz + row * MCSEED_BIOME_SIDE > zmax) break;
                 const int qz = tz + row * MCSEED_BIOME_SIDE + (int)lane / MCSEED_BIOME_SIDE;
@@ -304,17 +308,14 @@ void mcseed_gpu_biome_kernel(
                     int64_t dx = mcseed_gpu_quart_distance(qx, x);
                     int64_t dz = mcseed_gpu_quart_distance(qz, z);
                     bool hit = dx*dx + dz*dz <= (int64_t)radius * radius &&
-                        mcseed_gpu_biome_cell(plan, config, s, qx, qz, grid, tx, tz);
-                    if (__syncthreads_or(hit)) {
-                        if (!lane) matches[index] = 1;
-                        return;
-                    }
+                        mcseed_gpu_biome_cell(plan, config, perlins, s, qx, qz, grid, tx, tz, saved);
+                    if (__syncthreads_or(hit)) return true;
                 }
             }
             __syncthreads();
         }
     }
-    if (!lane) matches[index] = 0;
+    return false;
 }
 
 // The same Hermite bounds as native/bridge.c, with tighter derivative
@@ -464,28 +465,19 @@ enum {
 
 // The mask lives in shifted coordinates. Each bit covers one grid square;
 // a row occupies a whole number of words, independent of anchor alignment.
-struct McSeedGpuCaveScratch {
-    McSeedGpuPerlinNoise perlins[MCSEED_GPU_SPAWN_MAX_PERLINS];
-    union {
-        int vertices[MCSEED_GPU_BIOME_AXES][MCSEED_CAVE_SIDE * MCSEED_CAVE_SIDE];
-        unsigned shifted[MCSEED_GPU_CAVE_WORDS];
-    };
+union McSeedGpuGrid {
+    McSeedGpuSurfaceGrid surface;
+    int vertices[MCSEED_GPU_BIOME_AXES][MCSEED_CAVE_SIDE * MCSEED_CAVE_SIDE];
+    unsigned shifted[MCSEED_GPU_CAVE_WORDS];
 };
 
-static_assert(sizeof(McSeedGpuCaveScratch) <= 48 * 1024, "cave shared memory limit");
-
-#if defined(MCSEED_GPU_CUDA)
-__global__ static __launch_bounds__(MCSEED_BIOME_THREADS, 2)
-#else
-__global__ static __launch_bounds__(MCSEED_BIOME_THREADS)
-#endif
-    void mcseed_gpu_cave_kernel(const McSeedGpuCandidate *candidates, const McSeedGpuSpawnConfig *config,
-                                const McSeedGpuBiomePlan *plan, const McSeedGpuTerrain *terrain,
-                                bool intersect, uint8_t *matches, uint32_t *grids)
+MCSEED_GPU_DEVICE_INLINE bool mcseed_gpu_cave_matches(
+    const McSeedGpuCandidate &candidate, const McSeedGpuSpawnConfig *config,
+    const McSeedGpuBiomePlan *plan, const McSeedGpuTerrain *terrain,
+    const McSeedGpuPerlinNoise *perlins, McSeedGpuGrid &s, uint32_t *grid,
+    const McSeedGpuBiomePlan *previous, bool preserve)
 {
-    __shared__ McSeedGpuCaveScratch s;
-    const unsigned index = blockIdx.x, lane = threadIdx.x;
-    const auto &candidate = candidates[index];
+    const unsigned lane = threadIdx.x;
     const auto &p = plan->predicate;
     const auto &cave = p.cave;
     const int radius = (int)p.radius;
@@ -496,14 +488,10 @@ __global__ static __launch_bounds__(MCSEED_BIOME_THREADS)
     const int z0 = ((z - radius) >> 2) - pad * MCSEED_CAVE_STEP;
     const int width = (((x + radius) >> 2) - x0) / MCSEED_CAVE_STEP + 1 + pad;
     const int height = (((z + radius) >> 2) - z0) / MCSEED_CAVE_STEP + 1 + pad;
-    uint32_t *grid = grids ? grids + (size_t)index * cave.mask_words : nullptr;
-    if (grid)
-        for (unsigned i = lane; i < cave.mask_words; i += MCSEED_BIOME_THREADS) grid[i] = 0;
-    if (intersect && !matches[index]) return;
-    if (lane < config->perlin_count && ((plan->perlin_mask >> lane) & 1))
-        mcseed_gpu_initialize_perlin(&s.perlins[lane], &config->perlins[lane], candidate.seed);
-    __syncthreads();
-
+    // For a single tile, aligned cave queries can reuse the previous
+    // vertices. A different axis set only needs the missing noise planes.
+    const bool small = width <= MCSEED_CAVE_SPAN && height <= MCSEED_CAVE_SPAN;
+    if (!small) previous = nullptr;
     bool any = false;
     for (int tz = 0; tz < height; tz += MCSEED_CAVE_SPAN) {
         for (int tx = 0; tx < width; tx += MCSEED_CAVE_SPAN) {
@@ -514,10 +502,11 @@ __global__ static __launch_bounds__(MCSEED_BIOME_THREADS)
                 int qz = z0 + (tz + i / nx) * MCSEED_CAVE_STEP;
                 for (unsigned j = 0; j < plan->axis_count; ++j) {
                     const auto &axis = plan->axes[j];
+                    if (previous && previous->cave_error[axis.noise - 1]) continue;
                     auto noise = config->noises[axis.noise];
                     noise.octave_a_count = noise.octave_b_count = axis.grid_octaves;
                     s.vertices[axis.noise - 1][i] = (int)(10000 * mcseed_gpu_sample_double_perlin<true>(
-                                                                      &noise, s.perlins, qx, 0, qz));
+                                                                      &noise, perlins, qx, 0, qz));
                 }
             }
             __syncthreads();
@@ -548,22 +537,22 @@ __global__ static __launch_bounds__(MCSEED_BIOME_THREADS)
                     if (grid) atomicOr(grid + row * ((width + 31) / 32) + col / 32, 1u << (col % 32));
                 }
             }
-            if (__syncthreads_or(any) && !grid) {
-                if (!lane) matches[index] = 1;
-                return;
-            }
+            if (__syncthreads_or(any) && !grid) return true;
         }
     }
-    if (!__syncthreads_or(any)) {
-        if (!lane) matches[index] = 0;
-        return;
-    }
+    if (!__syncthreads_or(any)) return false;
 
     // Reuse the vertex storage and Perlin tables to resolve shifted
     // quarts. Reserve one word for the first possible unshifted group.
     const int cols = width - 2 * pad, rows = height - 2 * pad;
     const int stride = (width + 31) / 32;
-    for (unsigned i = lane; i + 1 < cave.mask_words; i += MCSEED_BIOME_THREADS) s.shifted[i] = grid[i];
+    // A small grid has at most one word per row. Read it directly if
+    // the next plan will consume the unmodified shared vertices.
+    const bool retain = small && preserve;
+    if (!retain)
+        for (unsigned i = lane; i + 1 < cave.mask_words; i += MCSEED_BIOME_THREADS)
+            s.shifted[i] = grid[i];
+    const unsigned *shifted = retain ? grid : s.shifted;
     if (!lane) grid[cave.mask_words - 1] = UINT32_MAX;
     __syncthreads();
     constexpr int area = MCSEED_CAVE_STEP * MCSEED_CAVE_STEP;
@@ -574,10 +563,10 @@ __global__ static __launch_bounds__(MCSEED_BIOME_THREADS)
         int64_t dx = mcseed_gpu_quart_distance(qx, x), dz = mcseed_gpu_quart_distance(qz, z);
         if (dx * dx + dz * dz > (int64_t)radius * radius) return false;
         McSeedGpuSpawnSample point;
-        mcseed_gpu_sample_spawn_shift(config, s.perlins, qx, qz, &point);
+        mcseed_gpu_sample_spawn_shift(config, perlins, qx, qz, &point);
         int cx = (int)((point.shifted_x - x0) / MCSEED_CAVE_STEP);
         int cz = (int)((point.shifted_z - z0) / MCSEED_CAVE_STEP);
-        if (!(s.shifted[cz * stride + cx / 32] & (1u << (cx % 32)))) return false;
+        if (!(shifted[cz * stride + cx / 32] & (1u << (cx % 32)))) return false;
         McSeedGpuClimateRange ranges[MCSEED_GPU_BIOME_AXES];
 #pragma unroll
         for (int k = 0; k < MCSEED_GPU_BIOME_AXES; ++k) {
@@ -586,7 +575,7 @@ __global__ static __launch_bounds__(MCSEED_BIOME_THREADS)
                 continue;
             }
             int v = (int)(10000 * mcseed_gpu_sample_double_perlin<true>(&config->noises[k + 1],
-                                                                        s.perlins, point.shifted_x, 0,
+                                                                        perlins, point.shifted_x, 0,
                                                                         point.shifted_z));
             int margin = cave.rounding[k] + 1;
             ranges[k] = {v - margin, v + margin};
@@ -602,7 +591,7 @@ __global__ static __launch_bounds__(MCSEED_BIOME_THREADS)
         if (row < rows) {
             unsigned allowed = 0;
             for (int j = row; j <= row + 2 * pad; ++j) {
-                const auto *r = s.shifted + j * stride;
+                const auto *r = shifted + j * stride;
                 allowed |= r[col / 32] >> (col % 32);
                 if ((col % 32) + 2 * pad >= 32) allowed |= r[col / 32 + 1] << (32 - col % 32);
             }
@@ -611,12 +600,70 @@ __global__ static __launch_bounds__(MCSEED_BIOME_THREADS)
                 if (hit) atomicMin(grid + cave.mask_words - 1, (unsigned)group);
             }
         }
-        if (__syncthreads_or(hit)) {
-            if (!lane) matches[index] = 1;
-            return;
-        }
+        if (__syncthreads_or(hit)) return true;
     }
-    if (!lane) matches[index] = 0;
+    return false;
+}
+
+
+// A single-predicate specialization keeps its original register and shared
+// memory budget. Mixed plans overlay the grids, never the permutation tables.
+enum class McSeedGpuBiomes { Surface, Cave, Multiple };
+
+template<McSeedGpuBiomes Kind>
+#if defined(MCSEED_GPU_CUDA)
+__global__ static __launch_bounds__(MCSEED_BIOME_THREADS, 2)
+#else
+__global__ static __launch_bounds__(MCSEED_BIOME_THREADS)
+#endif
+void mcseed_gpu_biome_kernel(
+    const McSeedGpuCandidate *candidates, const McSeedGpuSpawnConfig *config,
+    const McSeedGpuBiomePlan *plans, size_t count, uint64_t perlin_mask,
+    const McSeedGpuTerrain *terrain, bool intersect, uint8_t *matches,
+    uint32_t *grids, size_t grid_index, size_t grid_words,
+    const McSeedGpuPerlinNoise *tables, const uint32_t *slots)
+{
+    constexpr bool multiple = Kind == McSeedGpuBiomes::Multiple;
+    using Scratch = std::conditional_t<Kind == McSeedGpuBiomes::Surface,
+        McSeedGpuSurfaceGrid, McSeedGpuGrid>;
+    __shared__ Scratch scratch;
+    __shared__ McSeedGpuPerlinNoise perlins[MCSEED_GPU_SPAWN_MAX_PERLINS];
+    static_assert(sizeof(scratch) + sizeof(perlins) <= 48 * 1024, "biome shared memory limit");
+    const unsigned index = blockIdx.x, lane = threadIdx.x;
+    uint32_t *grid = grids ? grids + (size_t)index * grid_words : nullptr;
+    if constexpr (Kind != McSeedGpuBiomes::Surface) {
+        if (grid)
+            for (size_t i = lane; i < grid_words; i += MCSEED_BIOME_THREADS)
+                grid[i] = 0;
+    }
+    if (intersect && !matches[index]) return;
+    const auto &candidate = candidates[index];
+    if (tables && slots[index] != UINT32_MAX) {
+        mcseed_gpu_copy_perlins(perlins, tables + (size_t)slots[index] * config->perlin_count,
+            config->perlin_count);
+    } else if (lane < config->perlin_count && ((perlin_mask >> lane) & 1)) {
+        mcseed_gpu_initialize_perlin(&perlins[lane], &config->perlins[lane], candidate.seed);
+    }
+    __syncthreads();
+    McSeedGpuShift saved = {INT32_MIN, INT32_MIN, 0, 0};
+    bool keep = true;
+    for (size_t i = 0; i < (multiple ? count : 1); ++i) {
+        const auto *plan = plans + i;
+        if constexpr (Kind == McSeedGpuBiomes::Surface) {
+            keep = mcseed_gpu_surface_matches(candidate, config, plan, perlins, scratch, nullptr);
+        } else if (multiple && !plan->predicate.cave.count) {
+            keep = mcseed_gpu_surface_matches(candidate, config, plan, perlins, scratch.surface, &saved);
+        } else {
+            keep = mcseed_gpu_cave_matches(candidate, config, plan, terrain, perlins, scratch,
+                i == grid_index ? grid : nullptr,
+                multiple && i && plan->reuse_vertices ? plan - 1 : nullptr,
+                multiple && i+1 < count && plan[1].reuse_vertices);
+        }
+        // Both match functions return a block-wide vote. No lane can
+        // start overwriting a grid until the last reader has finished.
+        if (!keep) break;
+    }
+    if (!lane) matches[index] = (uint8_t)keep;
 }
 
 #endif

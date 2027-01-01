@@ -585,6 +585,9 @@ void mcseed_gpu_estimate_spawn_kernel(
     const uint32_t *state_indices,
     McSeedGpuPerlinNoise *spawn_states,
     size_t spawn_state_count,
+    McSeedGpuPerlinNoise *tables,
+    size_t table_count,
+    size_t state_offset,
     SpawnFilter filter
 )
 {
@@ -609,7 +612,7 @@ void mcseed_gpu_estimate_spawn_kernel(
             cached = &winners[slot];
     }
     if (cached) {
-        if (cached->fitness != 0)
+        if (cached->fitness != 0 || tables)
             mcseed_gpu_copy_perlins(
                 perlins, spawn_states + slot * config->perlin_count, config->perlin_count
             );
@@ -646,8 +649,12 @@ void mcseed_gpu_estimate_spawn_kernel(
     }
     x = (x & ~15) + 8;
     z = (z & ~15) + 8;
-    // A cached zero winner has no backing Perlin table.
-    filter(config, cached && !cached->fitness ? nullptr : perlins, x, z);
+    // Only compound biome plans retain zero winners' tables. Final disks
+    // are centred on the exact CPU anchor, which is not known here.
+    filter(config, cached && !cached->fitness && !tables ? nullptr : perlins, x, z);
+    const size_t dst = state_offset + candidate_index;
+    if (tables && dst < table_count)
+        mcseed_gpu_copy_perlins(tables + dst * config->perlin_count, perlins, config->perlin_count);
     if (thread == 0) {
         candidate->spawn_x = x;
         candidate->spawn_z = z;
@@ -663,7 +670,8 @@ void mcseed_gpu_estimate_spawn_outer_kernel(
     uint32_t outer_count,
     McSeedGpuPerlinNoise *spawn_states,
     size_t spawn_state_count,
-    size_t state_offset
+    size_t state_offset,
+    bool retain_tables
 )
 {
     __shared__ McSeedGpuPerlinNoise perlins[MCSEED_GPU_SPAWN_MAX_PERLINS];
@@ -691,8 +699,8 @@ void mcseed_gpu_estimate_spawn_outer_kernel(
 
     const size_t slot = state_offset + candidate_index;
     if (spawn_states && slot < spawn_state_count) {
-        // Zero is globally optimal. Only the winner record is needed then.
-        if (best.fitness != 0)
+        // Zero is globally optimal, but a later biome scan can still use the table.
+        if (best.fitness != 0 || retain_tables)
             mcseed_gpu_copy_perlins(
                 spawn_states + slot * config->perlin_count, perlins, config->perlin_count
             );

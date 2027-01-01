@@ -333,6 +333,83 @@ mod device {
     }
 
     #[test]
+    fn fused_disks_preserve_independent_grids_and_exact_anchors() {
+        if !available() {
+            return;
+        }
+        // The first grid is exported. Its vertices can be shared with the
+        // second query, but the height tests and first witnesses cannot.
+        let cave = |y| {
+            json!({"type":"biome_near","any_of":["ice_caves"],
+                "anchor":{"x":-1258,"z":902},"radius":47,"y":y})
+        };
+        compare("26.4", 6, json!([cave(-14), cave(-13)]), BACKEND);
+        compare_window("26.4", 6, json!([cave(-14), cave(319)]), BACKEND, false);
+        compare(
+            "26.4.1",
+            181_523_342_844_343_101,
+            json!([
+                {"type":"biome_near","any_of":["dappled_forest"],"radius":512,"y":64},
+                {"type":"biome_near","any_of":["ice_caves"],"radius":512,"y":-16}
+            ]),
+            BACKEND,
+        );
+        compare(
+            "26.4",
+            4_766_646_759_451_320_089,
+            json!([
+                {"type":"spawn_biome","any_of":["forest","plains"]},
+                {"type":"biome_near","any_of":["ice_caves"],"radius":256,"y":-16},
+                {"type":"biome_near","any_of":["lush_caves"],"radius":256,"y":-8}
+            ]),
+            BACKEND,
+        );
+        compare(
+            "26.2",
+            1_955_329_570_247_763_826,
+            json!([
+                {"type":"structure_near","any_of":["village"],"radius":640},
+                {"type":"biome_near","any_of":["sulfur_caves"],"radius":384,"y":-16},
+                {"type":"biome_near","any_of":["mushroom_fields"],"radius":768,"y":64}
+            ]),
+            BACKEND,
+        );
+    }
+
+    #[test]
+    fn partial_perlin_cache_matches_cpu_after_compaction() {
+        if !available() {
+            return;
+        }
+        // More seeds than the one-MiB cache can hold, plus a short tail.
+        // Equal disks exercise the per-lane shift cache across surface tests.
+        let args = [
+            "--mc-version",
+            "26.3",
+            "--start",
+            "-120",
+            "--end",
+            "121",
+            "--count",
+            "242",
+            "--batch-size",
+            "113",
+            "--gpu-memory-limit-mb",
+            "1",
+            "--biome-near",
+            "overworld:forest:64:64",
+            "--biome-near",
+            "overworld:plains:64:68",
+        ];
+        let cpu = run("cpu", &args);
+        let gpu = run(BACKEND, &args);
+        let log = String::from_utf8_lossy(&gpu.stderr);
+        assert!(cpu.status.success() && gpu.status.success(), "{log}");
+        assert!(log.contains("2 conservative prefilter predicates"), "{log}");
+        assert_eq!(cpu.stdout, gpu.stdout, "{log}");
+    }
+
+    #[test]
     fn spawn_climate_and_end_foundations_keep_complete_reports() {
         if !available() {
             return;

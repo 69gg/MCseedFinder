@@ -267,6 +267,51 @@ fn biome_columns_match_get_biome_at() {
 }
 
 #[test]
+fn shared_columns_and_filters_match_cold_quarts_across_seed_changes() {
+    version_cases(&MODERN[..4], |ctx, version, _| {
+        let cave = unsafe { mcseed_biome_id_from_name(version, c"sulfur_caves".as_ptr()) };
+        let forest = unsafe { mcseed_biome_id_from_name(version, c"forest".as_ptr()) };
+        let lush = unsafe { mcseed_biome_id_from_name(version, c"lush_caves".as_ptr()) };
+        let base = Area {
+            dim: 0,
+            x: -62,
+            z: -238,
+            radius: 31,
+            low: -17,
+            high: -9,
+        };
+        for seed in [20, 20, u64::MAX, 0, 20] {
+            unsafe { mcseed_context_set_seed(ctx, seed) };
+            let mut spawn = Hit::default();
+            let mut biome = -1;
+            assert_eq!(unsafe { mcseed_spawn(ctx, &mut spawn, &mut biome) }, 0);
+            let selectors = [vec![cave], vec![lush], vec![forest, cave]];
+            // 同一目标集切换网格路径，交错地表和洞穴，并让直映射槽发生冲突。
+            for (x, z, radius, low, high) in [
+                (base.x, base.z, base.radius, base.low, base.high),
+                (base.x, base.z, 7, 64, 68),
+                (base.x + 124, base.z - 4, 31, -16, -12),
+                (spawn.x, spawn.z, 17, 63, 65),
+                (base.x, base.z, base.radius, base.low, base.high),
+            ] {
+                compare_area(
+                    ctx,
+                    Area {
+                        x,
+                        z,
+                        radius,
+                        low,
+                        high,
+                        ..base
+                    },
+                    &selectors,
+                );
+            }
+        }
+    });
+}
+
+#[test]
 fn new_forest_and_cave_filters_keep_exact_witnesses() {
     let versions = [c"26.4.1", c"26.4", c"26.3"];
     version_cases(&versions, |ctx, version, index| {
@@ -860,6 +905,12 @@ fn sorted_candidates_match_all_128_strongholds_including_ties() {
             unsafe { mcseed_context_set_seed(ctx, seed) };
             let all = strongholds(ctx, version, (0, 0), 30_000);
             assert_eq!(all.len(), 128);
+            let mut warm = Piece::default();
+            assert_eq!(
+                unsafe { mcseed_nearest_stronghold_portal(ctx, 0, 0, &mut warm) },
+                0
+            );
+            assert_eq!(unsafe { mcseed_stronghold_locates(ctx) }, 0);
             let mid = ((all[0].x + all[1].x) / 2 + 4, (all[0].z + all[1].z) / 2 + 4);
             for (x, z) in [
                 (0, 0),
@@ -869,6 +920,8 @@ fn sorted_candidates_match_all_128_strongholds_including_ties() {
                 (21345, 3031),
                 (i32::MIN, i32::MAX),
             ] {
+                // 重设相同种子也必须让全部要塞位置失效，逐次检验冷启动剪枝。
+                unsafe { mcseed_context_set_seed(ctx, seed) };
                 let nearest = all
                     .iter()
                     .min_by_key(|p| {

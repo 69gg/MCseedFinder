@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <algorithm>
 
 #if defined(MCSEED_GPU_HIP) && defined(MCSEED_GPU_CUDA)
 #error "MCSEED_GPU_HIP and MCSEED_GPU_CUDA are mutually exclusive"
@@ -160,7 +161,7 @@ void mcseed_gpu_end_kernel(const McSeedGpuCandidate *candidates, McSeedGpuPredic
     if (!thread) count = found = 0;
     __syncthreads();
     bool uncertain = false;
-    if (thread < width*height) {
+    if (thread < (unsigned)(width*height)) {
         McSeedGpuPosition p = mcseed_gpu_large_position(&config, candidate.seed,
             xs.first+(int)thread%width, zs.first+(int)thread/width);
         int cx = p.x >> 4, cz = p.z >> 4;
@@ -257,6 +258,11 @@ enum {
     MCSEED_GPU_MIN_TRANSFER_BYTES = 64 * 1024,
 };
 
+struct McSeedGpuTableSlot {
+    uint64_t seed;
+    uint32_t slot;
+};
+
 typedef struct McSeedGpuContext {
     int32_t device;
     McSeedGpuStream stream;
@@ -273,7 +279,7 @@ typedef struct McSeedGpuContext {
     McSeedGpuPairPredicate *pair_predicates;
     McSeedGpuBiomePlan *biomes;
     McSeedGpuTerrain *terrain;
-    uint8_t *caves;
+    uint64_t biome_perlins;
     size_t grid_words, grid_index;
     size_t biome_count;
     bool spawn_climate;
@@ -295,6 +301,12 @@ typedef struct McSeedGpuContext {
     size_t candidate_capacity;
     size_t spawn_state_capacity;
     size_t spawn_state_generation_count;
+    // Surface refinement compacts and reorders candidates. The sorted
+    // host index maps the surviving seeds back to their device tables.
+    McSeedGpuTableSlot *table_index;
+    McSeedGpuPerlinNoise *tables;
+    size_t table_count;
+    size_t table_stride;
 } McSeedGpuContext;
 
 static void mcseed_gpu_write_error(
@@ -449,7 +461,7 @@ static void mcseed_gpu_context_cleanup(McSeedGpuContext *context)
         (void)mcseed_gpu_free(context->predicates);
     if (context->pair_predicates)
         (void)mcseed_gpu_free(context->pair_predicates);
-    free(context->caves);
+    free(context->table_index);
     if (context->terrain)
         (void)mcseed_gpu_free(context->terrain);
     if (context->biomes)
@@ -780,19 +792,20 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
             mcseed_gpu_context_cleanup(context);
             return NULL;
         }
-        context->caves = (uint8_t *)calloc(biome_count, sizeof(uint8_t));
-        if (!context->caves) {
-            mcseed_gpu_context_cleanup(context);
-            return NULL;
+        // A prefetched outer batch may run before the current final mask.
+        // Charge both regions to the same optional cache budget.
+        if (biome_count > 1) {
+            context->table_stride = spawn_config->perlin_count * sizeof(McSeedGpuPerlinNoise);
+            context->cache_stride += context->table_stride;
+            budget->cache_stride = context->cache_stride;
         }
         for (size_t i = 0; i < biome_count; ++i) {
-            context->caves[i] = biomes[i].cave.count != 0;
             if (!context->grid_words && biomes[i].cave.mask_words) {
                 context->grid_words = biomes[i].cave.mask_words;
                 context->grid_index = i;
                 budget->batch_stride += context->grid_words * sizeof(uint32_t);
             }
-            if (context->caves[i] && !context->terrain) {
+            if (biomes[i].cave.count && !context->terrain) {
                 McSeedGpuTerrain terrain;
                 if (!mcseed_gpu_cave_terrain(biomes[i].cave.version_id, &terrain) ||
                     !mcseed_gpu_charge(budget, 1, sizeof(terrain), error, error_capacity) ||
@@ -804,7 +817,14 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
                     return NULL;
                 }
             }
-            const auto plan = mcseed_gpu_biome_plan(biomes[i], *spawn_config);
+            auto plan = mcseed_gpu_biome_plan(biomes[i], *spawn_config);
+            if (i >= context->spawn_climate)
+                context->biome_perlins |= plan.perlin_mask;
+            if (i && biomes[i].cave.count && biomes[i-1].cave.count) {
+                const auto &a = biomes[i-1], &b = biomes[i];
+                plan.reuse_vertices = a.anchor_kind == b.anchor_kind && a.anchor_x == b.anchor_x &&
+                    a.anchor_z == b.anchor_z && a.radius == b.radius;
+            }
             if (!mcseed_gpu_check(mcseed_gpu_memcpy(context->biomes + i, &plan, sizeof(plan),
                     MCSEED_GPU_COPY_HOST_TO_DEVICE), error, error_capacity,
                     "upload GPU biome predicates")) {
@@ -981,10 +1001,21 @@ static void mcseed_gpu_try_reserve_spawn_states(
         (void)mcseed_gpu_free(context->spawn_states);
     context->spawn_states = NULL;
     context->spawn_state_capacity = 0;
+    context->spawn_state_generation_count = 0;
+    context->table_count = 0;
+    context->tables = nullptr;
+    free(context->table_index);
+    context->table_index = nullptr;
     while (capacity) {
         if (mcseed_gpu_malloc((void **)&states, capacity * bytes_per_seed) == MCSEED_GPU_SUCCESS) {
             context->spawn_states = states;
             context->spawn_state_capacity = capacity;
+            if (context->table_stride) {
+                context->table_index = (McSeedGpuTableSlot *)malloc(capacity * sizeof(McSeedGpuTableSlot));
+                if (context->table_index)
+                    context->tables = (McSeedGpuPerlinNoise *)((uint8_t *)states +
+                        capacity * (bytes_per_seed - context->table_stride));
+            }
             return;
         }
         (void)mcseed_gpu_get_last_error();
@@ -1059,7 +1090,8 @@ static int mcseed_gpu_enqueue(
                 blocks, MCSEED_GPU_SPAWN_OUTER_THREADS, 0, stream
             >>>(
                 device, count, context->spawn_config, context->outer_spawn_offsets,
-                context->outer_spawn_offset_count, context->spawn_states, cached, offset
+                context->outer_spawn_offset_count, context->spawn_states, cached, offset,
+                context->tables != nullptr
             );
         } else {
             auto estimate = [&](auto filter) {
@@ -1067,7 +1099,7 @@ static int mcseed_gpu_enqueue(
                     device, count, context->spawn_config, context->outer_spawn_offsets,
                     context->outer_spawn_offset_count, context->inner_spawn_offsets,
                     context->inner_spawn_offset_count, stage, slots, context->spawn_states, cached,
-                    filter
+                    context->tables, context->spawn_state_capacity, offset, filter
                 );
             };
             if (climate) estimate(McSeedGpuSpawnClimate{context->biomes, mask});
@@ -1081,16 +1113,24 @@ static int mcseed_gpu_enqueue(
         bool placement = plan->predicate_count || plan->pair_predicate_count;
         if (placement)
             mcseed_gpu_launch_filter(plan, stream, device, count, mask, climate);
-        for (size_t i = plan->spawn_climate; i < plan->biome_count; ++i) {
-            bool intersect = placement || i != plan->spawn_climate;
-            if (plan->caves[i]) {
-                mcseed_gpu_cave_kernel<<<(unsigned)count, MCSEED_BIOME_THREADS, 0, stream>>>(
-                    device, plan->spawn_config, plan->biomes+i, plan->terrain,
-                    intersect, mask, i == plan->grid_index ? grid : nullptr);
-            } else {
-                mcseed_gpu_biome_kernel<<<(unsigned)count, MCSEED_BIOME_THREADS, 0, stream>>>(
-                    device, plan->spawn_config, plan->biomes+i, intersect, mask);
-            }
+        const size_t first = plan->spawn_climate;
+        const size_t remaining = plan->biome_count - first;
+        if (remaining) {
+            using Kind = McSeedGpuBiomes;
+            auto scan = [&](auto kind) {
+                mcseed_gpu_biome_kernel<decltype(kind)::value>
+                    <<<(unsigned)count, MCSEED_BIOME_THREADS, 0, stream>>>(
+                        device, plan->spawn_config, plan->biomes + first, remaining,
+                        plan->biome_perlins, plan->terrain, placement || climate, mask,
+                        grid, grid ? plan->grid_index - first : 0, plan->grid_words,
+                        slots && !output && plan == context ? context->tables : nullptr, slots);
+            };
+            if (remaining > 1)
+                scan(std::integral_constant<Kind, Kind::Multiple>{});
+            else if (plan->terrain)
+                scan(std::integral_constant<Kind, Kind::Cave>{});
+            else
+                scan(std::integral_constant<Kind, Kind::Surface>{});
             if (!mcseed_gpu_check(mcseed_gpu_get_last_error(), error, error_capacity,
                     "launch GPU biome filter kernel"))
                 return 0;
@@ -1153,8 +1193,10 @@ static int32_t mcseed_gpu_run_batch(
         ) || !mcseed_gpu_reserve_candidates(context, candidate_count, error, error_capacity))
         return -4;
 
-    if (stage == MCSEED_GPU_SPAWN_STAGE_OUTER) {
+    if (stage == MCSEED_GPU_SPAWN_STAGE_OUTER ||
+        (estimates && context->table_stride && stage == MCSEED_GPU_SPAWN_STAGE_FULL))
         mcseed_gpu_try_reserve_spawn_states(context, candidate_count);
+    if (stage == MCSEED_GPU_SPAWN_STAGE_OUTER) {
         // Kernels recompute uncached slots using the original outer anchor.
         context->spawn_state_generation_count = context->spawn_state_capacity < candidate_count
             ? context->spawn_state_capacity : candidate_count;
@@ -1163,6 +1205,17 @@ static int32_t mcseed_gpu_run_batch(
         state_indices = NULL;
 
     const bool pinned = context->pinned_candidates != NULL;
+    if (!estimates && pinned && plan == context && context->table_count) {
+        const auto *begin = context->table_index;
+        const auto *end = begin + context->table_count;
+        for (size_t i = 0; i < candidate_count; ++i) {
+            const uint64_t seed = candidates[i].seed;
+            auto *it = std::lower_bound(begin, end, seed,
+                [](const McSeedGpuTableSlot &a, uint64_t b) { return a.seed < b; });
+            context->pinned_indices[i] = it != end && it->seed == seed ? it->slot : UINT32_MAX;
+        }
+        state_indices = context->pinned_indices;
+    }
     const size_t bytes = candidate_count * sizeof(*candidates);
     const McSeedGpuStream primary = pinned ? context->stream : NULL;
     const bool split = pinned && bytes >= 2 * MCSEED_GPU_MIN_TRANSFER_BYTES;
@@ -1173,7 +1226,7 @@ static int32_t mcseed_gpu_run_batch(
         const size_t count = lane ? candidate_count - first : first;
         if (pinned) {
             memcpy(context->pinned_candidates + offset, candidates + offset, count * sizeof(*candidates));
-            if (state_indices)
+            if (state_indices && state_indices != context->pinned_indices)
                 memcpy(context->pinned_indices + offset, state_indices + offset, count * sizeof(*state_indices));
         }
         ok = mcseed_gpu_enqueue(
@@ -1196,7 +1249,15 @@ static int32_t mcseed_gpu_run_batch(
     if (!ok || !mcseed_gpu_check(status, error, error_capacity, "synchronize GPU batch") ||
         !mcseed_gpu_check(other, error, error_capacity, "synchronize GPU transfer")) {
         context->spawn_state_generation_count = 0;
+        context->table_count = 0;
         return -5;
+    }
+    if (estimates && stage != MCSEED_GPU_SPAWN_STAGE_OUTER && context->tables) {
+        context->table_count = (std::min)(candidate_count, context->spawn_state_capacity);
+        for (size_t i = 0; i < context->table_count; ++i)
+            context->table_index[i] = {candidates[i].seed, (uint32_t)i};
+        std::sort(context->table_index, context->table_index + context->table_count,
+            [](const McSeedGpuTableSlot &a, const McSeedGpuTableSlot &b) { return a.seed < b.seed; });
     }
     if (pinned && matches)
         memcpy(matches, context->pinned_matches, candidate_count);

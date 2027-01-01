@@ -97,6 +97,8 @@ static void assert_climate_witnesses(int32_t version_id)
             memset(grid, 0xff, sizeof(grid));
             grid[p.cave.mask_words-1] = 0; /* retain the whole padded disk */
             McSeedHit actual;
+            /* Force a fresh masked walk, not a replay of the first hit. */
+            mcseed_context_set_seed(ctx, samples[i].seed);
             assert(mcseed_find_biomes_masked(ctx, DIM_OVERWORLD, &biome, 1, x, z,
                 537, y, y, 1, &actual, 1, &found, &limited, grid, p.cave.mask_words) == 0);
             assert(found == 1 && limited && actual.x == first.x && actual.z == first.z);
@@ -699,6 +701,21 @@ static void assert_version_worldgen(int32_t version_id)
     mcseed_context_set_seed(context, 0);
     assert(mcseed_nearest_stronghold_portal(context, 0, 0, &portal) == 0);
     assert(portal.eye_mask >= 0 && portal.eye_mask <= 0xfff);
+    if (version->mc > MC_1_19_2) {
+        /* Compare the shared ring positions with an independent Cubiomes
+         * walk, including the indices warmed by the nearest-portal query. */
+        StrongholdIter it;
+        McSeedHit ring[3];
+        applySeed(&generator, DIM_OVERWORLD, 0);
+        initFirstStronghold(&it, version->mc, 0);
+        assert(mcseed_find_structure(context, stronghold, 0, 0, 30000, 3,
+            ring, 3, &found, &limited) == 0);
+        assert(found == 3 && limited);
+        for (int i = 0; i < 3; ++i) {
+            assert(nextStronghold(&it, &generator) > 0);
+            assert(ring[i].x == it.pos.x && ring[i].z == it.pos.z);
+        }
+    }
     assert(mcseed_find_structure_pieces(context, stronghold, &selector, 1,
         portal.parent_x, portal.parent_z, 0, 1, &room, 1, &found, &limited) == 0);
     assert(found == 1 && room.eye_mask == portal.eye_mask);
