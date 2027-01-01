@@ -75,13 +75,3 @@ All runtime tuning features are disabled by default to preserve existing behavio
 
 - **27 Ready-to-Use Presets (`examples/`)**: Covering `26.2`, `1.21.1`, `1.20.1`, `1.16.5`, `1.12.2`, `1.8.9`, and `1.7.10` across speedrun, cross-dimension, rare biome, underground, mansion/monument, ocean loot, high-eye stronghold, and End ship searches, all validated automatically by `tests/presets_check.rs`.
 - **Multi-Suite Benchmark Runner (`scripts/benchmark.py`)**: Supports `--suite core` (8 cross-version core cases), `--suite isolated` (10 single-filter microbenchmarks), `--suite mixed` (cheap-first vs expensive-first ordering invariance and 2–5 condition cross-dimension scaling), and `--suite all` (24 cases), with default warmup and automatic bottleneck attribution. Local benchmark outputs under `docs/benchmarks/` are `.gitignore`d and never committed.
-
----
-
-## 7. Cross-Platform Hardware Behavior Notes
-
-Cross-platform measurements across desktop and cloud hardware highlight two practical factors that govern end-to-end throughput:
-
-1. **CPU single-thread speed limits exact validation and legacy spawns**: Once GPU prefiltering removes most candidates, remaining biome verification, terrain height checks, Jigsaw/legacy village layout, and stronghold checks run on CPU threads; high-clock desktop cores can deliver ~2× higher end-to-end speed than lower-clock cloud vCPUs paired with a strong GPU.
-2. **GPU FP64 throughput governs modern spawn and climate kernels**: Because 1.18+ climate Perlin noise uses `double` precision to match Java Edition bit-for-bit, GPUs with higher FP64 ratios finish pure climate kernels faster than FP64-limited inference accelerators.
-3. **Workload-dependent batch sizing**: High-throughput prefilter workloads (such as `1.16.5` FSG) peak at larger batches (`65536`–`131072`), whereas CPU-heavier queries overlap best at medium batches (`4096`–`32768`). Use `--auto-tune` or `scripts/autotune.py` to match parameters automatically to your machine.
