@@ -96,6 +96,11 @@ int32_t mcseed_piece_accuracy_at(int32_t version_id, int32_t index);
 int32_t mcseed_piece_is_group_at(int32_t version_id, int32_t index);
 int32_t mcseed_piece_selector_valid(int32_t version_id, int32_t structure_id, const char *name);
 
+/**
+ * Count intersecting quart cells, capped at limit. Witnesses are always
+ * returned in Y/Z/X scan order, independent of the internal tile order.
+ * A null hits pointer requests the count and limit flag only.
+ */
 int32_t mcseed_find_biomes(
     McSeedContext *context,
     int32_t dimension,
@@ -129,6 +134,8 @@ int32_t mcseed_find_structure(
 /**
  * Count matching pieces in structures whose start position lies within radius.
  * Selectors are validated with mcseed_piece_selector_valid before the scan.
+ * A placement matching several selectors contributes once. A limited scan
+ * preserves the prefix of the complete layout, including legacy validity.
  */
 int32_t mcseed_find_structure_pieces(
     McSeedContext *context,

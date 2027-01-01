@@ -1,0 +1,530 @@
+//! 直接链接项目构建的原生库，逐版本、逐种子比较完整结果和限量结果。
+use std::ffi::{CStr, c_char, c_void};
+use std::ptr::NonNull;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+struct Hit {
+    x: i32,
+    y: i32,
+    z: i32,
+    id: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+struct Piece {
+    x: i32,
+    y: i32,
+    z: i32,
+    parent_x: i32,
+    parent_z: i32,
+    eyes: i32,
+    name: *const c_char,
+}
+
+impl Piece {
+    fn fields(&self) -> ([i32; 6], &CStr) {
+        assert!(!self.name.is_null());
+        // 原生库只返回静态资源名。
+        (
+            [
+                self.x,
+                self.y,
+                self.z,
+                self.parent_x,
+                self.parent_z,
+                self.eyes,
+            ],
+            unsafe { CStr::from_ptr(self.name) },
+        )
+    }
+}
+
+type Raw = *mut c_void;
+#[link(name = "mcseed_worldgen", kind = "static")]
+unsafe extern "C" {
+    fn mcseed_version_count() -> i32;
+    fn mcseed_version_id_from_name(name: *const c_char) -> i32;
+    fn mcseed_context_create_for_version(version: i32) -> Raw;
+    fn mcseed_context_destroy(ctx: Raw);
+    fn mcseed_context_set_seed(ctx: Raw, seed: u64);
+    fn mcseed_spawn(ctx: Raw, hit: *mut Hit, biome: *mut i32) -> i32;
+    fn mcseed_structure_id_from_name(version: i32, name: *const c_char) -> i32;
+    fn mcseed_biome_id_from_name(version: i32, name: *const c_char) -> i32;
+    fn mcseed_find_biomes(
+        ctx: Raw,
+        dimension: i32,
+        ids: *const i32,
+        len: usize,
+        x: i32,
+        z: i32,
+        radius: u32,
+        low: i32,
+        high: i32,
+        limit: u64,
+        hits: *mut Hit,
+        capacity: usize,
+        count: *mut u64,
+        stopped: *mut i32,
+    ) -> i32;
+    fn mcseed_find_structure(
+        ctx: Raw,
+        id: i32,
+        x: i32,
+        z: i32,
+        radius: u32,
+        limit: u64,
+        hits: *mut Hit,
+        capacity: usize,
+        count: *mut u64,
+        stopped: *mut i32,
+    ) -> i32;
+    fn mcseed_find_structure_pieces(
+        ctx: Raw,
+        id: i32,
+        selectors: *const *const c_char,
+        len: usize,
+        x: i32,
+        z: i32,
+        radius: u32,
+        limit: u64,
+        hits: *mut Piece,
+        capacity: usize,
+        count: *mut u64,
+        stopped: *mut i32,
+    ) -> i32;
+    fn mcseed_nearest_stronghold_portal(ctx: Raw, x: i32, z: i32, hit: *mut Piece) -> i32;
+}
+
+struct Context(NonNull<c_void>);
+impl Drop for Context {
+    fn drop(&mut self) {
+        unsafe { mcseed_context_destroy(self.0.as_ptr()) };
+    }
+}
+
+fn cases(mut check: impl FnMut(Raw, i32, u64)) {
+    let versions = unsafe { mcseed_version_count() };
+    assert_eq!(versions, 12);
+    for version in 0..versions {
+        let ctx =
+            Context(NonNull::new(unsafe { mcseed_context_create_for_version(version) }).unwrap());
+        for seed in [0, u64::MAX] {
+            let raw = ctx.0.as_ptr();
+            unsafe { mcseed_context_set_seed(raw, seed) };
+            check(raw, version, seed);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Area {
+    dim: i32,
+    x: i32,
+    z: i32,
+    radius: u32,
+    low: i32,
+    high: i32,
+}
+
+fn scan(ctx: Raw, a: Area, ids: &[i32], limit: u64, out: &mut [Hit]) -> u64 {
+    let mut count = 0;
+    let mut stopped = 0;
+    let status = unsafe {
+        mcseed_find_biomes(
+            ctx,
+            a.dim,
+            ids.as_ptr(),
+            ids.len(),
+            a.x,
+            a.z,
+            a.radius,
+            a.low,
+            a.high,
+            limit,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut count,
+            &mut stopped,
+        )
+    };
+    assert_eq!(status, 0);
+    assert_eq!(stopped != 0, limit > 0 && count == limit);
+    count
+}
+
+// 单格路径直接调用 Cubiomes getBiomeAt。参考循环沿原来的 Y/Z/X 顺序访问。
+fn reference(ctx: Raw, a: Area) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let ids: Vec<_> = (0..256).collect();
+    let r = a.radius as i32;
+    for qy in a.low >> 2..=a.high >> 2 {
+        for qz in (a.z - r) >> 2..=(a.z + r) >> 2 {
+            for qx in (a.x - r) >> 2..=(a.x + r) >> 2 {
+                let x = a.x.clamp(qx * 4, qx * 4 + 3);
+                let z = a.z.clamp(qz * 4, qz * 4 + 3);
+                if (x - a.x).pow(2) + (z - a.z).pow(2) > r * r {
+                    continue;
+                }
+                let y = (qy * 4 + 2).clamp(a.low, a.high);
+                let mut point = [Hit::default()];
+                assert_eq!(
+                    scan(
+                        ctx,
+                        Area {
+                            x,
+                            z,
+                            low: y,
+                            high: y,
+                            radius: 0,
+                            ..a
+                        },
+                        &ids,
+                        1,
+                        &mut point
+                    ),
+                    1
+                );
+                hits.push(point[0]);
+            }
+        }
+    }
+    hits
+}
+
+fn compare_area(ctx: Raw, a: Area, selectors: &[Vec<i32>]) {
+    let points = reference(ctx, a);
+    for ids in selectors.iter().cloned().chain([
+        vec![points[0].id],
+        vec![points[0].id, points[points.len() / 2].id],
+    ]) {
+        let expected: Vec<_> = points
+            .iter()
+            .filter(|p| ids.contains(&p.id))
+            .copied()
+            .collect();
+        assert_eq!(scan(ctx, a, &ids, u64::MAX, &mut []), expected.len() as u64);
+        for limit in [0, 1, 9, u64::MAX] {
+            let mut out = [Hit::default(); 8];
+            let count = scan(ctx, a, &ids, limit, &mut out);
+            assert_eq!(count, limit.min(expected.len() as u64), "{ids:?}");
+            let kept = out.len().min(count as usize);
+            assert_eq!(out[..kept], expected[..kept], "{ids:?}");
+        }
+    }
+}
+
+#[test]
+fn biome_columns_match_get_biome_at() {
+    cases(|ctx, version, seed| {
+        let area = Area {
+            dim: 0,
+            x: if seed == 0 { -67 } else { 1337 },
+            z: -1087,
+            radius: 21,
+            low: 59,
+            high: 69,
+        };
+        let ids = [
+            c"mushroom_fields",
+            c"cherry_grove",
+            c"pale_garden",
+            c"deep_dark",
+            c"sulfur_caves",
+        ]
+        .map(|name| unsafe { mcseed_biome_id_from_name(version, name.as_ptr()) });
+        let selectors: Vec<_> = ids
+            .iter()
+            .filter(|&&id| id >= 0)
+            .map(|&id| vec![id])
+            .collect();
+        compare_area(ctx, area, &selectors);
+        compare_area(ctx, Area { dim: 1, ..area }, &[]);
+        compare_area(ctx, Area { dim: -1, ..area }, &[]);
+        if ids[1] >= 0 {
+            compare_area(
+                ctx,
+                Area {
+                    low: -64,
+                    high: 319,
+                    radius: 5,
+                    ..area
+                },
+                &[ids.to_vec()],
+            );
+        }
+    });
+}
+
+#[test]
+fn rare_biomes_and_tile_boundaries_keep_the_first_witness() {
+    let version = unsafe { mcseed_version_id_from_name(c"26.2".as_ptr()) };
+    let ctx = Context(NonNull::new(unsafe { mcseed_context_create_for_version(version) }).unwrap());
+    let raw = ctx.0.as_ptr();
+    for (seed, name, x, y, z) in [
+        (
+            -1720121469026572750_i64,
+            c"mushroom_fields",
+            -1129,
+            64,
+            -1041,
+        ),
+        (18, c"cherry_grove", -64, 64, 196),
+        (8, c"pale_garden", -41, 64, -41),
+        (0, c"sulfur_caves", -189, 0, -349),
+        (2, c"deep_dark", -369, -52, -385),
+        (2, c"lush_caves", 456, 0, -149),
+    ] {
+        unsafe { mcseed_context_set_seed(raw, seed as u64) };
+        let id = unsafe { mcseed_biome_id_from_name(version, name.as_ptr()) };
+        let area = Area {
+            dim: 0,
+            x,
+            z,
+            radius: 23,
+            low: y - 6,
+            high: y + 7,
+        };
+        assert_eq!(scan(raw, area, &[id], 1, &mut []), 1, "{name:?}");
+        compare_area(raw, area, &[vec![id]]);
+    }
+    // 阶段一归档窗口中的命中。首个见证位于圆周，扫描跨过多个瓦片。
+    unsafe { mcseed_context_set_seed(raw, (-1720121469026572750_i64) as u64) };
+    let id = unsafe { mcseed_biome_id_from_name(version, c"mushroom_fields".as_ptr()) };
+    let mut first = [Hit::default()];
+    let area = Area {
+        dim: 0,
+        x: 0,
+        z: 0,
+        radius: 1536,
+        low: 64,
+        high: 64,
+    };
+    assert_eq!(scan(raw, area, &[id], 1, &mut first), 1);
+    assert_eq!(
+        first[0],
+        Hit {
+            x: -1129,
+            y: 64,
+            z: -1041,
+            id
+        }
+    );
+    // 末地和下界也需要在跨瓦片时保留 Y/Z/X 顺序。
+    for dim in [-1, 1] {
+        let area = Area {
+            dim,
+            x: -1113,
+            z: 527,
+            radius: 135,
+            low: 60,
+            high: 64,
+        };
+        compare_area(raw, area, &[]);
+    }
+}
+
+fn pieces(
+    ctx: Raw,
+    version: i32,
+    at: (i32, i32),
+    radius: u32,
+    limit: u64,
+    village: bool,
+) -> Vec<Piece> {
+    let (name, selectors) = if village {
+        (c"village", vec![c"blacksmith".as_ptr(), c"house".as_ptr()])
+    } else {
+        (c"stronghold", vec![c"portal_room".as_ptr()])
+    };
+    let id = unsafe { mcseed_structure_id_from_name(version, name.as_ptr()) };
+    let mut out = vec![Piece::default(); 512];
+    let mut count = 0;
+    let mut stopped = 0;
+    let status = unsafe {
+        mcseed_find_structure_pieces(
+            ctx,
+            id,
+            selectors.as_ptr(),
+            selectors.len(),
+            at.0,
+            at.1,
+            radius,
+            limit,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut count,
+            &mut stopped,
+        )
+    };
+    assert_eq!(status, 0);
+    assert_eq!(count == limit, stopped != 0);
+    assert!(count <= out.len() as u64);
+    out.truncate(count as usize);
+    out
+}
+
+#[test]
+fn jigsaw_and_legacy_prefixes_match_full_layout() {
+    cases(|ctx, version, seed| {
+        let mut spawn = Hit::default();
+        assert_eq!(
+            unsafe { mcseed_spawn(ctx, &mut spawn, std::ptr::null_mut()) },
+            0
+        );
+        let at = (spawn.x, spawn.z);
+        let full = pieces(ctx, version, at, 1024, u64::MAX, true);
+        if seed == 0 {
+            assert!(!full.is_empty());
+        }
+        for n in [1, 3, full.len() as u64 + 1] {
+            let prefix = pieces(ctx, version, at, 1024, n, true);
+            assert_eq!(prefix.len(), full.len().min(n as usize));
+            for (a, b) in prefix.iter().zip(&full) {
+                assert_eq!(a.fields(), b.fields(), "version={version} seed={seed}");
+            }
+        }
+    });
+}
+
+fn strongholds(ctx: Raw, version: i32, at: (i32, i32), radius: u32) -> Vec<Hit> {
+    let id = unsafe { mcseed_structure_id_from_name(version, c"stronghold".as_ptr()) };
+    let mut out = vec![Hit::default(); 128];
+    let mut count = 0;
+    let mut stopped = 0;
+    assert_eq!(
+        unsafe {
+            mcseed_find_structure(
+                ctx,
+                id,
+                at.0,
+                at.1,
+                radius,
+                u64::MAX,
+                out.as_mut_ptr(),
+                out.len(),
+                &mut count,
+                &mut stopped,
+            )
+        },
+        0
+    );
+    assert_eq!(stopped, 0);
+    out.truncate(count as usize);
+    out
+}
+
+#[test]
+fn nearest_portal_and_radius_match_unpruned_rings() {
+    cases(|ctx, version, seed| {
+        // 7000 覆盖完整的前两环，30000 覆盖全部 128 座要塞。
+        let far = seed == 0 && version == 0;
+        let all = strongholds(ctx, version, (0, 0), if far { 30000 } else { 7000 });
+        assert!(if far {
+            all.len() == 128
+        } else {
+            matches!(all.len(), 3 | 9)
+        });
+        let at = if far {
+            (-15233, 9321)
+        } else if seed == 0 {
+            (0, 0)
+        } else {
+            (951, -401)
+        };
+        let nearest = all
+            .iter()
+            .min_by_key(|p| (p.x + 4 - at.0).pow(2) + (p.z + 4 - at.1).pow(2))
+            .unwrap();
+        let expected = pieces(ctx, version, (nearest.x, nearest.z), 0, 1, false);
+        assert_eq!(expected.len(), 1);
+        let mut got = Piece::default();
+        assert_eq!(
+            unsafe { mcseed_nearest_stronghold_portal(ctx, at.0, at.1, &mut got) },
+            0
+        );
+        assert_eq!(
+            got.fields(),
+            expected[0].fields(),
+            "version={version} seed={seed}"
+        );
+        let radius = 1700;
+        let inside: Vec<_> = all
+            .into_iter()
+            .filter(|p| (p.x - at.0).pow(2) + (p.z - at.1).pow(2) <= radius * radius)
+            .collect();
+        assert_eq!(strongholds(ctx, version, at, radius as u32), inside);
+    });
+}
+
+// 将每张表的五个水平轴按所有端点切分成小区间。每个区间组合必须
+// 在两个深度平面上各有一个完整覆盖它的叶子，边界由闭区间共同覆盖。
+#[test]
+fn surface_planes_cover_every_horizontal_interval() {
+    fn paint(edges: &[Vec<i32>], bounds: &[(i32, i32)], cells: &mut [bool]) {
+        let Some((axis, rest)) = edges.split_first() else {
+            cells[0] = true;
+            return;
+        };
+        let (min, max) = bounds[0];
+        let stride = cells.len() / (axis.len() - 1);
+        let start = axis.binary_search(&min).unwrap();
+        let end = axis.binary_search(&max).unwrap();
+        for i in start..end {
+            paint(rest, &bounds[1..], &mut cells[i * stride..(i + 1) * stride]);
+        }
+    }
+    for table in ["18", "192", "19", "20", "21wd", "215", "262"] {
+        let path = format!(
+            "{}/vendor/cubiomes/tables/btree{table}.h",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let text = std::fs::read_to_string(path).unwrap();
+        let text = text
+            .lines()
+            .map(|line| line.split("//").next().unwrap())
+            .collect::<String>();
+        let (_, body) = text.split_once("_param[][2]").unwrap();
+        let (params, nodes) = body.split_once("};").unwrap();
+        let numbers: Vec<i32> = params
+            .split(|ch: char| !ch.is_ascii_digit() && ch != '-')
+            .filter_map(|n| n.parse().ok())
+            .collect();
+        let mut leaves = Vec::new();
+        for token in nodes.split("0x").skip(1) {
+            let node = u64::from_str_radix(&token[..16], 16).unwrap();
+            if node >> 56 != 255 {
+                continue;
+            }
+            let param = |axis: usize| {
+                let i = 2 * ((node >> (8 * axis)) & 255) as usize;
+                (numbers[i], numbers[i + 1])
+            };
+            let (lo, hi) = param(4);
+            if lo == hi && matches!(lo, 0 | 10000) {
+                leaves.push((lo, [0, 1, 2, 3, 5].map(param)));
+            }
+        }
+        let mut edges: [Vec<i32>; 5] = std::array::from_fn(|_| Vec::new());
+        for (_, bounds) in &leaves {
+            for (axis, &(lo, hi)) in edges.iter_mut().zip(bounds) {
+                axis.extend([lo, hi]);
+            }
+        }
+        for axis in &mut edges {
+            axis.sort();
+            axis.dedup();
+            assert!(axis.len() > 1);
+        }
+        for plane in [0, 10000] {
+            let mut cells = vec![false; edges.iter().map(|e| e.len() - 1).product()];
+            for (d, bounds) in &leaves {
+                if *d == plane {
+                    paint(&edges, bounds, &mut cells);
+                }
+            }
+            assert!(cells.iter().all(|v| *v), "btree{table} depth={plane}");
+        }
+    }
+}

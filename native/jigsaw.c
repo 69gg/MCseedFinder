@@ -65,6 +65,9 @@ struct McJigsawWorkspace {
     uint64_t random;
     McJigsawHeightFunction height_function;
     void *height_context;
+    McJigsawStop stop;
+    void *stop_context;
+    int stopped;
     McJigsawPlacedPiece pieces[MCJIGSAW_PIECE_CAPACITY];
     size_t piece_count;
     McJigsawFreeSpace spaces[MCJIGSAW_MAX_SPACES];
@@ -229,8 +232,8 @@ static int box_contains_box(const McJigsawBox *outer, const McJigsawBox *inner)
 static int boxes_intersect(const McJigsawBox *left, const McJigsawBox *right)
 {
     return left->max_x >= right->min_x && left->min_x <= right->max_x &&
-           left->max_y >= right->min_y && left->min_y <= right->max_y &&
-           left->max_z >= right->min_z && left->min_z <= right->max_z;
+           left->max_z >= right->min_z && left->min_z <= right->max_z &&
+           left->max_y >= right->min_y && left->min_y <= right->max_y;
 }
 
 static void move_box(McJigsawBox *box, int32_t x, int32_t y, int32_t z, int *ok)
@@ -471,6 +474,9 @@ static int enqueue_state(
 )
 {
     size_t index;
+    /* A leaf has no connector shuffle or children and consumes no RNG. */
+    if (!environment->data->elements[environment->pieces[piece].output.element].connector_count)
+        return 1;
     if (environment->state_count >= MCJIGSAW_PIECE_CAPACITY)
         return 0;
     /* ArrayDeque is FIFO. SequencedPriorityIterator preserves FIFO for ties. */
@@ -600,6 +606,7 @@ static int try_placing_children(
             const McJigsawElementData *target_element;
             uint8_t rotations[4] = {0, 1, 2, 3};
             size_t rotation_order;
+            int expand_to = 0;
             if (target_element_id >= environment->data->element_count)
                 return 0;
             target_element = &environment->data->elements[target_element_id];
@@ -618,7 +625,6 @@ static int try_placing_children(
                     target_rotation,
                     &ok
                 );
-                int expand_to = 0;
                 if (!ok || !shuffled_connectors(
                         environment,
                         target_element_id,
@@ -626,7 +632,9 @@ static int try_placing_children(
                         &target_count))
                     return 0;
 
-                if (hack_box.max_y - hack_box.min_y + 1 <= 16) {
+                /* Rotating a template preserves connector containment and
+                 * expansion height. Still shuffle every rotation for RNG. */
+                if (!rotation_order && hack_box.max_y - hack_box.min_y + 1 <= 16) {
                     for (target_order = 0; target_order < target_count; target_order++) {
                         McJigsawConnector connector;
                         int height;
@@ -658,6 +666,12 @@ static int try_placing_children(
                     int32_t target_ground_delta;
                     uint16_t piece_id;
 
+                    size_t ci = target_element->connector_offset + target_indices[target_order];
+                    if (ci >= environment->data->connector_count)
+                        return 0;
+                    if (rotate_direction(environment->data->connectors[ci].front, target_rotation)
+                        != opposite_direction(source_connector.front))
+                        continue;
                     if (!transformed_connector(
                             environment->data,
                             target_element_id,
@@ -681,6 +695,10 @@ static int try_placing_children(
                     );
                     if (!ok)
                         return 0;
+                    const McJigsawBox *region = &environment->spaces[children_space].region;
+                    if (raw_target_box.min_x < region->min_x || raw_target_box.max_x > region->max_x ||
+                        raw_target_box.min_z < region->min_z || raw_target_box.max_z > region->max_z)
+                        continue;
                     target_local_y = target_connector.position.y;
                     delta_y = source_local_y - target_local_y +
                         direction_step(source_connector.front).y;
@@ -734,6 +752,11 @@ static int try_placing_children(
                     environment->pieces[piece_id].output.rotation = target_rotation;
                     environment->pieces[piece_id].output.depth = (uint8_t)(depth + 1);
                     environment->pieces[piece_id].ground_level_delta = target_ground_delta;
+                    if (environment->stop && environment->stop(environment->stop_context,
+                            &environment->pieces[piece_id].output)) {
+                        environment->stopped = 1;
+                        return 1;
+                    }
                     if (depth + 1 <= MCJIGSAW_MAX_DEPTH &&
                         !enqueue_state(
                             environment,
@@ -797,6 +820,25 @@ int32_t mcjigsaw_generate(
     size_t capacity
 )
 {
+    return mcjigsaw_generate_until(workspace, data, world_seed, start_x, start_z, style,
+        height_function, height_context, pieces, capacity, NULL, NULL);
+}
+
+int32_t mcjigsaw_generate_until(
+    McJigsawWorkspace *workspace,
+    const McJigsawData *data,
+    uint64_t world_seed,
+    int32_t start_x,
+    int32_t start_z,
+    int32_t style,
+    McJigsawHeightFunction height_function,
+    void *height_context,
+    McJigsawPiece *pieces,
+    size_t capacity,
+    McJigsawStop stop,
+    void *stop_context
+)
+{
     McJigsawEnvironment *environment = workspace;
     const McJigsawElementData *center_element;
     McJigsawVector center_position;
@@ -820,7 +862,13 @@ int32_t mcjigsaw_generate(
         return -1;
     if (capacity > MCJIGSAW_PIECE_CAPACITY)
         capacity = MCJIGSAW_PIECE_CAPACITY;
-    memset(environment, 0, sizeof(*environment));
+    environment->piece_count = 0;
+    environment->space_count = 0;
+    environment->occupation_count = 0;
+    environment->state_count = environment->next_state = 0;
+    environment->stop = stop;
+    environment->stop_context = stop_context;
+    environment->stopped = 0;
     environment->data = data;
     environment->fastutil_pool_shuffle = version->mc <= MC_1_18_2;
     /* 1.20.1 and 1.20.6 share a Cubiomes ID. Only the latter has priorities. */
@@ -867,6 +915,10 @@ int32_t mcjigsaw_generate(
     environment->pieces[0].output.depth = 0;
     environment->pieces[0].ground_level_delta = 1;
     environment->piece_count = 1;
+    if (stop && stop(stop_context, &environment->pieces[0].output)) {
+        pieces[0] = environment->pieces[0].output;
+        return 1;
+    }
 
     global_region.min_x = center_x - MCJIGSAW_MAX_HORIZONTAL_DISTANCE;
     global_region.max_x = center_x + MCJIGSAW_MAX_HORIZONTAL_DISTANCE;
@@ -886,7 +938,7 @@ int32_t mcjigsaw_generate(
         !try_placing_children(environment, 0, global_space, 0)) {
         return -4;
     }
-    while (environment->next_state < environment->state_count) {
+    while (!environment->stopped && environment->next_state < environment->state_count) {
         McJigsawPieceState state = environment->states[environment->next_state++];
         if (!try_placing_children(
                 environment,
