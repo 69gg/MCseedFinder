@@ -27,7 +27,7 @@ enum McLegacyVillagePiece {
  * Returns zero for invalid starts and a negative value on error or overflow.
  */
 int mcseed_generate_legacy_village(
-    const Generator *generator, Pos parent, int viable_biome,
+    const Generator *generator, Pos parent,
     Piece *pieces, int capacity, StructureVariant *variant
 );
 

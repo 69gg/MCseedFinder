@@ -67,7 +67,7 @@ mcseed-finder find --mc-version 1.20.1 --structure-near village:512 --count 3
 
 `biome_near` 在三个维度都默认使用 Y=64。下界允许 0 至 127，末地允许 0 至 255。没有折跃门的版本会拒绝显式指定的 `end_gateway` 和别名 `end_gateway_exit`。
 
-`list biomes`、`list structures` 和 `list pieces` 只列出所选版本可用的名称。所有版本都支持搜索村庄起点。目前只有 26.2 提供村庄部件数据。其他版本执行 `list pieces --structure village --json` 会返回 `[]`，指定村庄部件条件会在搜索前报错。
+`list biomes`、`list structures` 和 `list pieces` 只列出所选版本可用的名称。全部 12 个版本都支持搜索村庄起点和部件。运行 `mcseed-finder --mc-version 1.8.9 list pieces --structure village --json` 可查看该版本的分组和精确名称。搜索前，程序会拒绝不存在或当前版本不支持的名称。
 
 ## 常用命令
 
@@ -91,6 +91,7 @@ mcseed-finder check 0 --spawn-biome plains,forest
 
 ```bash
 mcseed-finder check 0 --piece-near village:blacksmith:1024
+mcseed-finder --mc-version 1.8.9 check 0 --piece-near village:village/blacksmith:1024
 ```
 
 也可以寻找任一房屋、指定模板、完整沉船或埋藏宝藏箱：
@@ -289,20 +290,53 @@ JSON 中也可以启用随机模式。随机模式不能同时设置 `start`/`en
 - 生物群系范围按 Minecraft 的 4×4×4 噪声生物群系单元扫描；圆形半径按水平方块距离判断。跨 Y 范围会检查所有相交的生物群系单元。
 - 从 1.18 起，程序按气候适应度搜索出生点。更早的版本先定位生物群系，再沿用定位时的随机数状态查找落脚点。程序在近似地表 Y 上按方块读取出生生物群系。由于不生成完整方块区块，极少数种子的最终落脚方块仍可能与游戏有少量偏差。
 - 大部分结构会执行随机放置、生物群系和已实现的地形可用性检查。沙漠神殿、丛林神庙、林地府邸的地表高度是近似检查；废弃传送门和下界化石还可能因完整区块内部地形而生成失败。`list structures` 会逐项显示精度等级。
-- 村庄部件使用从对应版本原版数据提取的模板池权重、模板尺寸和 Jigsaw 连接点，并复现旧式随机源、连接优先级、旋转、碰撞、回退池及最大深度。水平布局与随机序列按 26.2 实现；`WORLD_SURFACE_WG` 使用随项目编译的地形噪声近似，因此极端地形中的 Y 坐标或后续分支可能出现偏差。`list pieces` 会逐项显示这一精度。
+- `structure_near` 和 `structure_piece_near` 都按村庄起始区块原点计算距离。部件查询按实例计数，同一部件匹配多个选择器时只计一次。报告同时给出部件坐标和村庄起点 `parent_position`。
 - `stronghold_eyes` 在 1.9 之前遍历 3 个要塞，此后遍历 128 个要塞。程序按候选区块中心到锚点的距离选择最近者，再调用 Cubiomes 生成传送门房。1.12.2 及之前的版本采用不加装饰盐的区块随机种子，眼数按估算值使用。JSON 命中中的 `eye_count` 是 0..12，`eye_mask` 是低 12 位框架分布；两者表示世界首次生成时的状态，不包含玩家在已有存档中的修改。
 - `end_gateway` 会复现世界种子决定的 20 座主岛折跃门顺序，选择首次屠龙后生成的第一座，并按末地岛屿与地表噪声寻找其链接的外岛折跃门坐标；若向外搜索完整 16 步仍没有可用区块，也会复现原版生成临时末地岛的回退路径。比较使用外岛折跃门的水平坐标；后续复活末影龙生成的另外 19 座门不参与这个锚点。
 - 这里筛选的是默认世界类型；不支持大型生物群系、数据包改写的世界生成或自定义维度。
 
-以下部件适用于 26.2。其他版本以对应的 `list pieces` 结果为准。
+### 村庄部件
 
-- 村庄：`blacksmith`、`house`、`profession_house`、`residential`、全部村民职业（同时接受 `librarian`/`library`、`cleric`/`temple` 等职业名和建筑名）、农田、畜栏、马厩、大小房屋、集会点、街道、装饰、僵尸村庄等分组，以及 491 个完整模板/特征名称。
+9 个现代版本都按各自的模板池、尺寸和连接点生成平原、沙漠、热带草原、雪地和针叶林村庄。Jigsaw 生成器按原版随机序列处理旋转、放置、碰撞和回退池。下表中的名称数不含 35 个分组。
+
+| 版本 | 模板和特征名称数 | 布局规则 |
+|---|---:|---|
+| 1.16.5 | 490 | 模板池沿用 Fastutil 洗牌，最后只剩一个元素时仍消耗一次随机数。地表采样固定返回 Y=64。 |
+| 1.18.2 | 490 | 沿用相同的洗牌规则，使用该版本的连接点，并用地形噪声估算地表。 |
+| 1.19.4、1.20.1 | 491 | 增加 `village/desert/camel_spawn`。模板池洗牌省去最后一次抽取。连接点按洗牌顺序处理，部件按先进先出顺序扩展。 |
+| 1.20.6 | 491 | 更新骆驼连接点，启用连接点选择优先级和部件放置优先级。种子 53 的骆驼生成点从 1.20.1 的 X=−391 移到 X=−392。 |
+| 1.21.1、1.21.4、1.21.11、26.2 | 491 | 沿用优先级规则，并按维度高度上下限裁剪可放置空间。 |
+
+这 9 个版本都近似计算 `WORLD_SURFACE_WG`。地表高度会影响 Y 坐标和后续分支。可用 `village/plains/houses/plains_weaponsmith_1` 等精确名称指定单个模板，也可以使用以下分组。
+
+| Jigsaw 类别 | 分组 |
+|---|---|
+| 房屋 | `house`、`profession_house`、`residential`、`small_house`、`medium_house`、`large_house` |
+| 铁匠铺 | `blacksmith` / `smith` 包含 `armorer`、`weaponsmith`、`toolsmith` |
+| 其他职业 | `butcher`、`cartographer`、`fisher` / `fisherman`、`fletcher`、`library` / `librarian`、`mason`、`shepherd`、`tannery` / `leatherworker`、`temple` / `cleric`、`farm` / `farmer` |
+| 其他部件 | `animal_pen`、`stable`、`meeting_point`、`town_center`、`street`、`terminator`、`decor`、`feature`、`zombie` |
+
+**旧版村庄**使用 `StructureVillagePieces`，适用于 1.7.10、1.8.9 和 1.12.2。父结构和部件查询都要求非道路部件超过 2 个，起始水井计入其中。1.7.10 和 1.8.9 在 1:4 生物群系生成层检查区块内 (8, 8) 处的起点，再逐一检查道路和建筑的覆盖范围。水井 (2, 2) 处的方块群系用于选择建材。1.12.2 还允许村庄从针叶林起始，道路和建筑可以跨越群系边界。
+
+下表列出 12 个旧版部件的精确名称。程序报告包围盒最小角坐标，部件类型和水平位置精确，Y 为地形调整前的高度。三个版本共有 20 个分组。1.12.2 另有 `zombie` 分组，可匹配僵尸村庄的全部部件。
+
+| 旧版部件精确名称 | 分组 |
+|---|---|
+| `village/blacksmith`、`village/butcher`、`village/library`、`village/church` | `blacksmith` / `smith`、`butcher`、`library` / `librarian`、`church` / `temple` / `cleric`。这四类建筑合称 `profession_house`。 |
+| `village/house_small`、`village/house_large`、`village/wood_hut` | `small_house`、`large_house`、`wood_hut` 合称 `residential`。`house` 包含前两行的全部建筑。 |
+| `village/field_small`、`village/field_large` | `farm` / `farmer` |
+| `village/well`、`village/road`、`village/lamp` | `well`、`road` / `street`、`lamp` |
+
+### 其他结构部件
+
+以下示例适用于 26.2。可用 `list pieces --structure STRUCTURE` 查看所选版本的部件。
+
 - 沉船：完整、前半、后半、桅杆、完好、破损分组及全部 20 个模板变体；埋藏宝藏可查 `buried_treasure/chest`。
 - 下界要塞、要塞和末地城：底层提供的全部部件类型，并提供 `blaze_spawner`、`nether_wart_room`、`portal_room`、`library`、`ship` 等常用分组。
 - 雪屋、沙漠神殿、丛林神庙、沼泽小屋，以及主世界/下界废弃传送门的已知模板均可查询。
 - 掠夺者前哨站目前只提供瞭望塔；堡垒遗迹目前只提供底层稳定实现的四个必有部件，二者在列表中标为 `partial`。矿井、林地府邸、海底神殿、海底废墟、远古城市、古迹废墟、试炼密室和下界化石目前仅支持父结构搜索。
 
-名称不需要猜：用 `list pieces --structure STRUCTURE` 获取程序实际接受的分组和精确名称。
+### GPU 预筛选
 
 26.2 的 GPU 预筛选覆盖注册表中采用随机分区放置的 20 个结构族，并额外覆盖现代版本的同心环要塞；废弃矿井继续由 CPU 处理。需要出生点的查询采用分级管线：先用严格原点包络筛结构，再以 64 线程核求外层出生点候选，以 649/84 格版本上界和同锚跨维几何关系淘汰种子，最后只为幸存者执行完整内层估算。它不会把出生点不安全地假定为 `(0, 0)`。要塞 GPU 阶段只计算原版近似环，并以生物群系搜索半径和设备数学舍入余量扩张包络，幸存者仍由 Cubiomes 精确定位。末地折跃门锚点会在 GPU 上复现种子决定的第一座门方向，并以版本配置给出的严格误差包络扩大结构半径；CPU 最终仍使用真实外岛地形出口。程序会自动提取必须成立的正向 `structure_near` 条件、正向 `structure_piece_near` 所必需的父结构候选，以及共享同一出生点锚点的随机分区结构对所必须满足的共址关系。`any`、`not`、纯上限/排除条件不会被不安全地下推；不能加速的条件始终留在 CPU 精确路径中。
 
@@ -328,16 +362,16 @@ cargo test --offline --features rocm
 
 现代村庄在 `native/jigsaw.c` 中引入生成文件，并将 `McJigsawData` 加入 `mcjigsaw_village_data` 的数据表。程序按数据集中的完整版本名匹配。1.13 及之前的村庄在 `native/bridge.c` 的 `village_provider` 中单独注册选择器和生成函数。生成函数向 `village_buffer` 写入部件并返回数量，桥接层负责父结构扫描、筛选和结果输出。
 
-需要重新提取现代村庄数据时，可以对合法取得的客户端 JAR 执行以下命令。
+如需重新生成 9 个版本的村庄元数据，请使用 JDK 17 或更新版本，将可信的官方客户端 JAR 放在源目录下的 `版本号/.artifacts/client.jar`。提取器还会运行 1.16.5 和 1.18.2 同目录下的 `server.jar`，并读取 1.16.5 的 `server_mappings.txt`。
 
 ```bash
 python3 tools/extract_jigsaw.py \
-  --jar /path/to/client.jar \
-  --version 26.2 \
-  --output native/generated/village_26_2.inc
+  --sources /path/to/sources \
+  --version 26.2 1.21.11 1.21.4 1.21.1 1.20.6 1.20.1 1.19.4 1.18.2 1.16.5 \
+  --output native/generated
 ```
 
-生成文件只包含池权重、尺寸和连接点；将它纳入 `native/jigsaw.c` 的版本注册表后提交。提取脚本和 JAR 都不会在构建、测试或运行时执行/读取。
+请按版本从新到旧引入生成文件，方便旧版本复用新版本中相同的数据表。构建、测试和搜索只需仓库中的元数据。
 
 ## 第三方代码
 

@@ -17,6 +17,8 @@ The upstream snapshot also carries an MIT-licensed loot helper by ScriptLine und
 
 ## Minecraft village metadata
 
-`native/generated/village_26_2.inc` is compact world-generation metadata derived by `tools/extract_jigsaw.py` from a legally obtained Minecraft Java Edition 26.2 client JAR. It records only vanilla village template pool resource identifiers, weights, projections, template bounding dimensions, and Jigsaw connector properties; it does not contain block palettes, blocks, entities, loot tables, full structure templates, class files, decompiled source code, or mappings. The generated file records the SHA-256 of the input JAR for reproducibility and auditing.
+`tools/extract_jigsaw.py` derives the nine `native/generated/village_*.inc` files from the corresponding Minecraft Java Edition client JARs. The 1.18.2 and 1.16.5 pool registries also use official server JARs. The 1.16.5 extraction requires official server mappings. Each file records SHA-256 hashes of its inputs.
+
+The metadata includes resource identifiers, weights, projections, template dimensions and Jigsaw connector properties. It excludes block palettes, blocks, entities, loot tables, full structure templates, class files, decompiled source code and mappings. The three legacy village layouts use procedural generation in `native/legacy_village.c`.
 
 Minecraft is a trademark of Mojang Studios. This project is not an official Mojang or Microsoft project. Neither Minecraft JARs, game source code, nor `sources/` are used as build, test, or runtime inputs, nor are they packaged with the crate.

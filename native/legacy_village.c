@@ -256,12 +256,10 @@ static void build_road(VillageStart *v, const Piece *road)
     }
 }
 
-static int well_style(const Generator *g, Pos3 well, int viable_biome)
+static int well_style(const Generator *g, Pos3 well)
 {
-    /* The well at +2 determines materials, independently of the +8 start
-     * check. Reuse Cubiomes' block-scale sample when it supplied one. */
-    int biome = g->mc < MC_1_10 && viable_biome > 0
-        ? viable_biome : getBiomeAt(g, 1, well.x, 0, well.z);
+    /* The block at +2 determines materials independently of the +8 start. */
+    int biome = getBiomeAt(g, 1, well.x, 0, well.z);
     if (g->mc < MC_1_10)
         return biome == desert || biome == desert_hills ? desert : plains;
     int category = getCategory(g->mc, biome);
@@ -269,7 +267,7 @@ static int well_style(const Generator *g, Pos3 well, int viable_biome)
 }
 
 int mcseed_generate_legacy_village(
-    const Generator *g, Pos parent, int viable_biome,
+    const Generator *g, Pos parent,
     Piece *pieces, int capacity, StructureVariant *variant
 )
 {
@@ -291,7 +289,7 @@ int mcseed_generate_legacy_village(
     int facing = nextInt(&v.rng, 4);
     if (g->mc == MC_1_7_10)
         facing = (facing + 2) % 4; /* 1.7 used south, west, north, east. */
-    *variant = (StructureVariant){.rotation = facing, .biome = well_style(g, well, viable_biome)};
+    *variant = (StructureVariant){.rotation = facing, .biome = well_style(g, well)};
     if (g->mc >= MC_1_10) {
         /* Start chooses abandonment after the well orientation, before roads. */
         variant->abandoned = nextInt(&v.rng, 50) == 0;

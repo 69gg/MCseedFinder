@@ -446,6 +446,57 @@ static void assert_village_centers_match_cubiomes_variant(void)
     mcjigsaw_workspace_destroy(workspace);
 }
 
+static void assert_village_provider(McSeedContext *context, int32_t version_id)
+{
+    const McSeedVersion *version = mcseed_version_at(version_id);
+    const int32_t village = mcseed_structure_id_from_name(version_id, "village");
+    const int jigsaw = version->mc >= MC_1_14;
+    const char *selector = "blacksmith";
+    McSeedHit parent, spawn;
+    McSeedPieceHit smith, exact;
+    uint64_t found;
+    int32_t limited, biome;
+
+    assert(village > 0);
+    assert((mcjigsaw_village_data(version->name) != NULL) == jigsaw);
+    assert(mcseed_piece_selector_valid(version_id, village, selector));
+    assert(mcseed_piece_selector_valid(version_id, village, "village/blacksmith") == !jigsaw);
+    assert(mcseed_piece_selector_valid(version_id, village,
+        "village/plains/houses/plains_weaponsmith_1") == jigsaw);
+    assert(!mcseed_piece_selector_valid(version_id, village, "village/missing"));
+
+    mcseed_context_set_seed(context, 0);
+    assert(mcseed_spawn(context, &spawn, &biome) == 0);
+    assert(mcseed_find_structure_pieces(context, village, &selector, 1,
+        spawn.x, spawn.z, 1024, 1, &smith, 1, &found, &limited) == 0);
+    assert(found == 1 && limited);
+    assert((strcmp(smith.name, "village/blacksmith") == 0) == !jigsaw);
+    assert(mcseed_find_structure(context, village, smith.parent_x, smith.parent_z,
+        0, UINT64_MAX, &parent, 1, &found, &limited) == 0);
+    assert(found == 1 && !limited && parent.x == smith.parent_x && parent.z == smith.parent_z);
+    assert(mcseed_find_structure_pieces(context, village, &smith.name, 1,
+        parent.x, parent.z, 0, 1, &exact, 1, &found, &limited) == 0);
+    assert(found == 1 && exact.x == smith.x && exact.y == smith.y && exact.z == smith.z);
+
+    if (version->mc < MC_1_10) {
+        selector = "well";
+        mcseed_context_set_seed(context, 115);
+        assert(mcseed_find_structure_pieces(context, village, &selector, 1,
+            -320, -512, 0, UINT64_MAX, &exact, 1, &found, &limited) == 0);
+        assert(found == 1 && exact.x == -318 && exact.z == -510);
+        mcseed_context_set_seed(context, 24);
+        assert(mcseed_find_structure(context, village, -144, 144,
+            0, UINT64_MAX, NULL, 0, &found, &limited) == 0);
+        assert(found == 0);
+    } else if (!jigsaw) {
+        selector = "zombie";
+        mcseed_context_set_seed(context, 42);
+        assert(mcseed_find_structure_pieces(context, village, &selector, 1,
+            688, -336, 0, UINT64_MAX, NULL, 0, &found, &limited) == 0);
+        assert(found == 29 && !limited);
+    }
+}
+
 static void assert_version_worldgen(int32_t version_id)
 {
     const McSeedVersion *version = mcseed_version_at(version_id);
@@ -460,9 +511,8 @@ static void assert_version_worldgen(int32_t version_id)
     uint32_t radius;
     const char *selector = "portal_room";
     const int32_t stronghold = mcseed_structure_id_from_name(version_id, "stronghold");
-    const int32_t village = mcseed_structure_id_from_name(version_id, "village");
 
-    assert(context && version && stronghold > 0 && village > 0);
+    assert(context && version && stronghold > 0);
     assert(mcseed_version_id_from_name(version->name) == version_id);
     assert(mcseed_gpu_spawn_config(version_id, &spawn_config) == (version->mc >= MC_1_18));
     assert(spawn_config.algorithm == (uint32_t)version->gpu_spawn_algorithm);
@@ -474,8 +524,7 @@ static void assert_version_worldgen(int32_t version_id)
            (version->mc >= MC_1_16_1));
     assert((mcseed_structure_id_from_name(version_id, "minecraft:ocean_monument") > 0) ==
            (version->mc >= MC_1_8));
-    assert(mcseed_piece_selector_valid(version_id, village, "blacksmith") ==
-           (mcjigsaw_village_data(version->name) != NULL));
+    assert_village_provider(context, version_id);
     setupGenerator(&generator, version->mc, 0);
     for (int seed = -1; seed <= 1; seed++) {
         mcseed_context_set_seed(context, seed);

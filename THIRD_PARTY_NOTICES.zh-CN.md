@@ -17,6 +17,8 @@
 
 ## Minecraft 村庄元数据
 
-`native/generated/village_26_2.inc` 是由 `tools/extract_jigsaw.py` 从合法取得的 Minecraft Java Edition 26.2 客户端 JAR 派生的紧凑世界生成元数据。它只记录原版村庄模板池的资源标识、权重、投影、模板边界尺寸及 Jigsaw 连接点属性，不包含方块调色板、方块、实体、战利品、完整结构模板、类文件、反编译源码或映射。生成文件记录了输入 JAR 的 SHA-256，便于复现和审计。
+`tools/extract_jigsaw.py` 从各版本的 Minecraft Java Edition 客户端 JAR 提取元数据，生成 9 个 `native/generated/village_*.inc` 文件。提取 1.18.2 和 1.16.5 的模板池还需要官方服务端 JAR，1.16.5 另需官方服务端映射。每个生成文件都记录了输入文件的 SHA-256。
+
+元数据包括资源标识、权重、投影、模板尺寸及 Jigsaw 连接点属性，不包含方块调色板、方块、实体、战利品、完整结构模板、类文件、反编译源码或映射。三个旧版本使用 `native/legacy_village.c` 直接生成村庄布局。
 
 Minecraft 是 Mojang Studios 的商标。本项目并非 Mojang 或 Microsoft 的官方项目。Minecraft JAR、游戏源码和 `sources/` 均不作为构建、测试或运行输入，也不会随 crate 打包。

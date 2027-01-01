@@ -187,6 +187,9 @@ fn find_blacksmith_is_deterministic_across_threads_and_aliases() {
 // the bridge enumerate all matching pieces even when only eight hits are shown.
 fn at_start(version: &str, seed: i64, x: i32, z: i32, selectors: &[&str]) -> Value {
     let config = json!({"conditions": [{
+        "type": "structure_near", "any_of": ["village"],
+        "anchor": {"x": x, "z": z}, "radius": 0, "min_count": 0, "max_count": 1
+    }, {
         "type": "structure_piece_near", "structure": "village", "any_of": selectors,
         "anchor": {"x": x, "z": z}, "radius": 0, "min_count": 0, "max_count": 100
     }]});
@@ -208,7 +211,37 @@ fn at_start(version: &str, seed: i64, x: i32, z: i32, selectors: &[&str]) -> Val
         ],
     );
     std::fs::remove_file(file).unwrap();
-    json_output(result)["filter"]["children"][0].take()
+    let mut report = json_output(result);
+    let children = &mut report["filter"]["children"];
+    // Every valid start has exactly one well, even at a biome boundary.
+    if selectors.contains(&"well") || selectors.contains(&"village/well") {
+        assert_eq!(
+            children[0]["observed_count"],
+            u64::from(children[1]["observed_count"].as_u64().unwrap() > 0),
+            "{version} seed {seed} ({x}, {z})"
+        );
+    }
+    children[1].take()
+}
+
+#[test]
+fn pre_1_10_village_checks_the_start_biome_independently_of_the_well() {
+    for version in ["1.7.10", "1.8.9"] {
+        // Plains at the generation-layer center, beach at the well.
+        let village = at_start(version, 115, -320, -512, &PIECES);
+        assert_eq!(village["observed_count"], 17, "{version}");
+        let well = &village["hits"][0];
+        assert_eq!(well["name"], "village/well");
+        assert_eq!(well["position"], json!({"x": -318, "y": 64, "z": -510}));
+        assert_eq!(well["parent_position"]["x"], -320);
+        assert_eq!(well["parent_position"]["z"], -512);
+
+        // Forest at the center disallows a start despite a plains well.
+        assert_eq!(
+            at_start(version, 21, 560, 208, &PIECES)["observed_count"],
+            0
+        );
+    }
 }
 
 #[test]

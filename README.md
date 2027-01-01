@@ -67,7 +67,7 @@ The global `--mc-version` option works before or after `find`, `check`, or `list
 
 `biome_near` defaults to Y=64 in every dimension. The Nether accepts 0 through 127 and the End accepts 0 through 255. Releases without gateways reject both `end_gateway` and `end_gateway_exit`.
 
-`list biomes`, `list structures` and `list pieces` use the selected registry. Every release supports village start searches. Only 26.2 currently has village piece data. On other releases, `list pieces --structure village --json` returns `[]` and village piece filters fail validation.
+`list biomes`, `list structures` and `list pieces` use the selected registry. All 12 releases support village starts and pieces. Run `mcseed-finder --mc-version 1.8.9 list pieces --structure village --json` to see the groups and exact names for that release. The CLI rejects names missing from the selected catalog.
 
 ## Common Commands
 
@@ -91,6 +91,7 @@ Check whether a village within 1024 blocks of spawn contains a blacksmith. In mo
 
 ```bash
 mcseed-finder check 0 --piece-near village:blacksmith:1024
+mcseed-finder --mc-version 1.8.9 check 0 --piece-near village:village/blacksmith:1024
 ```
 
 Search for any house, a specific template, a full shipwreck, or a buried treasure chest:
@@ -155,7 +156,7 @@ mcseed-finder find \
   --progress
 ```
 
-For 1.18.2 and later, the GPU first runs a spawn-free colocation prefilter on shared-spawn structure predicates, then executes exact spawn estimation in batches: each seed is processed by a 256-thread workgroup with climate noise octaves and two-stage candidate coordinates computed in parallel on the device. Spawn-anchored predicates are then coarse-filtered with strictly expanded radii; strongholds from 1.19.4 onward also compute 128 approximate positions and safe error envelopes on the GPU. The CPU runs surface spawn refinement only for coarse survivors while the GPU processes the next batch, followed by exact-radius GPU prefiltering. Multithreaded CPU workers still perform full verification for biome lookup, terrain, and Jigsaw pieces, so approximate positions or placement candidates are never reported directly as matches.
+For 1.18.2 and later, the GPU first runs a spawn-free colocation prefilter on shared-spawn structure predicates, then executes exact spawn estimation in batches: each seed is processed by a 256-thread workgroup with climate noise octaves and two-stage candidate coordinates computed in parallel on the device. Spawn-anchored predicates are then coarse-filtered with strictly expanded radii; strongholds from 1.19.4 onward also compute 128 approximate positions and safe error envelopes on the GPU. The CPU runs surface spawn refinement only for coarse survivors while the GPU processes the next batch, followed by exact-radius GPU prefiltering. Multithreaded CPU workers still perform full verification for biome lookup, terrain, and both village generators, so approximate positions or placement candidates are never reported directly as matches.
 
 Search nearby biomes:
 
@@ -289,20 +290,53 @@ Supported conditions:
 - Biome scans iterate Minecraft's 4×4×4 noise biome cells; circular radii use horizontal block distance. Multi-Y ranges inspect every intersecting biome cell.
 - Spawn lookup uses climate fitness from 1.18 onward and a biome search with the original RNG state on earlier releases. After surface refinement, the spawn biome is sampled at block resolution at the computed approximate surface Y so underground cave biomes are not mistaken for surface spawn. Because full block chunks are not generated, rare seeds may differ slightly in final surface block position.
 - Most structures run random placement, biome checks, and implemented terrain availability checks. Desert pyramids, jungle temples, and woodland mansions use approximate surface height checks; ruined portals and Nether fossils may still fail in-game due to full chunk terrain. `list structures` shows the accuracy tier per entry.
-- Village pieces use template pool weights, bounding boxes, and Jigsaw connectors extracted from vanilla data for the target version, reproducing legacy RNG, connection priority, rotation, collision, fallback pools, and max depth. Horizontal layout and RNG sequences match 26.2; `WORLD_SURFACE_WG` uses the compiled terrain-noise approximation, so Y coordinates or downstream branches may differ in extreme terrain. `list pieces` reports this accuracy per entry.
+- Both `structure_near` and `structure_piece_near` measure village distance to the start chunk origin. A piece filter counts each matching component once, even if several selectors match it. The report includes its own coordinates and `parent_position`.
 - `stronghold_eyes` checks 3 strongholds before 1.9 and 128 thereafter. It selects the nearest by chunk-center distance and uses Cubiomes for portal-room generation. For 1.12.2 and earlier the bridge uses an unsalted population seed. Treat these legacy eye counts as estimates. In JSON output, `eye_count` is `0..12` and `eye_mask` is the 12-bit frame mask representing initial world generation before player interaction.
 - `end_gateway` reproduces the seed-determined order of all 20 main-island End gateways, picks the first one created after the initial dragon kill, and walks End island/surface noise to find its linked outer-island gateway coordinates—including the vanilla temporary-island fallback if all 16 ray steps find no usable chunk. Distance comparisons use the outer-island gateway's horizontal coordinates; the remaining 19 gateways from dragon respawns do not participate in this anchor.
 - Searches target the default world type; Large Biomes, datapack-altered worldgen, and custom dimensions are not supported.
 
-Available pieces in 26.2 include the following groups. Other releases expose only supported parent structures and registered pieces.
+### Village pieces
 
-- Villages: `blacksmith`, `house`, `profession_house`, `residential`, all villager professions (accepting both profession and building names such as `librarian`/`library`, `cleric`/`temple`), farms, animal pens, stables, small/medium/large houses, meeting points, streets, decorations, zombie village groups, plus 491 exact template/feature names.
+All nine Jigsaw releases use versioned template pools, dimensions and connectors for plains, desert, savanna, snowy and taiga villages. The generator follows the Java random sequence for rotation, placement, collisions and fallback pools. The table counts exact names separately from the 35 groups.
+
+| Release | Template and feature names | Layout rules |
+|---|---:|---|
+| 1.16.5 | 490 | Fastutil pool shuffle consumes a final draw for a one-item range. The surface callback returns Y=64. |
+| 1.18.2 | 490 | Same shuffle, with its own connectors and a terrain-noise surface estimate. |
+| 1.19.4, 1.20.1 | 491 | Adds `village/desert/camel_spawn`. Pool shuffle omits the final draw. Connectors use shuffled order and pieces use a FIFO queue. |
+| 1.20.6 | 491 | Uses updated camel connectors, selection priority and placement priority. Seed 53 places the camel at X=−392, compared with −391 in 1.20.1. |
+| 1.21.1, 1.21.4, 1.21.11, 26.2 | 491 | Retains priorities and clips placement space to the dimension's height limits. |
+
+`WORLD_SURFACE_WG` is approximate in all nine releases. Surface height can affect Y and subsequent branches. For example, `village/plains/houses/plains_weaponsmith_1` selects one exact template. The following groups cover multiple templates or provide aliases.
+
+| Jigsaw category | Groups |
+|---|---|
+| Buildings | `house`, `profession_house`, `residential`, `small_house`, `medium_house`, `large_house` |
+| Smiths | `blacksmith` / `smith` covers `armorer`, `weaponsmith` and `toolsmith` |
+| Other professions | `butcher`, `cartographer`, `fisher` / `fisherman`, `fletcher`, `library` / `librarian`, `mason`, `shepherd`, `tannery` / `leatherworker`, `temple` / `cleric`, `farm` / `farmer` |
+| Other pieces | `animal_pen`, `stable`, `meeting_point`, `town_center`, `street`, `terminator`, `decor`, `feature`, `zombie` |
+
+**Legacy villages** in 1.7.10, 1.8.9 and 1.12.2 use `StructureVillagePieces`. Both parent and piece searches require more than two non-road components, including the starting well. In 1.7.10 and 1.8.9, the generator checks the 1:4 biome layer at chunk offset (8, 8) and checks each road and building footprint. The well's block biome at (2, 2) selects materials. In 1.12.2 the start can also be in taiga and roads and buildings can cross biome boundaries.
+
+The 12 exact names below report the minimum corner of each bounding box. Types and horizontal positions are exact. Y precedes terrain adjustment. The three releases share 20 groups. In 1.12.2, `zombie` also matches every component of an abandoned village.
+
+| Exact legacy names | Groups |
+|---|---|
+| `village/blacksmith`, `village/butcher`, `village/library`, `village/church` | `blacksmith` / `smith`, `butcher`, `library` / `librarian`, `church` / `temple` / `cleric`. Together these form `profession_house`. |
+| `village/house_small`, `village/house_large`, `village/wood_hut` | `small_house`, `large_house`, `wood_hut` form `residential`. The `house` group combines both building rows. |
+| `village/field_small`, `village/field_large` | `farm` / `farmer` |
+| `village/well`, `village/road`, `village/lamp` | `well`, `road` / `street`, `lamp` |
+
+### Other structure pieces
+
+These examples use 26.2. Run `list pieces --structure STRUCTURE` for the selected release.
+
 - Shipwrecks: `full`, `front`, `back`, `with_mast`, `intact`, `damaged` groups and all 20 template variants; buried treasure supports `buried_treasure/chest`.
 - Nether fortresses, strongholds, and End cities: all piece types provided natively, plus common groups such as `blaze_spawner`, `nether_wart_room`, `portal_room`, `library`, and `ship`.
 - Igloos, desert pyramids, jungle temples, swamp huts, and known Overworld/Nether ruined portal templates are queryable.
 - Pillager outposts currently expose only the watchtower, and bastion remnants expose the 4 natively implemented core pieces; both are marked `partial` in `list pieces`. Mineshafts, woodland mansions, ocean monuments, ocean ruins, ancient cities, trail ruins, trial chambers, and Nether fossils currently support parent-structure search only.
 
-You don't need to guess names: run `mcseed-finder list pieces --structure STRUCTURE` to see every supported group and exact piece name.
+### GPU prefiltering
 
 In 26.2, GPU prefiltering covers the 20 random-region placement structure families in the registry plus modern concentric-ring strongholds; mineshafts stay on the CPU. Queries requiring spawn use a staged pipeline: first a strict origin-envelope prefilter, then a 64-thread outer spawn kernel eliminating seeds via the 649/84-block version bounds and same-anchor cross-dimension geometry, and finally full inner spawn estimation only for survivors—never unsafely assuming spawn is `(0, 0)`. The stronghold GPU stage evaluates only vanilla approximate rings expanded by the biome-locate margin and device math slack, leaving exact locating to Cubiomes on the CPU. `end_gateway` anchors reproduce the seed-selected first gateway direction on the GPU and expand the radius by the version profile's strict error envelope, while the CPU still computes the true outer-island terrain exit. The planner automatically extracts required positive `structure_near` predicates, required parent structures for positive `structure_piece_near`, and colocation pairs sharing a spawn anchor. `any`, `not`, and upper-bound-only exclusions are never unsafely offloaded; non-offloadable predicates always remain on the exact CPU path.
 
@@ -328,16 +362,16 @@ Register a release in `VERSIONS` in `native/version.c`. The first entry supplies
 
 For modern villages, add the generated include and register its `McJigsawData` in `mcjigsaw_village_data` in `native/jigsaw.c`. The lookup uses the exact dataset name. For villages up to 1.13, register separate selectors and a generator in `village_provider` in `native/bridge.c`. The generator fills `village_buffer` and returns a piece count. The bridge handles parent scans, matching and reporting.
 
-To regenerate modern metadata from a legally obtained client JAR, use the extraction tool.
+Regenerate all nine tables together with JDK 17 or newer. Place trusted official client JARs in `VERSION/.artifacts/client.jar` under the source root. For 1.16.5 and 1.18.2 the extractor also runs `server.jar` from the same directory. For 1.16.5 it also reads `server_mappings.txt`.
 
 ```bash
 python3 tools/extract_jigsaw.py \
-  --jar /path/to/client.jar \
-  --version 26.2 \
-  --output native/generated/village_26_2.inc
+  --sources /path/to/sources \
+  --version 26.2 1.21.11 1.21.4 1.21.1 1.20.6 1.20.1 1.19.4 1.18.2 1.16.5 \
+  --output native/generated
 ```
 
-The generated file contains only pool weights, dimensions, and connectors; register it in `native/jigsaw.c` and commit it. Neither the extraction script nor any JAR is executed or read during build, test, or runtime.
+Include tables in descending release order so older releases can reuse identical arrays from newer ones. Builds, tests and searches only need the checked-in metadata.
 
 ## Third-Party Code
 

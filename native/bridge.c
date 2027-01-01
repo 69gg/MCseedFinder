@@ -1348,6 +1348,18 @@ static int32_t find_nether_fossils(
     return 0;
 }
 
+static int structure_start_biome(int type, Generator *generator, Pos position)
+{
+    if (type == Village && generator->mc < MC_1_10) {
+        /* MapGenVillage checks radius zero at chunk offset (8,8) in the
+         * generation layer. Cubiomes also tests the well at (2,2) as a
+         * shortcut for layout viability. We check the actual layout instead. */
+        int biome = getBiomeAt(generator, 4, (position.x >> 2) + 2, 0, (position.z >> 2) + 2);
+        return isViableFeatureBiome(generator->mc, Village, biome) ? biome : 0;
+    }
+    return isViableStructurePos(type, generator, position.x, position.z, 0);
+}
+
 int32_t mcseed_find_structure(
     McSeedContext *context,
     int32_t structure_id,
@@ -1416,13 +1428,8 @@ int32_t mcseed_find_structure(
                 continue;
             if (!within_radius(position.x, position.z, anchor_x, anchor_z, radius))
                 continue;
-            if (!isViableStructurePos(
-                    info->cubiomes_type,
-                    generator,
-                    position.x,
-                    position.z,
-                    0
-                ))
+            int biome = structure_start_biome(info->cubiomes_type, generator, position);
+            if (!biome)
                 continue;
             if (info->dimension == DIM_OVERWORLD &&
                 !isViableStructureTerrain(
@@ -1439,6 +1446,14 @@ int32_t mcseed_find_structure(
                     position.z
                 ))
                 continue;
+            if (info->id == MCSEED_ID_VILLAGE && generator->mc <= MC_1_13) {
+                /* MapGenVillage.Start needs more than two non-road pieces. */
+                int count = context->village.generate(context, position, biome);
+                if (count < 0)
+                    return -4;
+                if (!count)
+                    continue;
+            }
             store_structure_hit(info->id, position, hits, hit_capacity, total);
             total++;
             if (total >= limit) {
@@ -1869,11 +1884,12 @@ static uint16_t legacy_village_selector_mask(
 
 static int32_t generate_legacy_village(McSeedContext *context, Pos parent, int biome)
 {
+    (void)biome;
     _Static_assert(MCSEED_PIECE_BUFFER_CAPACITY >= MCSEED_JIGSAW_BUFFER_CAPACITY,
                    "legacy village scratch buffer too small");
     StructureVariant variant;
     int count = mcseed_generate_legacy_village(
-        &context->overworld, parent, biome, context->piece_buffer,
+        &context->overworld, parent, context->piece_buffer,
         MCSEED_JIGSAW_BUFFER_CAPACITY, &variant
     );
     for (int i = 0; i < count; i++) {
@@ -2363,13 +2379,7 @@ int32_t mcseed_find_structure_pieces(
                 continue;
             if (!within_radius(position.x, position.z, anchor_x, anchor_z, radius))
                 continue;
-            viable = isViableStructurePos(
-                info->cubiomes_type,
-                generator,
-                position.x,
-                position.z,
-                0
-            );
+            viable = structure_start_biome(info->cubiomes_type, generator, position);
             if (!viable)
                 continue;
             if (info->dimension == DIM_OVERWORLD &&

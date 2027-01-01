@@ -65,7 +65,7 @@ The corresponding JSON fields live under `search`:
 
 ## Version dispatch
 
-`mcseed-finder list versions --json` reports algorithm capabilities for each release. The following table covers the registered versions. All final checks use the selected CPU generator.
+`mcseed-finder list versions --json` reports algorithm capabilities for all 12 releases. The default is 26.2. The selected CPU generator performs final validation.
 
 | Versions | Spawn estimator | Stronghold prefilter | Gateway prefilter |
 |---|---|---|---|
@@ -75,9 +75,24 @@ The corresponding JSON fields live under `search`:
 | 1.12.2, 1.16.5 | CPU | CPU | GPU |
 | 1.7.10, 1.8.9 | CPU | CPU | unavailable |
 
-Cubiomes uses the same six climate noises, targets and two search passes for all eight modern releases. Let `d` be the squared climate penalty and `r² = x² + z²`. Through 1.21.1, the score is `d + floor((r² / 2500²)² × 10⁸)`. Later releases use `d × 2048² + r²`. The GPU applies the selected formula to both pruning bounds and final scores.
+The eight releases with GPU spawn estimation share six climate noises, target ranges and two search passes. Let `d` be the squared climate penalty and `r² = x² + z²`. Through 1.21.1, the score is `d + floor((r² / 2500²)² × 10⁸)`. Later releases use `d × 2048² + r²`. The GPU applies the selected formula to both pruning bounds and final scores.
 
 Before 1.18, the CPU computes the full spawn with the original biome-search RNG. The GPU can still filter supported placements such as village starts, without applying modern spawn bounds. Fortress and bastion placements before 1.18 stay on the CPU. Through 1.18.2, stronghold biome searches consume the ring RNG, so they must run in sequence on the CPU.
+
+### Village searches
+
+All 12 releases support GPU placement filtering for village starts. A positive `structure_piece_near` condition such as `village:blacksmith:1024` requires a parent candidate within the radius. The CPU checks its biome and generates the layout. The [village catalog](../README.md#village-pieces) lists all groups and legacy names.
+
+| Releases | CPU layout and selectors |
+|---|---|
+| 1.7.10, 1.8.9 | Legacy, 12 pieces and 20 groups. Check the start at offset (8, 8) and individual roads and buildings. The well at (2, 2) determines materials. |
+| 1.12.2 | Legacy, 12 pieces and 21 groups including `zombie`. Roads and buildings may cross biome boundaries. |
+| 1.16.5, 1.18.2 | Jigsaw, 490 names and 35 groups. Both use Fastutil pool shuffling. Surface sampling uses Y=64 in 1.16.5 and terrain noise in 1.18.2. |
+| 1.19.4, 1.20.1 | Jigsaw, 491 names and 35 groups. Includes `village/desert/camel_spawn` and omits the final single-item shuffle draw. |
+| 1.20.6 | Same counts, updated camel connectors and priority-based selection and placement. |
+| 1.21.1, 1.21.4, 1.21.11, 26.2 | Same counts and priorities, with placement space clipped to dimension height. |
+
+On all three legacy releases the CPU builds the layout even for `structure_near`. Both filters require more than two non-road components including the well. For seed 115 in 1.7.10 and 1.8.9, the start at (−320, −512) is valid despite the beach biome at the well. The GPU checks placement only, so the same CPU rule applies with either backend.
 
 ## Correctness Model
 
@@ -91,7 +106,7 @@ For versions with GPU spawn support, the search proceeds as follows.
 6. For modern concentric-ring strongholds, the GPU reproduces the Java LCG, ring progression, and 128 approximate positions. Distance checks expand per axis by the biome-locate bound plus device trigonometric rounding slack; seeds are rejected only if they do not intersect the envelope, so approximate positions are never treated as true strongholds.
 7. For `end_gateway` anchors, the GPU reproduces the first-shuffle main-island gateway direction and expands the predicate radius centered at the nominal 1024-block exit by the active profile's strict 320-block envelope. The envelope covers ray marching for non-empty chunks, chunk offsets, and the 33×33 highest-terrain scan; it only avoids false negatives while the CPU computes the true outer-island exit.
 8. The CPU resumes surface spawn refinement from the saved exact estimate without re-running the estimator search. The GPU then runs an exact-radius spawn filter; fixed-coordinate and `end_gateway` predicates skip this spawn preparation.
-9. Final survivors return to the standard Cubiomes path to verify biomes, terrain, structure competition, Jigsaw piece layout, stronghold preset eyes, and true End gateway exits. Only seeds passing the exact CPU path are emitted; already computed spawns and gateway exits are reused during reporting.
+9. The CPU verifies biomes, terrain, structure competition, Jigsaw or legacy village layouts, stronghold preset eyes and true End gateway exits. It reports only matching seeds and reuses computed spawns and gateway exits.
 
 Spawn estimation preserves the active profile's candidate order and single-precision angle/radius stepping, computing strict lower bounds incrementally: distance from origin first, then offset, weirdness, and continentalness, sampling the remaining climate noises only when a candidate can still beat the current best. The inner search chunks up to 256 candidates per step so tighter thresholds propagate across blocks, skipping expensive double-precision evaluations without altering tie-breaking rules.
 
@@ -101,11 +116,11 @@ Random-spread placement parameters come from `native/bridge.c`'s structure regis
 
 Structure placement uses an explicit whitelist mapping; future structures with unverified placement semantics remain on the CPU rather than guessing compatibility.
 
-Currently offloadable: 20 of 22 structure families using random-region placement, plus modern concentric-ring strongholds. Mineshafts do not use the implemented placement model and stay on the CPU. The following also remain on the CPU:
+In 26.2 the GPU supports 20 of 22 structure families using random-region placement, plus concentric-ring strongholds. Mineshafts stay on the CPU. The CPU also handles the following checks.
 
-- Biomes, full terrain, and spawn biome checks;
-- Nearest stronghold and preset End portal eye counts;
-- Final evaluation of Jigsaw or other internal structure pieces;
+- Biomes, full terrain, and spawn biome checks.
+- Nearest stronghold and preset End portal eye counts.
+- Final evaluation of Jigsaw, legacy village and other structure pieces.
 - `any`, `not`, and max-count-only exclusion predicates.
 
 Positive piece conditions safely offload the necessary parent-structure existence check while piece generation and verification remain on the CPU. If an "any of structures" condition contains a non-offloadable family, the whole condition stays on CPU rather than partially offloading to prevent false negatives.
@@ -140,7 +155,7 @@ cargo clippy --all-targets --offline --features cuda -- -D warnings
 cargo clippy --all-targets --offline --features rocm -- -D warnings
 ```
 
-Note: standard GPU tests use small fixed samples to compare CPU/GPU spawn estimates, random-spread and stronghold envelope masks, stronghold pruning conservativeness, and cross-batch result parity without launching long random searches. The default device test checks 260 seeds per supported release. The optional test checks 10,004 seeds each for 26.2 and 1.18.2.
+The CLI tests compare CPU and GPU results for village starts and blacksmiths across all 12 releases. Device tests check spawn estimates for 260 seeds per release with GPU spawn support, placement masks, stronghold pruning and cross-batch parity. The optional test checks 10,004 seeds each for 26.2 and 1.18.2.
 
 ```bash
 cargo test --release --features rocm \

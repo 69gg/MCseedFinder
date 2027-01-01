@@ -816,6 +816,8 @@ const VERSIONS: [&str; 12] = [
     "26.2", "1.21.11", "1.21.4", "1.21.1", "1.20.6", "1.20.1", "1.19.4", "1.18.2", "1.16.5",
     "1.12.2", "1.8.9", "1.7.10",
 ];
+const JIGSAW_SMITH: &str = "village/plains/houses/plains_weaponsmith_1";
+const LEGACY_SMITH: &str = "village/blacksmith";
 
 fn list_json(kind: &str, version: &str) -> Vec<Value> {
     let output = run(&["list", kind, "--json", "--mc-version", version]);
@@ -880,9 +882,20 @@ fn version_registry_matches_available_biomes_structures_and_pieces() {
                 .all(|p| has_structure(p["structure"].as_str().unwrap()))
         );
         assert!(pieces.iter().any(|p| p["name"] == "stronghold/portal_room"));
+        let village_has = |kind: &str, key: &str| {
+            pieces
+                .iter()
+                .any(|p| p["structure"] == "village" && p["kind"] == kind && p["name"] == key)
+        };
+        let jigsaw = since("1.16.5");
+        assert!(village_has("group", "blacksmith"), "{name}");
+        assert_eq!(village_has("piece", JIGSAW_SMITH), jigsaw, "{name}");
+        assert_eq!(village_has("piece", LEGACY_SMITH), !jigsaw, "{name}");
+        assert_eq!(village_has("group", "zombie"), since("1.12.2"), "{name}");
         assert_eq!(
-            pieces.iter().any(|p| p["structure"] == "village"),
-            name == "26.2"
+            village_has("piece", "village/desert/camel_spawn"),
+            since("1.19.4"),
+            "{name}"
         );
     }
 }
@@ -1003,12 +1016,6 @@ fn runtime_version_preserves_defaults_and_rejects_unavailable_targets() {
         ("1.7.10", "--structure-near", "ocean_monument:64"),
         ("1.8.9", "--piece-near", "end_city:ship:512"),
         ("1.21.11", "--spawn-biome", "sulfur_caves"),
-        ("1.20.1", "--piece-near", "village:blacksmith:64"),
-        (
-            "1.20.6",
-            "--piece-near",
-            "village:village/plains/houses/plains_weaponsmith_1:64",
-        ),
     ] {
         assert_eq!(
             run(&["check", "0", "--mc-version", version, flag, value])
@@ -1016,6 +1023,38 @@ fn runtime_version_preserves_defaults_and_rejects_unavailable_targets() {
                 .code(),
             Some(2)
         );
+    }
+}
+
+#[test]
+fn village_selectors_distinguish_valid_misses_from_unknown_names() {
+    for version in VERSIONS {
+        let (valid, unavailable) = match version {
+            "1.7.10" | "1.8.9" | "1.12.2" => (LEGACY_SMITH, JIGSAW_SMITH),
+            _ => (JIGSAW_SMITH, LEGACY_SMITH),
+        };
+        let check = |selector: &str| {
+            run(&[
+                "check",
+                "0",
+                "--mc-version",
+                version,
+                "--piece-near",
+                &format!("village:{selector}:64"),
+                "--format",
+                "jsonl",
+            ])
+        };
+        for selector in ["blacksmith", valid] {
+            let output = check(selector);
+            assert_eq!(output.status.code(), Some(1), "{version} {selector}");
+            assert_eq!(json_lines(&output)[0]["matched"], false);
+        }
+        for selector in [unavailable, "village/missing"] {
+            let output = check(selector);
+            assert_eq!(output.status.code(), Some(2), "{version} {selector}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains(selector));
+        }
     }
 }
 
@@ -1065,44 +1104,52 @@ fn legacy_scans_support_fortress_pieces_and_origin_in_the_end() {
 #[test]
 fn gpu_and_cpu_search_match_for_all_runtime_versions_when_available() {
     for version in VERSIONS {
-        let search = |backend: &str| {
-            run(&[
-                "find",
-                "--mc-version",
-                version,
-                "--start",
-                "-12",
-                "--end",
-                "12",
-                "--threads",
-                "3",
-                "--batch-size",
-                "8",
-                "--count",
-                "24",
-                "--structure-near",
-                "village:512",
-                "--accelerator",
-                backend,
-                "--format",
-                "jsonl",
-            ])
-        };
-        let gpu = search(COMPILED_GPU_BACKEND);
-        let stderr = String::from_utf8_lossy(&gpu.stderr);
-        if stderr.contains("devices detected") || stderr.contains("detect GPU devices failed") {
-            return;
+        for (flag, filter, start, end) in [
+            ("--structure-near", "village:512", "-12", "12"),
+            // Seed zero has a smith in every version. Keep terrain work small.
+            ("--piece-near", "village:blacksmith:1024", "0", "2"),
+        ] {
+            let search = |backend: &str| {
+                run(&[
+                    "find",
+                    "--mc-version",
+                    version,
+                    "--start",
+                    start,
+                    "--end",
+                    end,
+                    "--threads",
+                    "3",
+                    "--batch-size",
+                    "8",
+                    "--count",
+                    "24",
+                    flag,
+                    filter,
+                    "--accelerator",
+                    backend,
+                    "--format",
+                    "jsonl",
+                ])
+            };
+            let gpu = search(COMPILED_GPU_BACKEND);
+            let stderr = String::from_utf8_lossy(&gpu.stderr);
+            if stderr.contains("devices detected") || stderr.contains("detect GPU devices failed") {
+                return;
+            }
+            assert!(gpu.status.success(), "{version} {filter}: {stderr}");
+            let cpu = search("cpu");
+            assert!(cpu.status.success());
+            let expected = json_lines(&cpu);
+            assert!(!expected.is_empty(), "{version} {filter}");
+            assert_eq!(json_lines(&gpu), expected, "{version} {filter}");
+            assert!(stderr.contains(&format!("Search backend: {COMPILED_GPU_BACKEND}:")));
+            let modern = !matches!(version, "1.7.10" | "1.8.9" | "1.12.2" | "1.16.5");
+            assert_eq!(
+                stderr.contains("GPU outer spawn coarse filter:"),
+                modern,
+                "{version} {filter}"
+            );
         }
-        assert!(gpu.status.success(), "{version}: {stderr}");
-        let cpu = search("cpu");
-        assert!(cpu.status.success());
-        assert_eq!(json_lines(&gpu), json_lines(&cpu), "{version}");
-        assert!(stderr.contains(&format!("Search backend: {COMPILED_GPU_BACKEND}:")));
-        let modern = !matches!(version, "1.7.10" | "1.8.9" | "1.12.2" | "1.16.5");
-        assert_eq!(
-            stderr.contains("GPU outer spawn coarse filter:"),
-            modern,
-            "{version}"
-        );
     }
 }
