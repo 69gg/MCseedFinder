@@ -566,11 +566,12 @@ MCSEED_GPU_DEVICE_INLINE void mcseed_gpu_copy_perlins(
         memcpy((uint8_t *)dst + i, (const uint8_t *)src + i, sizeof(uint64_t));
 }
 
+template<class SpawnFilter>
 #if defined(MCSEED_GPU_CUDA)
-// Target three 256-thread blocks per SM without forcing a 64-register limit.
-__global__ static __launch_bounds__(MCSEED_GPU_SPAWN_BLOCK_THREADS, 3)
+// Budget registers for the actual block size of each specialization.
+__global__ static __launch_bounds__(SpawnFilter::threads, 3)
 #else
-__global__ static __launch_bounds__(MCSEED_GPU_SPAWN_BLOCK_THREADS)
+__global__ static __launch_bounds__(SpawnFilter::threads)
 #endif
 void mcseed_gpu_estimate_spawn_kernel(
     McSeedGpuCandidate *candidates,
@@ -583,7 +584,8 @@ void mcseed_gpu_estimate_spawn_kernel(
     uint32_t stage,
     const uint32_t *state_indices,
     McSeedGpuPerlinNoise *spawn_states,
-    size_t spawn_state_count
+    size_t spawn_state_count,
+    SpawnFilter filter
 )
 {
     __shared__ McSeedGpuPerlinNoise perlins[MCSEED_GPU_SPAWN_MAX_PERLINS];
@@ -638,13 +640,17 @@ void mcseed_gpu_estimate_spawn_kernel(
     const auto result = mcseed_gpu_search_spawn_offsets(
         config, perlins, inner_offsets, inner_count, x, z, fitness
     );
+    if (result.rank != 0) {
+        x += inner_offsets[result.rank - 1].x;
+        z += inner_offsets[result.rank - 1].z;
+    }
+    x = (x & ~15) + 8;
+    z = (z & ~15) + 8;
+    // A cached zero winner has no backing Perlin table.
+    filter(config, cached && !cached->fitness ? nullptr : perlins, x, z);
     if (thread == 0) {
-        if (result.rank != 0) {
-            x += inner_offsets[result.rank - 1].x;
-            z += inner_offsets[result.rank - 1].z;
-        }
-        candidate->spawn_x = (x & ~15) + 8;
-        candidate->spawn_z = (z & ~15) + 8;
+        candidate->spawn_x = x;
+        candidate->spawn_z = z;
     }
 }
 

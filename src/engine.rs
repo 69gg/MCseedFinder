@@ -580,6 +580,24 @@ pub fn search(
     let started = Instant::now();
     plan_validation(Arc::make_mut(&mut filter));
     let candidate_count = settings.mode.candidate_count();
+    // Layer generators can spend most of the search on the spawn map or
+    // random walk. Resolve fixed starts (including their biome checks)
+    // before either, once per seed. Leave the reporting tree untouched.
+    let mut fixed = Vec::new();
+    if accelerator.needs_spawn()
+        && !filter.version.gpu_spawn
+        && let CompiledCondition::All(children) = &mut Arc::make_mut(&mut filter).search_root
+    {
+        fixed.extend(children.extract_if(.., |c| {
+            matches!(
+                c, CompiledCondition::StructureNear {
+                    anchor: Anchor::Origin | Anchor::Coordinates { .. },
+                    dimension: Dimension::Overworld,
+                    targets, ..
+                } if targets.iter().all(|t| t.name != "stronghold")
+            )
+        }));
+    }
     let early_biomes = required_spawn_biomes(&filter).filter(|_| accelerator.has_biome_filter());
     let cpu_prefilter = if accelerator.is_gpu() {
         accelerator.layer_spawn_plan().cloned()
@@ -602,6 +620,7 @@ pub fn search(
             let (reply_sender, reply_receiver) = mpsc::channel::<WorkerReply>();
             let filter = Arc::clone(&filter);
             let cpu_prefilter = cpu_prefilter.as_deref();
+            let fixed = fixed.as_slice();
             let mode = settings.mode;
             let handle = std::thread::Builder::new()
                 .name(format!("mcseed-worker-{}", worker + 1))
@@ -634,6 +653,7 @@ pub fn search(
                                     &mut native,
                                     cpu_prefilter,
                                     early_biomes,
+                                    fixed,
                                 ))
                             }
                             WorkerCommand::Evaluate(job, result_limit) => WorkerReply::Complete(
@@ -850,15 +870,16 @@ impl GpuBuffers {
         let start = Instant::now();
         let candidates = &mut batch.candidates;
         let count = candidates.len() as u128;
+        let inner = !outer && accelerator.has_outer_coarse_stage();
         self.load(
             candidates,
-            if outer {
-                SpawnPreparation::None
-            } else {
+            if inner {
                 SpawnPreparation::Estimate
+            } else {
+                SpawnPreparation::None
             },
         )?;
-        let indices = (!outer).then_some(self.state_indices.as_slice());
+        let indices = inner.then_some(self.state_indices.as_slice());
         accelerator.spawn_filter(&mut self.input, indices, &mut self.mask)?;
         // Device filtering is part of the fused estimate. Charge only host
         // compaction to coarse_filter, avoiding a timing barrier on the GPU.
@@ -911,7 +932,7 @@ impl GpuBuffers {
         accelerator: &mut SearchAccelerator,
         batch: &mut GpuSpawnPipelineBatch,
     ) -> Result<()> {
-        if accelerator.has_outer_coarse_stage() {
+        if accelerator.has_outer_coarse_stage() || accelerator.has_spawn_climate() {
             self.estimate(accelerator, batch, false)?;
         } else if accelerator.has_gpu_spawn_estimator() {
             // A biome-only plan needs no outer placement mask. Run both
@@ -1067,7 +1088,15 @@ fn search_gpu_pipeline(
     let mut buffers = GpuBuffers::default();
     let layer_coarse = accelerator.layer_spawn_plan().is_some();
     let separate_surface = accelerator.needs_spawn() && !accelerator.refine_during_validation();
-    let first_end = min(settings.batch_size as u128, candidate_count);
+    // A full spawn search and CPU validation are independent across seeds.
+    // Avoid a single long GPU-only fill followed by a CPU-only drain in
+    // short windows. Probes still measure the requested full batch size.
+    let mut window = settings.batch_size as u128;
+    if accelerator.has_spawn_climate() && !separate_surface && settings.probe_duration.is_none() {
+        let min_window = worker_count * DYNAMIC_SHARDS_PER_WORKER;
+        window = window.min(candidate_count.div_ceil(4).max(min_window as u128));
+    }
+    let first_end = min(window, candidate_count);
     let mut current = buffers.begin_batch(accelerator, settings, 0, first_end, Vec::new())?;
     buffers.finish_batch(accelerator, &mut current)?;
     let mut spare = Vec::new();
@@ -1103,10 +1132,7 @@ fn search_gpu_pipeline(
         let mut prefetched = if current.end < candidate_count
             && (first_probe_batch || !settings.probe_finished(started))
         {
-            let end = min(
-                current.end.saturating_add(settings.batch_size as u128),
-                candidate_count,
-            );
+            let end = min(current.end.saturating_add(window), candidate_count);
             Some(buffers.begin_batch(
                 accelerator,
                 settings,
@@ -1306,11 +1332,17 @@ fn prepare_spawn_job(
     native: &mut NativeContext,
     layer_plan: Option<&GpuPlan>,
     early_biomes: Option<&[native::BiomeInfo]>,
+    fixed: &[CompiledCondition],
 ) -> Result<Vec<PreparedCandidate>> {
     prepared.clear();
     while let Some(chunk) = job.take_chunk() {
-        for mut candidate in chunk.iter().copied() {
+        'seed: for mut candidate in chunk.iter().copied() {
             native.set_seed(candidate.seed);
+            for condition in fixed {
+                if !Evaluation::new(native).evaluate(condition, false)?.matched {
+                    continue 'seed;
+                }
+            }
             if let Some(plan) = layer_plan
                 && !plan.cpu_coarse_matches(candidate.seed, native)?
             {
@@ -2117,6 +2149,7 @@ mod tests {
             let specs = serde_json::from_str(
                 r#"[
                 {"type":"structure_near","any_of":["village"],"radius":768},
+                {"type":"structure_near","any_of":["village"],"anchor":"origin","radius":1024},
                 {"type":"all","conditions":[
                     {"type":"structure_near","any_of":["fortress"],"radius":384},
                     {"type":"structure_near","any_of":["fortress"],"radius":192,

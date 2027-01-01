@@ -82,6 +82,10 @@ MCSEED_GPU_INLINE McSeedGpuPosition mcseed_gpu_first_end_gateway_nominal(
     double angle = 2.0 * (-pi + (pi / MCSEED_END_GATEWAY_COUNT) * gateway);
     double source_x = floor(MCSEED_END_GATEWAY_RING_RADIUS * cos(angle));
     double source_z = floor(MCSEED_END_GATEWAY_RING_RADIUS * sin(angle));
+    // Match getFixedEndGateways even when a device trig function rounds
+    // the vanishing component on the other side of zero.
+    if (gateway == 0 || gateway == 10) source_z = gateway == 0 ? 0 : -1;
+    if (gateway == 5 || gateway == 15) source_x = gateway == 5 ? -1 : 0;
     double inverse_radius = 1.0 / sqrt(source_x * source_x + source_z * source_z);
     McSeedGpuPosition position;
     position.x = (int32_t)floor(
@@ -91,6 +95,60 @@ MCSEED_GPU_INLINE McSeedGpuPosition mcseed_gpu_first_end_gateway_nominal(
         source_z * inverse_radius * MCSEED_END_GATEWAY_LINK_DISTANCE
     );
     return position;
+}
+
+// The ray travels up to 16 chunks either way. Even the legacy fallback
+// chooses a point in that chunk or on the ray, then scans +/-16 blocks.
+// 32*sqrt(2) plus 1.25*sqrt(2) for flooring the nominal vector fits in 48.
+MCSEED_GPU_INLINE int mcseed_gpu_gateway_reachable(
+    McSeedGpuPosition p, int x, int z, uint32_t radius
+)
+{
+    double t = ((double)p.x*x + (double)p.z*z) / (x*x + z*z);
+    t = t < 0.75 ? 0.75 : t > 1.25 ? 1.25 : t;
+    double dx = p.x - t*x, dz = p.z - t*z;
+    double r = (double)radius + 48;
+    return dx*dx + dz*dz <= r*r;
+}
+
+// Compose Java's affine map by squaring. All products wrap modulo 2^48.
+MCSEED_GPU_INLINE uint64_t mcseed_gpu_java_skip(uint64_t state, unsigned n)
+{
+    uint64_t m = UINT64_C(0x5deece66d), a = 11;
+    for (; n; n >>= 1) {
+        if (n & 1) state = state*m + a;
+        a *= m+1;
+        m *= m;
+    }
+    return state & ((UINT64_C(1) << 48) - 1);
+}
+
+MCSEED_GPU_INLINE double mcseed_gpu_end_corner(
+    const uint8_t *d, int i, int j, double x, double z
+)
+{
+    double w = 0.5 - x*x - z*z;
+    if (w <= 0) return 0;
+    unsigned g = d[(i + d[j & 255]) & 255] % 12;
+    double u = (g & 1) ? -x : x;
+    double v = (g & 2) ? -z : z;
+    double dot = g < 4 ? u + v : g < 8 ? u : (g & 1) ? -z : z;
+    w *= w;
+    return w*w*dot;
+}
+
+MCSEED_GPU_INLINE int mcseed_gpu_end_island(const uint8_t *d, int x, int z)
+{
+    const double skew = (sqrt(3.0)-1)*0.5, unskew = (3-sqrt(3.0))/6;
+    double s = (x+z)*skew;
+    int i = (int)floor(x+s), j = (int)floor(z+s);
+    double t = (i+j)*unskew;
+    double u = x-(i-t), v = z-(j-t);
+    int a = u > v, b = !a;
+    double value = mcseed_gpu_end_corner(d, i, j, u, v)
+        + mcseed_gpu_end_corner(d, i+a, j+b, u-a+unskew, v-b+unskew)
+        + mcseed_gpu_end_corner(d, i+1, j+1, u-1+2*unskew, v-1+2*unskew);
+    return 70*value <= (double)-0.9f;
 }
 
 MCSEED_GPU_INLINE uint64_t mcseed_gpu_region_seed(
@@ -177,17 +235,22 @@ MCSEED_GPU_INLINE uint64_t mcseed_gpu_attempt_seed(
     return world_seed;
 }
 
-MCSEED_GPU_INLINE int mcseed_gpu_bastion_selected(
-    uint64_t world_seed,
-    McSeedGpuPosition position
+MCSEED_GPU_INLINE uint64_t mcseed_gpu_chunk_random(
+    uint64_t world_seed, int32_t cx, int32_t cz
 )
 {
     uint64_t random = mcseed_gpu_java_set_seed(world_seed);
     uint64_t a = mcseed_gpu_java_next_long(&random);
     uint64_t b = mcseed_gpu_java_next_long(&random);
-    uint64_t mixed = (a * (uint64_t)(int64_t)(position.x >> 4)) ^
-        (b * (uint64_t)(int64_t)(position.z >> 4)) ^ world_seed;
-    random = mcseed_gpu_java_set_seed(mixed);
+    uint64_t mixed = (a * (uint64_t)(int64_t)cx) ^ (b * (uint64_t)(int64_t)cz) ^ world_seed;
+    return mcseed_gpu_java_set_seed(mixed);
+}
+
+MCSEED_GPU_INLINE int mcseed_gpu_bastion_selected(
+    uint64_t world_seed, McSeedGpuPosition position
+)
+{
+    uint64_t random = mcseed_gpu_chunk_random(world_seed, position.x >> 4, position.z >> 4);
     return mcseed_gpu_java_next_int(&random, 5) >= 2;
 }
 
@@ -492,6 +555,11 @@ MCSEED_GPU_INLINE int mcseed_gpu_predicate_matches(
                 if (!mcseed_gpu_within_radius(
                         position, anchor_x, anchor_z, predicate->radius
                     ))
+                    continue;
+                if ((config->flags & MCSEED_GPU_PLACEMENT_END_DISTANCE) &&
+                    predicate->anchor_kind == MCSEED_GPU_ANCHOR_END_GATEWAY &&
+                    predicate->anchor_x > 0 && !mcseed_gpu_gateway_reachable(
+                        position, anchor_x, anchor_z, predicate->radius - predicate->anchor_x))
                     continue;
                 found++;
                 if (found >= predicate->minimum)

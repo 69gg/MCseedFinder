@@ -31,6 +31,29 @@ const GPU_ANCHOR_SPAWN: i32 = 1;
 const GPU_ANCHOR_NETHER_SPAWN: i32 = 2;
 const GPU_ANCHOR_COORDINATES: i32 = 3;
 const GPU_ANCHOR_END_GATEWAY: i32 = 4;
+const GPU_ANCHOR_SPAWN_BIOME: i32 = 5;
+const GPU_PLACEMENT_END_DISTANCE: i32 = 1;
+const GPU_END_LEGACY: i32 = 1;
+const GPU_END_PRE_117: i32 = 2;
+const GPU_END_MODERN: i32 = 3;
+const GPU_END_118: i32 = 4;
+
+// Mirror city_terrain's ChunkPrimer, Perlin and rotation transitions.
+// These are independent of village and stronghold support.
+fn end_surface_profile(version: native::Version) -> i32 {
+    let mut parts = version.name.split('.');
+    match (
+        parts.next(),
+        parts.next().and_then(|s| s.parse::<u32>().ok()),
+    ) {
+        (Some("1"), Some(..=12)) => GPU_END_LEGACY,
+        (Some("1"), Some(13..=16)) => GPU_END_PRE_117,
+        (Some("1"), Some(17..=18)) => GPU_END_118,
+        (Some("1" | "26"), Some(_)) => GPU_END_MODERN,
+        _ => 0,
+    }
+}
+
 // Random-spread kinds from abi.h. Older Nether layouts have separate kinds.
 const GPU_PLACEMENT_FORTRESS: i32 = 5;
 const GPU_PLACEMENT_BASTION: i32 = 6;
@@ -110,6 +133,44 @@ impl AcceleratorInfo {
 }
 
 #[derive(Debug)]
+struct LayerNether {
+    id: i32,
+    radius: u32,
+    scan: u32,
+}
+
+// The native refinement radius is ceil(sqrt(2)*axis) on both generators.
+fn square_extent(radius: u32) -> u32 {
+    (u64::from(radius).pow(2) / 2).isqrt() as u32
+}
+
+fn layer_extent(radius: u32) -> i32 {
+    square_extent(radius).div_ceil(8) as i32
+}
+
+// For each possible integer z, intersect the allowed x intervals. The
+// same projected spawn must reach every required, unique viable start.
+fn common_nether_anchor(starts: &[(i32, i32, u32)], x: i32, z: i32, extent: i32) -> bool {
+    starts.is_empty()
+        || (z - extent..=z + extent).any(|row| {
+            let (mut lo, mut hi) = (x - extent, x + extent);
+            for &(cx, cz, radius) in starts {
+                let dz = row.abs_diff(cz);
+                if dz > radius {
+                    return false;
+                }
+                let dx = (u64::from(radius).pow(2) - u64::from(dz).pow(2)).isqrt() as i32;
+                lo = lo.max(cx - dx);
+                hi = hi.min(cx + dx);
+                if lo > hi {
+                    return false;
+                }
+            }
+            true
+        })
+}
+
+#[derive(Debug)]
 pub struct GpuPlan {
     version: native::Version,
     pub(crate) configs: Vec<GpuStructureConfig>,
@@ -120,6 +181,7 @@ pub struct GpuPlan {
     outer_pair_predicates: Vec<GpuPairPredicate>,
     pre_spawn_predicates: Vec<GpuPredicate>,
     pair_predicates: Vec<GpuPairPredicate>,
+    layer_nether: Vec<LayerNether>,
     needs_spawn: bool,
 }
 
@@ -135,6 +197,7 @@ impl GpuPlan {
             outer_pair_predicates: Vec::new(),
             pre_spawn_predicates: Vec::new(),
             pair_predicates: Vec::new(),
+            layer_nether: Vec::new(),
             needs_spawn: false,
         };
         plan.collect_required(&filter.root)?;
@@ -146,15 +209,16 @@ impl GpuPlan {
         // Leave multi-structure searches on their selective placement pipeline.
         // Its CPU validator can short-circuit before an expensive area scan.
         if plan.predicates.len() > 1 {
-            plan.biomes.clear();
+            plan.biomes
+                .retain(|p| p.anchor_kind == GPU_ANCHOR_SPAWN_BIOME);
         }
-        plan.biomes.sort_by_key(|p| p.radius);
-        // Biomes use the exact surface anchor. They never require placement
-        // envelopes, even when the only other condition is spawn_biome.
+        // The first slot is reserved for the grid fused into spawn estimation.
+        plan.biomes
+            .sort_by_key(|p| (p.anchor_kind != GPU_ANCHOR_SPAWN_BIOME, p.radius));
         plan.needs_spawn |= plan
             .biomes
             .iter()
-            .any(|p| p.anchor_kind == GPU_ANCHOR_SPAWN);
+            .any(|p| matches!(p.anchor_kind, GPU_ANCHOR_SPAWN | GPU_ANCHOR_SPAWN_BIOME));
         Ok(plan)
     }
 
@@ -163,6 +227,22 @@ impl GpuPlan {
             CompiledCondition::All(children) => {
                 for child in children {
                     self.collect_required(child)?;
+                }
+            }
+            CompiledCondition::SpawnBiome { targets } if self.version.gpu_spawn => {
+                if !self
+                    .biomes
+                    .iter()
+                    .any(|p| p.anchor_kind == GPU_ANCHOR_SPAWN_BIOME)
+                    && let Some(bounds) = native::gpu_biome_bounds(self.version, targets)
+                    && let Some(radius) = native::spawn_refinement_radius(self.version)?
+                {
+                    self.biomes.push(GpuBiomePredicate {
+                        bounds,
+                        radius: square_extent(radius),
+                        anchor_kind: GPU_ANCHOR_SPAWN_BIOME,
+                        ..Default::default()
+                    });
                 }
             }
             CompiledCondition::BiomeNear {
@@ -201,6 +281,22 @@ impl GpuPlan {
                     .map(|target| native::gpu_structure_config(self.version, target.id))
                     .collect::<Result<Vec<_>>>()?;
                 if configs.iter().all(Option::is_some) {
+                    // A layer-based search can rule out a basalt-delta
+                    // bastion before generating the Overworld biome map.
+                    if !self.version.gpu_spawn
+                        && matches!(anchor, Anchor::NetherSpawn)
+                        && let [target] = targets.as_slice()
+                        && matches!(target.name.as_str(), "bastion_remnant" | "fortress")
+                        && let [Some(config)] = configs.as_slice()
+                        && *radius <= config.region_size as u32 * 16
+                        && let Some(bound) = native::spawn_origin_radius(self.version)?
+                    {
+                        self.layer_nether.push(LayerNether {
+                            id: target.id,
+                            radius: *radius,
+                            scan: *radius + bound.div_ceil(8) + 2,
+                        });
+                    }
                     self.push_predicate(
                         configs.into_iter().flatten(),
                         *anchor,
@@ -257,7 +353,9 @@ impl GpuPlan {
                         )
                     )
                 })?;
-                (GPU_ANCHOR_END_GATEWAY, 0, 0, radius)
+                // The gateway vector is seed-dependent. Pass its margin in
+                // the unused x slot so the ray test can recover the query disk.
+                (GPU_ANCHOR_END_GATEWAY, i32::try_from(margin)?, 0, radius)
             }
             Anchor::Coordinates { x, z } => (GPU_ANCHOR_COORDINATES, x, z, radius),
         };
@@ -518,8 +616,33 @@ impl GpuPlan {
         let Some(coarse) = &self.coarse_predicates else {
             return Ok(true);
         };
+        let mut unique = Vec::new();
+        for p in &self.layer_nether {
+            let scan = context.find_structure(p.id, 0, 0, p.scan, 2, true)?;
+            if scan.found == 0 {
+                return Ok(false);
+            }
+            // Multiple starts give alternatives. Never constrain the
+            // anchor to the first hit in a truncated scan.
+            if scan.found == 1 {
+                let pos = scan.hits[0].position;
+                unique.push((pos.x, pos.z, p.radius));
+            }
+        }
+        if !unique.is_empty()
+            && let Some(radius) = native::spawn_origin_radius(self.version)?
+            && !common_nether_anchor(&unique, 0, 0, layer_extent(radius))
+        {
+            return Ok(false);
+        }
         let pos = context.estimated_spawn()?;
         let nether = (project_to_nether(pos.x), project_to_nether(pos.z));
+        if !unique.is_empty()
+            && let Some(radius) = native::spawn_refinement_radius(self.version)?
+            && !common_nether_anchor(&unique, nether.0, nether.1, layer_extent(radius))
+        {
+            return Ok(false);
+        }
         Ok(coarse.iter().all(|p| {
             let (anchor_x, anchor_z) = if p.anchor_kind == GPU_ANCHOR_NETHER_SPAWN {
                 nether
@@ -836,7 +959,13 @@ impl SearchAccelerator {
             return Ok(Self::cpu(None));
         }
 
-        let plan = GpuPlan::compile(filter)?;
+        let mut plan = GpuPlan::compile(filter)?;
+        // Only device plans use the optional End surface kernel.
+        for config in &mut plan.configs {
+            if config.flags & GPU_PLACEMENT_END_DISTANCE != 0 {
+                config.reserved = end_surface_profile(plan.version);
+            }
+        }
         if plan.predicates.is_empty() && plan.biomes.is_empty() {
             let reason = tr(
                 "no structure placement or biome climate predicates can be safely offloaded",
@@ -939,11 +1068,23 @@ impl SearchAccelerator {
             .transpose()?
             .flatten();
         let backends = match (|| -> Result<_> {
-            let exact = if plan.needs_spawn() {
+            let mut exact = if plan.needs_spawn() {
                 plan.spawn_predicates()
             } else {
                 plan.predicates.clone()
             };
+            // Modern placement masks are cheaper than End surface noise.
+            // Layer-based searches benefit from the opposite order.
+            if plan.has_outer_coarse_stage() {
+                plan.pre_spawn_predicates.retain(|p| {
+                    if p.anchor_kind == GPU_ANCHOR_END_GATEWAY {
+                        exact.push(*p);
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
             let mut budget = GpuBudget::new(limit_mb);
             let backend = BackendContext::create_with_spawn(
                 device,
@@ -1093,6 +1234,11 @@ impl SearchAccelerator {
         matches!(self, Self::Gpu { plan, .. } if !plan.biomes.is_empty())
     }
 
+    pub fn has_spawn_climate(&self) -> bool {
+        matches!(self, Self::Gpu { plan, .. }
+            if plan.biomes.first().is_some_and(|p| p.anchor_kind == GPU_ANCHOR_SPAWN_BIOME))
+    }
+
     pub fn needs_spawn(&self) -> bool {
         match self {
             Self::Gpu { plan, .. } => plan.needs_spawn(),
@@ -1107,6 +1253,9 @@ impl SearchAccelerator {
         let Self::Gpu { plan, .. } = self else {
             return false;
         };
+        if self.has_spawn_climate() && plan.biomes.len() == 1 && !plan.has_outer_coarse_stage() {
+            return true;
+        }
         let [p] = plan.predicates.as_slice() else {
             return false;
         };
@@ -1171,6 +1320,12 @@ impl SearchAccelerator {
         indices: Option<&[u32]>,
         matches: &mut Vec<u8>,
     ) -> Result<()> {
+        if self.has_spawn_climate()
+            && !self.has_outer_coarse_stage()
+            && let Self::Gpu { backend, .. } = self
+        {
+            return backend.spawn_filter(backend, candidates, None, matches);
+        }
         let Self::Gpu {
             backend,
             outer_coarse_backend: Some(outer),
@@ -1476,7 +1631,7 @@ impl BackendContext {
     }
 
     fn spawn_filter(
-        &mut self,
+        &self,
         plan: &Self,
         candidates: &mut [GpuCandidate],
         indices: Option<&[u32]>,
@@ -1728,7 +1883,7 @@ impl BackendContext {
     }
 
     fn spawn_filter(
-        &mut self,
+        &self,
         _plan: &Self,
         _candidates: &mut [GpuCandidate],
         _indices: Option<&[u32]>,
@@ -1872,6 +2027,51 @@ mod tests {
                 .iter()
                 .any(|config| config.kind == crate::native::GPU_PLACEMENT_STRONGHOLD)
         );
+    }
+
+    #[test]
+    fn spawn_climate_requires_a_mandatory_selective_target() {
+        for (conditions, count) in [
+            (
+                r#"[{"type":"spawn_biome","any_of":["forest","plains"]}]"#,
+                1,
+            ),
+            (
+                r#"[{"type":"spawn_biome","any_of":["mushroom_fields","plains"]}]"#,
+                0,
+            ),
+            (
+                r#"[{"type":"any","conditions":[{"type":"spawn_biome","any_of":["forest"]}]},
+                  {"type":"not","condition":{"type":"spawn_biome","any_of":["desert"]}}]"#,
+                0,
+            ),
+        ] {
+            let filter = CompiledFilter::compile(
+                Version::default(),
+                serde_json::from_str(conditions).unwrap(),
+            )
+            .unwrap();
+            let plan = GpuPlan::compile(&filter).unwrap();
+            assert_eq!(plan.biomes.len(), count);
+            assert_eq!(plan.needs_spawn(), count != 0);
+        }
+    }
+
+    #[test]
+    fn common_nether_anchor_matches_integer_disks_including_tangencies() {
+        for x in -10..=10 {
+            for z in -10..=10 {
+                let starts = [(x, z, 5), (-3, 1, 4)];
+                let expected = (-4_i32..=2).any(|u| {
+                    (-1_i32..=5).any(|v| {
+                        starts
+                            .iter()
+                            .all(|&(a, b, r)| u.abs_diff(a).pow(2) + v.abs_diff(b).pow(2) <= r * r)
+                    })
+                });
+                assert_eq!(super::common_nether_anchor(&starts, -1, 2, 3), expected);
+            }
+        }
     }
 
     #[test]
@@ -2889,7 +3089,7 @@ mod tests {
     #[test]
     #[ignore = "有限规模 GPU/CPU 精确性验证；不纳入日常测试"]
     fn compiled_gpu_spawn_estimator_matches_cpu_for_ten_thousand_seeds() {
-        for name in ["26.2", "1.18.2"] {
+        for name in ["26.2", "1.18.2", "26.3", "26.4", "26.4.1"] {
             assert_gpu_spawn_estimator_matches_cpu(Version::resolve(name).unwrap(), 0, 10_000);
         }
     }
