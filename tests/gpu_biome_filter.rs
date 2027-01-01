@@ -253,6 +253,37 @@ mod device {
     }
 
     #[test]
+    fn surface_tile_partitions_match_a_single_block_and_cpu_on_short_batches() {
+        if !available() {
+            return;
+        }
+        // The first witness for this seed is outside the top-left tile.
+        // A batch of one has no spare mask bytes. The partial batch has
+        // room for several independent tile masks per candidate.
+        let args = [
+            "--mc-version",
+            "26.2",
+            "--start=-3941311258379851937",
+            "--end=-3941311258379851930",
+            "--count",
+            "8",
+            "--biome-near",
+            "overworld:mushroom_fields:1536:64",
+        ];
+        let cpu = run("cpu", &args);
+        assert!(cpu.status.success() && !cpu.stdout.is_empty());
+        for batch in ["1", "32"] {
+            let gpu = run(BACKEND, &[&args[..], &["--batch-size", batch]].concat());
+            assert!(
+                gpu.status.success(),
+                "{}",
+                String::from_utf8_lossy(&gpu.stderr)
+            );
+            assert_eq!(cpu.stdout, gpu.stdout, "batch={batch}");
+        }
+    }
+
+    #[test]
     fn cave_grids_preserve_reports_across_tile_edges_heights_and_compaction() {
         if !available() {
             return;
@@ -266,6 +297,8 @@ mod device {
             ("26.4", "deep_dark", 531, -16, -16),
             ("26.4", "lush_caves", 241, 319, 319),
             ("26.4.1", "ice_caves", 537, -16, -16),
+            ("26.4.1", "ice_caves", 71, -17, -9),
+            ("26.2", "sulfur_caves", 72, -17, -9),
         ] {
             let args = [
                 "--mc-version",

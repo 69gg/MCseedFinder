@@ -32,6 +32,7 @@ struct McSeedGpuBiomePlan {
     bool reuse_vertices;
     int cave_error[MCSEED_GPU_BIOME_AXES];
     int cave_pad;
+    bool stage_cave;
 };
 
 static McSeedGpuBiomePlan mcseed_gpu_biome_plan(
@@ -110,6 +111,14 @@ static McSeedGpuBiomePlan mcseed_gpu_biome_plan(
         costs[j] = cost;
         plan.axes[j] = {k, lo, hi, error, grid_octaves};
     }
+    // C and E are expensive and feed the depth spline. If the leaf
+    // lies inside the surface on both axes, neither can reduce excess.
+    const auto &c = predicate.cave;
+    const auto &leaf = c.leaves[0];
+    plan.stage_cave = c.count == 1 && leaf.depth_min >= 0 && leaf.depth_max < 10000;
+    for (int k = 2; k <= 3 && plan.stage_cave; ++k)
+        plan.stage_cave = leaf.horizontal.min_p[k] >= c.surface.min_p[k] &&
+                          leaf.horizontal.max_p[k] <= c.surface.max_p[k];
     return plan;
 }
 
@@ -200,7 +209,7 @@ static_assert(MCSEED_BIOME_SIDE * MCSEED_BIOME_SIDE == MCSEED_BIOME_THREADS, "qu
 // Dilate the remaining cells by the maximum possible shift on both axes.
 MCSEED_GPU_DEVICE_INLINE void mcseed_gpu_biome_grid(
     const McSeedGpuBiomePlan *plan, const McSeedGpuSpawnConfig *config,
-    const McSeedGpuPerlinNoise *perlins, McSeedGpuSurfaceGrid &s, int x, int z
+    const McSeedGpuPerlinNoise *perlins, McSeedGpuSurfaceGrid &s, int x, int z, int ax, int az, int radius
 )
 {
     constexpr int side = MCSEED_GRID_SIDE;
@@ -211,6 +220,15 @@ MCSEED_GPU_DEVICE_INLINE void mcseed_gpu_biome_grid(
     for (int i = threadIdx.x; i < side*side; i += MCSEED_BIOME_THREADS) {
         int qx = x + (i % side - pad) * MCSEED_GRID_STEP;
         int qz = z + (i / side - pad) * MCSEED_GRID_STEP;
+        // A vertex contributes to four adjacent cells. Expand their
+        // union by the maximum shift and include all four blocks per quart.
+        constexpr int reach = (pad + 1) * MCSEED_GRID_STEP * 4;
+        int dx = max(0, max(qx * 4 - ax, ax - qx * 4 - 3) - reach);
+        int dz = max(0, max(qz * 4 - az, az - qz * 4 - 3) - reach);
+        if ((int64_t)dx * dx + (int64_t)dz * dz > (int64_t)radius * radius) {
+            s.outside[i] = UINT16_MAX;
+            continue;
+        }
         unsigned outside = 0;
         for (unsigned j = 0; j < plan->axis_count; ++j) {
             outside |= mcseed_gpu_biome_outside<true>(
@@ -292,11 +310,21 @@ MCSEED_GPU_DEVICE_INLINE bool mcseed_gpu_surface_matches(
     const int z = p.anchor_kind == MCSEED_GPU_ANCHOR_SPAWN ? candidate.spawn_z : p.anchor_z;
     const int radius = (int)p.radius;
     const int xmax = (x + radius) >> 2, zmax = (z + radius) >> 2;
-    for (int tz = (z - radius) >> 2; tz <= zmax; tz += MCSEED_TILE_QUARTS) {
-        for (int tx = (x - radius) >> 2; tx <= xmax; tx += MCSEED_TILE_QUARTS) {
-            bool grid = plan->grid && radius >= MCSEED_TILE_QUARTS / 2;
+    const int xmin = (x - radius) >> 2, zmin = (z - radius) >> 2;
+    const int cols = (xmax - xmin) / MCSEED_TILE_QUARTS + 1;
+    const bool grid = plan->grid && radius >= MCSEED_TILE_QUARTS / 2;
+    // Stripe tiles across blocks without forming a potentially overflowing
+    // rows * cols. Carry the next column into the following tile row.
+    int tile = blockIdx.y;
+    for (int tz = zmin; tz <= zmax; tz += MCSEED_TILE_QUARTS) {
+        for (; tile < cols; tile += (int)gridDim.y) {
+            const int tx = xmin + tile * MCSEED_TILE_QUARTS;
+            constexpr int span = MCSEED_TILE_QUARTS * 4;
+            int dx = max(0, max(tx * 4 - x, x - tx * 4 - span + 1));
+            int dz = max(0, max(tz * 4 - z, z - tz * 4 - span + 1));
+            if ((int64_t)dx * dx + (int64_t)dz * dz > (int64_t)radius * radius) continue;
             if (grid)
-                mcseed_gpu_biome_grid(plan, config, perlins, s, tx, tz);
+                mcseed_gpu_biome_grid(plan, config, perlins, s, tx, tz, x, z, radius);
             for (int row = 0; row < MCSEED_TILE_SIDE; ++row) {
                 if (tz + row * MCSEED_BIOME_SIDE > zmax) break;
                 const int qz = tz + row * MCSEED_BIOME_SIDE + (int)lane / MCSEED_BIOME_SIDE;
@@ -314,6 +342,7 @@ MCSEED_GPU_DEVICE_INLINE bool mcseed_gpu_surface_matches(
             }
             __syncthreads();
         }
+        tile -= cols;
     }
     return false;
 }
@@ -457,8 +486,8 @@ mcseed_gpu_cave_possible(const McSeedGpuCaveConfig &cave, const McSeedGpuTerrain
 }
 
 enum {
-    // Keep the Perlin tables and vertices below 32 KiB per block.
-    MCSEED_CAVE_SIDE = 24,
+    // One lane per vertex and per cell with that upper-left corner.
+    MCSEED_CAVE_SIDE = MCSEED_BIOME_SIDE,
     MCSEED_CAVE_SPAN = MCSEED_CAVE_SIDE - 1,
     MCSEED_CAVE_STEP = MCSEED_GPU_CAVE_STEP,
 };
@@ -467,7 +496,10 @@ enum {
 // a row occupies a whole number of words, independent of anchor alignment.
 union McSeedGpuGrid {
     McSeedGpuSurfaceGrid surface;
-    int vertices[MCSEED_GPU_BIOME_AXES][MCSEED_CAVE_SIDE * MCSEED_CAVE_SIDE];
+    struct {
+        int vertices[MCSEED_GPU_BIOME_AXES][MCSEED_BIOME_THREADS];
+        uint8_t live[MCSEED_BIOME_THREADS];
+    } tile;
     unsigned shifted[MCSEED_GPU_CAVE_WORDS];
 };
 
@@ -492,52 +524,78 @@ MCSEED_GPU_DEVICE_INLINE bool mcseed_gpu_cave_matches(
     // vertices. A different axis set only needs the missing noise planes.
     const bool small = width <= MCSEED_CAVE_SPAN && height <= MCSEED_CAVE_SPAN;
     if (!small) previous = nullptr;
+    const bool retain = small && preserve;
+    const bool staged = plan->stage_cave && !retain;
+    const int reach = pad * MCSEED_CAVE_STEP * 4;
+    const int stride = (width + 31) / 32;
+    constexpr int side = MCSEED_CAVE_SIDE;
+    const int u = lane % side, v = lane / side;
     bool any = false;
     for (int tz = 0; tz < height; tz += MCSEED_CAVE_SPAN) {
         for (int tx = 0; tx < width; tx += MCSEED_CAVE_SPAN) {
-            const int nx = min(width - tx, (int)MCSEED_CAVE_SPAN) + 1;
-            const int nz = min(height - tz, (int)MCSEED_CAVE_SPAN) + 1;
-            for (int i = lane; i < nx * nz; i += MCSEED_BIOME_THREADS) {
-                int qx = x0 + (tx + i % nx) * MCSEED_CAVE_STEP;
-                int qz = z0 + (tz + i / nx) * MCSEED_CAVE_STEP;
+            const int col = tx + u, row = tz + v;
+            const int qx = x0 + col * MCSEED_CAVE_STEP;
+            const int qz = z0 + row * MCSEED_CAVE_STEP;
+            int dx = qx * 4 - x, dz = qz * 4 - z;
+            dx = max(0, max(dx, -dx - MCSEED_CAVE_STEP * 4 + 1) - reach);
+            dz = max(0, max(dz, -dz - MCSEED_CAVE_STEP * 4 + 1) - reach);
+            bool cell = col < width && row < height && u < side-1 && v < side-1 &&
+                (int64_t)dx * dx + (int64_t)dz * dz <= (int64_t)radius * radius;
+            auto sample = [&](bool deferred) {
                 for (unsigned j = 0; j < plan->axis_count; ++j) {
                     const auto &axis = plan->axes[j];
+                    if ((staged && (axis.noise == 3 || axis.noise == 4)) != deferred) continue;
                     if (previous && previous->cave_error[axis.noise - 1]) continue;
                     auto noise = config->noises[axis.noise];
                     noise.octave_a_count = noise.octave_b_count = axis.grid_octaves;
-                    s.vertices[axis.noise - 1][i] = (int)(10000 * mcseed_gpu_sample_double_perlin<true>(
-                                                                      &noise, perlins, qx, 0, qz));
+                    s.tile.vertices[axis.noise - 1][lane] = (int)(10000 *
+                        mcseed_gpu_sample_double_perlin<true>(&noise, perlins, qx, 0, qz));
                 }
-            }
+            };
+            auto range = [&](int k) -> McSeedGpuClimateRange {
+                if (k < 2 && !plan->cave_error[k]) return {};
+                const int *a = s.tile.vertices[k] + lane;
+                const int slack = plan->cave_error[k];
+                return {min(min(a[0], a[1]), min(a[side], a[side+1])) - slack,
+                        max(max(a[0], a[1]), max(a[side], a[side+1])) + slack};
+            };
+            if (col <= width && row <= height) sample(false);
             __syncthreads();
-            for (int i = lane; i < nx * (nz - 1); i += MCSEED_BIOME_THREADS) {
-                if (i % nx == nx - 1) continue;
-                int col = tx + i % nx, row = tz + i / nx;
-                // Test the entire square dilated by the maximum shift.
-                int reach = pad * MCSEED_CAVE_STEP * 4;
-                int dx = x0 * 4 + col * MCSEED_CAVE_STEP * 4 - x;
-                int dz = z0 * 4 + row * MCSEED_CAVE_STEP * 4 - z;
-                dx = max(0, max(dx, -dx - MCSEED_CAVE_STEP * 4 + 1) - reach);
-                dz = max(0, max(dz, -dz - MCSEED_CAVE_STEP * 4 + 1) - reach);
-                if ((int64_t)dx * dx + (int64_t)dz * dz > (int64_t)radius * radius) continue;
+            if (staged) {
+                if (cell) {
+                    const auto &t = cave.leaves[0].horizontal;
+                    const auto &b = cave.surface;
+                    int64_t excess = 0;
+#pragma unroll
+                    for (int k = 0; k < MCSEED_GPU_BIOME_AXES; ++k) {
+                        if (k == 2 || k == 3) continue;
+                        auto r = range(k);
+                        excess += mcseed_gpu_excess(r.lo, r.hi, t.min_p[k], t.max_p[k],
+                                                    b.min_p[k], b.max_p[k]);
+                    }
+                    cell = excess <= 5000 * 5000;
+                }
+                s.tile.live[lane] = cell;
+                if (!__syncthreads_or(cell)) continue;
+                // Every surviving cell needs all four corners. Reuse a
+                // vertex if any of its four incident cells is live.
+                const auto *live = s.tile.live + lane;
+                if (cell || (u && live[-1]) || (v && live[-side]) || (u && v && live[-side-1]))
+                    sample(true);
+                __syncthreads();
+            }
+            if (cell) {
                 McSeedGpuClimateRange ranges[MCSEED_GPU_BIOME_AXES];
 #pragma unroll
-                for (int k = 0; k < MCSEED_GPU_BIOME_AXES; ++k) {
-                    if (k < 2 && !plan->cave_error[k]) {
-                        ranges[k] = {};
-                        continue;
-                    }
-                    const int *v = s.vertices[k] + i;
-                    int slack = plan->cave_error[k];
-                    ranges[k] = {min(min(v[0], v[1]), min(v[nx], v[nx + 1])) - slack,
-                                 max(max(v[0], v[1]), max(v[nx], v[nx + 1])) + slack};
-                }
+                for (int k = 0; k < MCSEED_GPU_BIOME_AXES; ++k)
+                    ranges[k] = range(k);
                 if (mcseed_gpu_cave_possible(cave, terrain, ranges)) {
                     any = true;
-                    if (grid) atomicOr(grid + row * ((width + 31) / 32) + col / 32, 1u << (col % 32));
+                    if (grid) atomicOr(grid + row * stride + col / 32, 1u << (col % 32));
                 }
             }
-            if (__syncthreads_or(any) && !grid) return true;
+            if (grid) __syncthreads();
+            else if (__syncthreads_or(any)) return true;
         }
     }
     if (!__syncthreads_or(any)) return false;
@@ -545,10 +603,8 @@ MCSEED_GPU_DEVICE_INLINE bool mcseed_gpu_cave_matches(
     // Reuse the vertex storage and Perlin tables to resolve shifted
     // quarts. Reserve one word for the first possible unshifted group.
     const int cols = width - 2 * pad, rows = height - 2 * pad;
-    const int stride = (width + 31) / 32;
     // A small grid has at most one word per row. Read it directly if
     // the next plan will consume the unmodified shared vertices.
-    const bool retain = small && preserve;
     if (!retain)
         for (unsigned i = lane; i + 1 < cave.mask_words; i += MCSEED_BIOME_THREADS)
             s.shifted[i] = grid[i];
@@ -663,7 +719,17 @@ void mcseed_gpu_biome_kernel(
         // start overwriting a grid until the last reader has finished.
         if (!keep) break;
     }
-    if (!lane) matches[index] = (uint8_t)keep;
+    if (!lane) matches[blockIdx.y * gridDim.x + index] = (uint8_t)keep;
+}
+
+__global__ static void mcseed_gpu_merge_tiles(uint8_t *mask, unsigned count, unsigned parts)
+{
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    uint8_t hit = mask[i];
+    for (unsigned part = 1; part < parts; ++part)
+        hit |= mask[part * count + i];
+    mask[i] = hit;
 }
 
 #endif

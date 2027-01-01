@@ -290,7 +290,7 @@ fn shared_columns_and_filters_match_cold_quarts_across_seed_changes() {
             for (x, z, radius, low, high) in [
                 (base.x, base.z, base.radius, base.low, base.high),
                 (base.x, base.z, 7, 64, 68),
-                (base.x + 124, base.z - 4, 31, -16, -12),
+                (base.x + 252, base.z - 4, 31, -16, -12),
                 (spawn.x, spawn.z, 17, 63, 65),
                 (base.x, base.z, base.radius, base.low, base.high),
             ] {
@@ -307,6 +307,65 @@ fn shared_columns_and_filters_match_cold_quarts_across_seed_changes() {
                     &selectors,
                 );
             }
+        }
+    });
+}
+
+#[test]
+fn wide_cave_rows_keep_their_corners_across_the_cache_stride() {
+    version_cases(&[c"26.2", c"26.4.1"], |ctx, version, index| {
+        // The padded grid exceeds one cache row. Compare both the first
+        // walk and a warm walk against single-quart Cubiomes lookups.
+        let (seed, name, x, z) = [
+            (20, c"sulfur_caves", -62, -238),
+            (6, c"ice_caves", -1258, 902),
+        ][index];
+        let id = unsafe { mcseed_biome_id_from_name(version, name.as_ptr()) };
+        unsafe { mcseed_context_set_seed(ctx, seed) };
+        let area = Area {
+            dim: 0,
+            x,
+            z,
+            radius: 512,
+            low: -14,
+            high: -14,
+        };
+        let expected: Vec<_> = reference(ctx, area)
+            .into_iter()
+            .filter(|h| h.id == id)
+            .collect();
+        assert!(!expected.is_empty());
+        for _ in 0..2 {
+            let mut hits = vec![Hit::default(); expected.len()];
+            assert_eq!(
+                scan(ctx, area, &[id], u64::MAX, &mut hits),
+                expected.len() as u64
+            );
+            assert_eq!(hits, expected);
+        }
+    });
+}
+
+#[test]
+fn overlapping_disks_survive_plan_eviction_and_seed_changes() {
+    version_cases(&[c"26.2", c"26.4.1"], |ctx, version, _| {
+        let forest = unsafe { mcseed_biome_id_from_name(version, c"forest".as_ptr()) };
+        let mut selectors: Vec<_> = (0..20).map(|id| vec![forest, id]).collect();
+        selectors.push(selectors[0].clone());
+        for seed in [0, u64::MAX, 0] {
+            unsafe { mcseed_context_set_seed(ctx, seed) };
+            compare_area(
+                ctx,
+                Area {
+                    dim: 0,
+                    x: -127,
+                    z: 129,
+                    radius: 65,
+                    low: 64,
+                    high: 64,
+                },
+                &selectors,
+            );
         }
     });
 }
@@ -547,8 +606,8 @@ fn legacy_piece_scans_match_with_and_without_the_spawn_map() {
     });
 }
 
-fn strongholds(ctx: Raw, version: i32, at: (i32, i32), radius: u32) -> Vec<Hit> {
-    let id = unsafe { mcseed_structure_id_from_name(version, c"stronghold".as_ptr()) };
+fn structures(ctx: Raw, version: i32, name: &CStr, at: (i32, i32), radius: u32) -> Vec<Hit> {
+    let id = unsafe { mcseed_structure_id_from_name(version, name.as_ptr()) };
     let mut out = vec![Hit::default(); 128];
     let mut count = 0;
     let mut stopped = 0;
@@ -570,8 +629,32 @@ fn strongholds(ctx: Raw, version: i32, at: (i32, i32), radius: u32) -> Vec<Hit> 
         0
     );
     assert_eq!(stopped, 0);
+    assert!(count <= out.len() as u64);
     out.truncate(count as usize);
     out
+}
+
+fn strongholds(ctx: Raw, version: i32, at: (i32, i32), radius: u32) -> Vec<Hit> {
+    structures(ctx, version, c"stronghold", at, radius)
+}
+
+#[test]
+fn overlapping_structure_scans_match_cold_starts_after_collisions() {
+    version_cases(&[c"26.2", c"26.4.1"], |ctx, version, _| {
+        let names = [c"village", c"trial_chambers", c"ruined_portal"];
+        for seed in [0, u64::MAX] {
+            let cold = names.map(|name| {
+                unsafe { mcseed_context_set_seed(ctx, seed) };
+                structures(ctx, version, name, (-127, 129), 1536)
+            });
+            for name in names {
+                structures(ctx, version, name, (-128, 128), 1792);
+            }
+            for (name, expected) in names.into_iter().zip(cold) {
+                assert_eq!(structures(ctx, version, name, (-127, 129), 1536), expected);
+            }
+        }
+    });
 }
 
 #[test]

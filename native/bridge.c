@@ -388,7 +388,13 @@ typedef struct ClimateFilter {
 /* A worker owns one version and a stable bn.oct array. The bounds, octave
  * counts and amplitudes in a filter do not change when applySeed reshuffles
  * the tables. Only samples and witnesses belong to a particular seed. */
-enum { FILTER_SLOTS = 4, COLUMN_SLOTS = 1024, START_SLOTS = 32 };
+enum {
+    FILTER_SLOTS = 16, START_SLOTS = 128,
+    COLUMN_SIDE = 64, COLUMN_SLOTS = COLUMN_SIDE * COLUMN_SIDE,
+    VERTEX_STRIDE = COLUMN_SIDE + 1,
+};
+_Static_assert(!(COLUMN_SLOTS & (COLUMN_SLOTS - 1)) && !(START_SLOTS & (START_SLOTS - 1)),
+    "direct-mapped sample counts must be powers of two");
 
 typedef struct ClimatePlan {
     ClimateFilter filter;
@@ -910,7 +916,9 @@ static inline double biome_shift_z(const BiomeNoise *bn, double z, double x)
  * spawn estimator must never populate these NoiseStack samples. */
 static inline ClimateSample *climate_sample(McSeedContext *ctx, const BiomeNoise *bn, int x, int z)
 {
-    unsigned slot = ((unsigned)x + 31u * (unsigned)z) & (COLUMN_SLOTS - 1);
+    /* Match the row stride to the cache width. Odd strides keep
+     * power-of-two steps from cycling through only a few slots. */
+    unsigned slot = ((unsigned)x + (COLUMN_SIDE - 1u) * (unsigned)z) & (COLUMN_SLOTS - 1);
     ClimateSample *s = &ctx->columns[slot];
     if (s->epoch != ctx->epoch || s->x != x || s->z != z) {
         s->epoch = ctx->epoch;
@@ -2560,27 +2568,41 @@ static double ridge(double w)
     return -(fabs(fabs(w) - 0.6666667) - 0.33333334) * 3;
 }
 
+/* Neighbours share corners. Delay the next octave stack until a cell
+ * actually needs that axis, including when the cross-scan cache is off. */
+static inline double cave_axis(CaveVertex *v, const ClimateFilter *f, int k)
+{
+    if (!(v->ready & (1u << k))) {
+        v->values[k] = 10000 * climate_plane(&f->coarse[k], v->x, v->z);
+        v->ready |= 1u << k;
+    }
+    return v->values[k];
+}
+
 /* Bound all shifted points in this cell and all requested quart heights.
  * A depth advantage can peak only at an endpoint or at the switch of
  * nearest surface plane. Keep ties, including 26.4's half-open planes. */
 static int possible_cave_cell(const ClimateFilter *f, const Spline *sp, Range r,
-    const double a[NP_MAX], const double b[NP_MAX], const double c[NP_MAX], const double d[NP_MAX])
+    CaveVertex *a, CaveVertex *b, CaveVertex *c, CaveVertex *d)
 {
     int64_t excess = 0;
     ClimateRange params[4] = {0};
     for (int j = 0; j < f->grid_axes; ++j) {
         int k = f->order[j];
-        double lo = fmin(fmin(a[k], b[k]), fmin(c[k], d[k])) - f->error[k];
-        double hi = fmax(fmax(a[k], b[k]), fmax(c[k], d[k])) + f->error[k];
+        double x0 = cave_axis(a, f, k), x1 = cave_axis(b, f, k);
+        double x2 = cave_axis(c, f, k), x3 = cave_axis(d, f, k);
+        double lo = fmin(fmin(x0, x1), fmin(x2, x3)) - f->error[k];
+        double hi = fmax(fmax(x0, x1), fmax(x2, x3)) + f->error[k];
         excess += minimum_excess(f, k, (int)floor(lo), (int)ceil(hi));
+        if (j >= f->last_credit && f->target.hi[NP_DEPTH] <= f->surface.hi[NP_DEPTH] &&
+            excess > f->depth_slack)
+            return 0;
         if (k == NP_CONTINENTALNESS || k == NP_EROSION || k == NP_WEIRDNESS) {
             int p = k == NP_CONTINENTALNESS ? SP_CONTINENTALNESS :
                 k == NP_EROSION ? SP_EROSION : SP_WEIRDNESS;
             params[p] = (ClimateRange){lo/10000, hi/10000};
         }
     }
-    if (f->target.hi[NP_DEPTH] <= f->surface.hi[NP_DEPTH] && excess > f->depth_slack)
-        return 0;
     ClimateRange w = params[SP_WEIRDNESS];
     double u = ridge(w.lo), v = ridge(w.hi);
     ClimateRange peaks = {fmin(u,v), fmax(u,v)};
@@ -2629,7 +2651,9 @@ static int climate_grid(McSeedContext *cache, const ClimateFilter *f, const Spli
      * horizontal shift in each direction. Include all four blocks in
      * the outermost quart before intersecting with the search circle. */
     int reach = 4 * (f->pad+1) * f->step;
-    double corners[2][GRID_SIDE][NP_MAX];
+    CaveVertex local[2][GRID_SIDE];
+    CaveVertex *corners[2][GRID_SIDE];
+    _Static_assert(2 * VERTEX_STRIDE <= COLUMN_SLOTS, "two distinct vertex rows");
     int any = 0;
     for (int j = 0; j <= h; ++j) {
         uint16_t left = 0, diagonal = 0;
@@ -2652,46 +2676,41 @@ static int climate_grid(McSeedContext *cache, const ClimateFilter *f, const Spli
                     continue;
                 }
                 uint16_t outside = 0;
-                CaveVertex *vertex = NULL;
-                if (cache) {
-                    unsigned slot = ((unsigned)x/CAVE_STEP + 37u * ((unsigned)z/CAVE_STEP))
-                        & (COLUMN_SLOTS - 1);
-                    vertex = &cache->vertices[slot];
-                    if (vertex->epoch != cache->epoch || vertex->x != x || vertex->z != z) {
-                        vertex->epoch = cache->epoch;
-                        vertex->x = x;
-                        vertex->z = z;
-                        vertex->ready = 0;
+                if (f->special) {
+                    /* Keep both live rows distinct. A wider tile uses local
+                     * storage for the tail that would alias the next row. */
+                    CaveVertex *v = &local[j&1][i];
+                    if (cache && i < VERTEX_STRIDE) {
+                        unsigned slot = ((unsigned)x/CAVE_STEP + VERTEX_STRIDE * ((unsigned)z/CAVE_STEP))
+                            & (COLUMN_SLOTS - 1);
+                        v = &cache->vertices[slot];
+                        if (v->epoch != cache->epoch || v->x != x || v->z != z) {
+                            v->epoch = cache->epoch;
+                            v->ready = 0;
+                        }
+                    } else {
+                        v->ready = 0;
                     }
-                }
-                for (int a = 0; a < f->grid_axes; ++a) {
-                    int k = f->order[a];
-                    double value;
-                    const DoublePerlinNoise *p = &f->coarse[k];
-                    if (f->special) {
-                        if (vertex && (vertex->ready & (1u << k))) {
-                            value = vertex->values[k];
+                    v->x = x;
+                    v->z = z;
+                    corners[j&1][i] = v;
+                } else {
+                    for (int a = 0; a < f->grid_axes; ++a) {
+                        int k = f->order[a];
+                        double value;
+                        const DoublePerlinNoise *p = &f->coarse[k];
+                        int n = p->octA.octcnt;
+                        if (f->bounded[k] && n > 0 && n == p->octB.octcnt) {
+                            /* Omitted octaves already occur in the suffix. */
+                            double slack = f->error[k] - 10000*f->suffix[k][n-1];
+                            int side = bounded_climate(f, p, k, x, z, 0, slack, &value);
+                            if (side < 0) outside |= 1u << (2*a);
+                            if (side > 0) outside |= 2u << (2*a);
                         } else {
                             value = 10000 * climate_plane(p, x, z);
-                            if (vertex) {
-                                vertex->values[k] = value;
-                                vertex->ready |= 1u << k;
-                            }
+                            if (value + f->error[k] < f->target.lo[k]) outside |= 1u << (2*a);
+                            if (value - f->error[k] > f->target.hi[k]) outside |= 2u << (2*a);
                         }
-                        corners[j&1][i][k] = value;
-                        continue;
-                    }
-                    int n = p->octA.octcnt;
-                    if (f->bounded[k] && n > 0 && n == p->octB.octcnt) {
-                        /* Omitted octaves already occur in the suffix. */
-                        double slack = f->error[k] - 10000*f->suffix[k][n-1];
-                        int side = bounded_climate(f, p, k, x, z, 0, slack, &value);
-                        if (side < 0) outside |= 1u << (2*a);
-                        if (side > 0) outside |= 2u << (2*a);
-                    } else {
-                        value = 10000 * climate_plane(p, x, z);
-                        if (value + f->error[k] < f->target.lo[k]) outside |= 1u << (2*a);
-                        if (value - f->error[k] > f->target.hi[k]) outside |= 2u << (2*a);
                     }
                 }
                 candidate = i && j && left != UINT16_MAX && diagonal != UINT16_MAX &&
@@ -4169,16 +4188,37 @@ static void locate_octave(const PerlinNoise *p, const LocateRow *row, double *__
 {
     double f = p->lacunarity;
     double ix = floor(row->xmin*f + p->a), iz = floor(row->zmin*f + p->c);
-    if (row->xmax*f + p->a >= ix+1 || row->zmax*f + p->c >= iz+1) {
+    const int same = row->xmax*f + p->a < ix+1 && row->zmax*f + p->c < iz+1;
+    /* At eight quarts per lattice cell or less the shifts break runs
+     * too often to amortize searching for their endpoints. */
+    if (!same && f >= 1.0/8) {
         for (int i = 0; i < LOCATE_SIDE; ++i)
             out[i] += climate_octave(p, row->x[i], row->z[i]);
         return;
     }
-    PerlinCell cell = perlin_cell(p->d, (int64_t)ix, p->h2, (int64_t)iz);
-    for (int i = 0; i < LOCATE_SIDE; ++i) {
-        double x = (row->x[i]*f + p->a) - ix, z = (row->z[i]*f + p->c) - iz;
-        out[i] += p->amplitude * interpolate_cell(p->d, cell, x, p->d2, z, p->t2);
-    }
+    /* Shifted coordinates need not be monotone. End each contiguous
+     * run at its first exit, including an exit through the lower edge. */
+    int start = 0;
+    do {
+        int end = LOCATE_SIDE;
+        if (!same) {
+            ix = floor(row->x[start]*f + p->a);
+            iz = floor(row->z[start]*f + p->c);
+            for (int j = start+1; j < LOCATE_SIDE; ++j) {
+                double x = row->x[j]*f + p->a, z = row->z[j]*f + p->c;
+                if (x < ix || x >= ix+1 || z < iz || z >= iz+1) {
+                    end = j;
+                    break;
+                }
+            }
+        }
+        PerlinCell cell = perlin_cell(p->d, (int64_t)ix, p->h2, (int64_t)iz);
+        for (int i = start; i < end; ++i) {
+            double x = (row->x[i]*f + p->a) - ix, z = (row->z[i]*f + p->c) - iz;
+            out[i] += p->amplitude * interpolate_cell(p->d, cell, x, p->d2, z, p->t2);
+        }
+        start = end;
+    } while (start < LOCATE_SIDE);
 }
 
 static void locate_row(const BiomeNoise *bn, int x, int z, float values[NP_MAX][LOCATE_SIDE])

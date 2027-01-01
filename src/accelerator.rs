@@ -1039,6 +1039,23 @@ impl GpuStage {
         }
     }
 
+    fn reset(&mut self, plan: &GpuPlan) {
+        self.feedback = StageFeedback::default();
+        let Some(i) = self.biome else { return };
+        let p = &plan.biomes[i];
+        // A surface box spanning the climate origin on every axis often
+        // admits the whole spawn disk after several placement filters.
+        // Let CPU validation handle the first batch, then measure normally.
+        if plan.predicates.len() > 1
+            && p.anchor_kind == GPU_ANCHOR_SPAWN
+            && p.cave.count == 0
+            && p.bounds.min_p.iter().all(|&v| v < 0)
+            && p.bounds.max_p.iter().all(|&v| v > 0)
+        {
+            self.feedback.cooldown = 1;
+        }
+    }
+
     pub(crate) fn filter(
         &mut self,
         primary: &mut BackendContext,
@@ -1578,12 +1595,12 @@ impl SearchAccelerator {
     }
 
     pub fn begin_search(&mut self) {
-        if let Self::Gpu { queues, .. } = self {
+        if let Self::Gpu { plan, queues, .. } = self {
             for queue in queues.iter_mut() {
                 // A warmup or tuning trial must not suppress a formal stage.
                 queue.stages.sort_by_key(|stage| stage.biome);
                 for stage in &mut queue.stages {
-                    stage.feedback = StageFeedback::default();
+                    stage.reset(plan);
                 }
             }
         }
@@ -3346,6 +3363,34 @@ mod tests {
                 .err()
                 .expect("CPU 模式应拒绝 GPU 索引");
         assert!(error.to_string().contains("gpu-device"));
+    }
+
+    #[test]
+    fn first_batch_only_defers_central_surface_disks_after_multiple_placements() {
+        for (biome, structures, deferred) in [
+            ("plains,forest", 2, true),
+            ("plains,forest", 1, false),
+            ("mushroom_fields", 2, false),
+            ("ice_caves", 2, false),
+        ] {
+            let flags = ["village:384".into(), "trial_chambers:384".into()];
+            let specs = conditions_from_flags(
+                &[],
+                &[format!("overworld:{biome}:256:64")],
+                &flags[..structures],
+                &[],
+                &[],
+            )
+            .unwrap();
+            let filter = CompiledFilter::compile(Version::default(), specs).unwrap();
+            let plan = GpuPlan::compile(&filter).unwrap();
+            let mut stage = super::GpuStage::new(None, Some(0));
+            for _ in 0..2 {
+                stage.reset(&plan);
+                assert_eq!(stage.feedback.active(), !deferred, "{biome} {structures}");
+                assert!(stage.feedback.active());
+            }
+        }
     }
 
     #[test]

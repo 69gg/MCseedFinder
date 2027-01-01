@@ -705,13 +705,16 @@ static void assert_version_worldgen(int32_t version_id)
         /* Compare the shared ring positions with an independent Cubiomes
          * walk, including the indices warmed by the nearest-portal query. */
         StrongholdIter it;
-        McSeedHit ring[3];
+        /* Exercise every ring on the last double-octave generator.
+         * Shifted runs can cross cell edges in either direction. */
+        McSeedHit ring[MCSEED_MAX_STRONGHOLDS];
+        int count = version->mc == MC_26_2 ? version->stronghold_count : 3;
         applySeed(&generator, DIM_OVERWORLD, 0);
         initFirstStronghold(&it, version->mc, 0);
-        assert(mcseed_find_structure(context, stronghold, 0, 0, 30000, 3,
-            ring, 3, &found, &limited) == 0);
-        assert(found == 3 && limited);
-        for (int i = 0; i < 3; ++i) {
+        assert(mcseed_find_structure(context, stronghold, 0, 0, 30000, count,
+            ring, count, &found, &limited) == 0);
+        assert(found == (uint64_t)count && limited);
+        for (int i = 0; i < count; ++i) {
             assert(nextStronghold(&it, &generator) > 0);
             assert(ring[i].x == it.pos.x && ring[i].z == it.pos.z);
         }

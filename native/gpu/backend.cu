@@ -282,6 +282,7 @@ typedef struct McSeedGpuContext {
     uint64_t biome_perlins;
     size_t grid_words, grid_index;
     size_t biome_count;
+    unsigned surface_tiles;
     bool spawn_climate;
     McSeedGpuSpawnConfig *spawn_config;
     McSeedGpuSpawnOffset *outer_spawn_offsets;
@@ -817,6 +818,11 @@ extern "C" McSeedGpuContext *mcseed_gpu_context_create(
                     return NULL;
                 }
             }
+            if (biome_count == 1 && !biomes[i].cave.count) {
+                unsigned side = std::min<unsigned>(MCSEED_BIOME_THREADS,
+                    biomes[i].radius / (2 * MCSEED_TILE_QUARTS) + 1);
+                context->surface_tiles = side * side;
+            }
             auto plan = mcseed_gpu_biome_plan(biomes[i], *spawn_config);
             if (i >= context->spawn_climate)
                 context->biome_perlins |= plan.perlin_mask;
@@ -1117,9 +1123,17 @@ static int mcseed_gpu_enqueue(
         const size_t remaining = plan->biome_count - first;
         if (remaining) {
             using Kind = McSeedGpuBiomes;
+            // Small standalone surface scans can share the unused mask
+            // tail between independent tiles. A split transfer
+            // or an intersecting launch must keep the original byte layout.
+            unsigned parts = 1;
+            const size_t space = std::min<size_t>(MCSEED_BIOME_THREADS, context->candidate_capacity);
+            if (plan->surface_tiles > 1 && !placement && !climate && !offset &&
+                count * sizeof(*device) < MCSEED_GPU_MIN_TRANSFER_BYTES && count <= space / 2)
+                parts = std::min(plan->surface_tiles, (unsigned)(space / count));
             auto scan = [&](auto kind) {
                 mcseed_gpu_biome_kernel<decltype(kind)::value>
-                    <<<(unsigned)count, MCSEED_BIOME_THREADS, 0, stream>>>(
+                    <<<dim3((unsigned)count, parts), MCSEED_BIOME_THREADS, 0, stream>>>(
                         device, plan->spawn_config, plan->biomes + first, remaining,
                         plan->biome_perlins, plan->terrain, placement || climate, mask,
                         grid, grid ? plan->grid_index - first : 0, plan->grid_words,
@@ -1134,6 +1148,8 @@ static int mcseed_gpu_enqueue(
             if (!mcseed_gpu_check(mcseed_gpu_get_last_error(), error, error_capacity,
                     "launch GPU biome filter kernel"))
                 return 0;
+            if (parts > 1)
+                mcseed_gpu_merge_tiles<<<1, MCSEED_BIOME_THREADS, 0, stream>>>(mask, (unsigned)count, parts);
         }
     }
     if (plan || climate) {
