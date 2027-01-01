@@ -183,3 +183,15 @@ class AutotuneTests(unittest.TestCase):
                 self.assertRaises(error),
             ):
                 autotune.measure("finder", args, "batch", 1, 2048, None)
+
+    def test_reject_truncated_gpu_probe_before_ranking(self) -> None:
+        args = autotune.parse_args(["--backend", "cuda", "--warmup-seeds", "64"])
+        stderr = "Warmup: checked 64 seeds in 0.01s\nProbe batch_size=8192\n"
+        proc = subprocess.CompletedProcess(["finder"], 0, "", stderr)
+        stats = {"actual_backend": "cuda", "checked": 6200}
+        with (
+            patch.object(autotune.subprocess, "run", return_value=proc),
+            patch.object(autotune.benchmark, "parse_stats", return_value=stats),
+            self.assertRaisesRegex(ValueError, "未完成两批"),
+        ):
+            autotune.measure("finder", args, "batch", 12, 8192, None)

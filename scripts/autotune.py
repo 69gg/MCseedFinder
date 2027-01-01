@@ -64,11 +64,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--offline", action="store_true", help="离线构建")
     parser.add_argument("--threads-range", help="逗号列表或含两端的 MIN:MAX[:STEP]")
     parser.add_argument("--batch-sizes", type=positive_list, help="逗号分隔的候选批大小")
-    parser.add_argument("--gpu-memory-limits-mb", type=memory_limits,
-                        help="候选 MiB，默认 128,512,1024,2048,unlimited，0 也表示不限")
+    parser.add_argument(
+        "--gpu-memory-limits-mb",
+        type=memory_limits,
+        help="候选 MiB，默认 128,512,1024,2048,unlimited，0 也表示不限",
+    )
     parser.add_argument("--gpu-memory-limit-mb", type=int, help="覆盖 JSON 中的显存上限")
     parser.add_argument("--warmup-seeds", type=int, default=benchmark.DEFAULT_WARMUP)
-    parser.add_argument("--probe-seconds", type=float, default=0.5, help="每组目标秒数，按批结束")
+    parser.add_argument(
+        "--probe-seconds", type=float, default=0.5, help="每组目标秒数，GPU 至少完成两批"
+    )
     parser.add_argument("--out-json", type=Path, help="报告路径，默认保存在 docs/benchmarks")
     parser.add_argument("--run", action="store_true", help="按最快配置执行正式搜索")
     args, flags = parser.parse_known_args(argv)
@@ -122,7 +127,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     else:
         if limits is None:
             limits = list(dict.fromkeys([128, 512, 1024, 2048, cap]))
-        args.limits = [limit for limit in limits if cap is None or (limit is not None and limit <= cap)]
+        args.limits = [
+            limit for limit in limits if cap is None or (limit is not None and limit <= cap)
+        ]
         if not args.limits:
             parser.error("所有候选显存预算均超过上限")
     args.out_json = (
@@ -134,8 +141,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def command(
-    binary: str, args: argparse.Namespace, threads: int, batch: int, limit: int | None,
-    *, probe: bool = False,
+    binary: str,
+    args: argparse.Namespace,
+    threads: int,
+    batch: int,
+    limit: int | None,
+    *,
+    probe: bool = False,
 ) -> list[str]:
     flags = args.flags
     if probe:
@@ -185,8 +197,10 @@ def measure(
     warmup = benchmark.parse_warmup(proc.stderr, args.warmup_seeds)
     stats = benchmark.parse_stats(proc.stderr)
     actual = re.search(r"^Probe batch_size=(\d+)$", proc.stderr, re.M)
-    if not actual or stats["actual_backend"] != args.backend or not stats["checked"]:
+    if not actual or not int(actual[1]) or stats["actual_backend"] != args.backend or not stats["checked"]:
         raise ValueError(f"试跑后端、批大小或检查数异常\n{proc.stderr}")
+    if args.backend != "cpu" and stats["checked"] < 2 * int(actual[1]):
+        raise ValueError(f"GPU 探测未完成两批，请检查二进制版本\n{proc.stderr}")
     return {
         "stage": stage,
         "threads": threads,
@@ -214,8 +228,9 @@ def tune(binary: str, args: argparse.Namespace) -> dict[str, Any]:
                 [(coarse["batch_size"], coarse["gpu_memory_limit_mb"])]
                 if args.backend == "cpu" else product(args.batch_sizes, args.limits)
             )
-            rows.extend(measure(binary, args, "threads", n, batch, limit)
-                        for batch, limit in choices)
+            rows.extend(
+                measure(binary, args, "threads", n, batch, limit) for batch, limit in choices
+            )
     rows.sort(key=lambda row: row["seeds_per_second"], reverse=True)
     best = rows[0]
     search = {
