@@ -1,10 +1,10 @@
 # MCSeed Finder
 
-[English](README.md) | 简体中文 | [在线配置器（参数拼装）](https://69gg.github.io/MCseedFinder/)
+[English](README.md) | 简体中文 | [在线配置器（参数拼装）](https://www.pylindex.top/MCseedFinder/)
 
 MCSeed Finder 在同一个命令行程序中支持 15 个 Minecraft Java 版本，默认使用 **26.4.1**。它可以按出生生物群系、周边生物群系、三维度结构，以及结构内部的具体部件组合筛选种子，例如村庄铁匠铺和各类房屋、沉船变体、埋藏宝藏箱、最近要塞传送门的已有末影之眼或末地船。搜索默认使用多核 CPU。CUDA 支持 Linux x86_64 和 Windows x86_64（MSVC），ROCm/HIP 支持 Linux x86_64。
 
-也可以直接打开[在线配置器](https://69gg.github.io/MCseedFinder/)（或本地直接双击打开 `web/index.html` 离线使用），在中英双语界面中加载模板、自由增删改条件并导出 JSON 配置与命令行。
+也可以直接打开[在线配置器](https://www.pylindex.top/MCseedFinder/)（或本地直接双击打开 `web/index.html` 离线使用），在中英双语界面中加载模板、自由增删改条件并导出 JSON 配置与命令行。
 
 世界生成核心随项目一起放在 `vendor/cubiomes/`，构建时编译为本地静态代码。程序的构建、运行和测试都不会读取 `sources/`、Minecraft JAR、游戏安装目录或其他被 Git 忽略的输入。
 
