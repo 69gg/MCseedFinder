@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-One command-line binary supports 12 Minecraft Java Edition releases. The default is **26.2**. It filters seeds by spawn biome, nearby biomes, structures across all three dimensions, and specific pieces inside structures—such as village blacksmiths and house variants, shipwreck types, buried treasure chests, preset Eyes of Ender in the nearest stronghold portal, or End ships. Searches use multiple CPU cores by default. CUDA acceleration supports Linux x86_64 and Windows x86_64 (MSVC). ROCm/HIP supports Linux x86_64.
+One command-line binary supports 15 Minecraft Java Edition releases. The default is **26.4.1**. It filters seeds by spawn biome, nearby biomes, structures across all three dimensions, and specific pieces inside structures—such as village blacksmiths and house variants, shipwreck types, buried treasure chests, preset Eyes of Ender in the nearest stronghold portal, or End ships. Searches use multiple CPU cores by default. CUDA acceleration supports Linux x86_64 and Windows x86_64 (MSVC). ROCm/HIP supports Linux x86_64.
 
 The world generation core lives alongside the project under `vendor/cubiomes/` and is compiled statically at build time. Building, running, and testing never read `sources/`, Minecraft JARs, game installation directories, or any other Git-ignored inputs.
 
@@ -54,7 +54,7 @@ Accepted values are `en` (default) and `zh`.
 
 ## Choosing a Minecraft version
 
-Supported releases include `26.2`, `1.21.11`, `1.21.4`, `1.21.1`, `1.20.6`, `1.20.1`, `1.19.4`, `1.18.2`, `1.16.5`, `1.12.2`, `1.8.9`, `1.7.10`.
+Supported releases are `26.4.1` (default), `26.4`, `26.3`, `26.2`, `1.21.11`, `1.21.4`, `1.21.1`, `1.20.6`, `1.20.1`, `1.19.4`, `1.18.2`, `1.16.5`, `1.12.2`, `1.8.9`, `1.7.10`.
 
 ```bash
 mcseed-finder list versions --json
@@ -63,19 +63,28 @@ mcseed-finder check 0 --mc-version 1.12.2 --stronghold-eyes 0..12 --format jsonl
 mcseed-finder find --mc-version 1.20.1 --structure-near village:512 --count 3
 ```
 
-The global `--mc-version` option works before or after `find`, `check`, or `list`. It takes precedence over the top-level JSON field `"version": "1.20.1"`. Omitting both selects `26.2`. The `-V` and `--version` flags print the program version. JSONL reports retain the selected release name, including `1.20.1`, which shares Cubiomes' `MC_1_20_6` generator with `1.20.6`.
+The global `--mc-version` option works before or after `find`, `check`, or `list`. It takes precedence over the top-level JSON field `"version": "1.20.1"`. Omitting both selects `26.4.1`. The `-V` and `--version` flags print the program version. JSONL reports retain the selected release name, including `1.20.1`, which shares Cubiomes' `MC_1_20_6` generator with `1.20.6`.
 
 `list versions --json` returns one object per release with `name`, `default`, Overworld `y_min` and `y_max`, stronghold count, distance and spread, `end_gateway`, `gpu_spawn`, `gpu_stronghold` and `gpu_end_gateway`. The GPU flags describe algorithm support. Backend availability also depends on the build and hardware.
 
 | Minecraft | Overworld Y (inclusive) | Strongholds | Default End anchor |
 |---|---|---:|---|
-| 1.18.2 through 26.2 | -64 to 319 | 128 | `end_gateway` |
+| 1.18.2 through 26.4.1 | -64 to 319 | 128 | `end_gateway` |
 | 1.12.2 and 1.16.5 | 0 to 255 | 128 | `end_gateway` |
 | 1.7.10 and 1.8.9 | 0 to 255 | 3 | `origin` |
 
 `biome_near` defaults to Y=64 in every dimension. The Nether accepts 0 through 127 and the End accepts 0 through 255. Releases without gateways reject both `end_gateway` and `end_gateway_exit`.
 
-`list biomes`, `list structures` and `list pieces` use the selected registry. All 12 releases support village starts and pieces. Run `mcseed-finder --mc-version 1.8.9 list pieces --structure village --json` to see the groups and exact names for that release. The CLI rejects names missing from the selected catalog.
+`list biomes`, `list structures` and `list pieces` use the selected registry. All 15 releases support village starts and pieces. Run `mcseed-finder --mc-version 1.8.9 list pieces --structure village --json` to see the groups and exact names for that release. The CLI rejects names missing from the selected catalog.
+
+### Changes in 26.x
+
+| First supported release | Overworld additions | Generation rules |
+|---|---|---|
+| 26.2 | `sulfur_caves` | Uses the 26.2 climate tree. |
+| 26.3 | `dappled_forest` and `abandoned_camp` | Biome climate sampling accumulates noise in single precision. Spawn estimation keeps double precision. The distant End void rings caused by integer overflow disappear. |
+| 26.4 | `ice_caves` | Climate parameter ranges use exclusive upper bounds. The Y range in a query still includes both endpoints. |
+| 26.4.1 | Same catalog as 26.4 | Shares the `MC_26_4` generator with 26.4. Reports and village metadata retain the selected release name. |
 
 ## Common Commands
 
@@ -164,9 +173,9 @@ mcseed-finder find \
   --progress
 ```
 
-All 12 releases support GPU fortress placement, plus bastion placement wherever bastions exist. Required origin, coordinate and End gateway placements run before spawn. For 1.16.5 the GPU uses 742-block origin and 380-block refinement envelopes around CPU spawn work. Earlier releases keep the original random walk.
+All 15 releases support GPU fortress placement, plus bastion placement wherever bastions exist. Required origin, coordinate and End gateway placements run before spawn. For 1.16.5 the GPU checks the 742-block origin envelope and the CPU checks the 380-block estimate envelope before refining spawn. Earlier releases keep the original random walk.
 
-For 1.18.2 and later, the GPU first runs a spawn-free colocation prefilter on shared-spawn structure predicates, then executes exact spawn estimation in batches: each seed is processed by a 256-thread workgroup with climate noise octaves and two-stage candidate coordinates computed in parallel on the device. Spawn-anchored predicates are then coarse-filtered with strictly expanded radii; strongholds from 1.19.4 onward also compute 128 approximate positions and safe error envelopes on the GPU. The CPU runs surface spawn refinement only for coarse survivors while the GPU processes the next batch, followed by exact-radius GPU prefiltering. Multithreaded CPU workers still perform full verification for biome lookup, terrain, and both village generators, so approximate positions or placement candidates are never reported directly as matches.
+From 1.18.2 onward the GPU can estimate spawn in two passes and filter required Overworld biome conditions. From 1.19.4 onward it can also screen approximate stronghold positions. The CPU refines spawn and verifies the surviving candidates.
 
 Search nearby biomes:
 
@@ -178,7 +187,14 @@ mcseed-finder find --biome-near overworld:mushroom_fields:2000:64
 mcseed-finder find --biome-near nether:warped_forest,crimson_forest:512:32..96
 
 # Sulfur caves added in 26.2
-mcseed-finder check 0 --biome-near overworld:sulfur_caves:1024:-64..64
+mcseed-finder check 0 --mc-version 26.2 --biome-near overworld:sulfur_caves:1024:-64..64
+
+# 26.3 forest and camp, both measured from spawn
+mcseed-finder find --mc-version 26.3 --structure-near abandoned_camp:384 \
+  --biome-near overworld:dappled_forest:512:64 --count 3
+
+# Ice caves at Y=-16 in the default release
+mcseed-finder find --biome-near overworld:ice_caves:512:-16 --count 3
 
 # End: end_city within 500 blocks of the first post-dragon End gateway outer-island exit
 mcseed-finder find --structure-near end_city:500
@@ -197,7 +213,7 @@ CLI filter rules:
 - Passing `--random` on the command line overrides `start`/`end` in a JSON config file, making it easy to reuse filter configs written for sequential search. A JSON config that sets `"random": true` itself must not also contain `start`/`end`.
 - `--count N` sets the target number of matches. In random mode, omitting `--max-attempts` continues until `--count` matches are found (or theoretically all $2^{64}$ seeds are exhausted); press Ctrl+C at any time to stop.
 - `--threads N` controls parallelism and defaults to `available_parallelism`. Worker threads and their worldgen contexts are reused throughout the search; in GPU mode, `--threads` mainly affects surface spawn refinement and final verification of coarse survivors, with dynamic sharding allowing idle cores to pick up long-tail chunks.
-- `--batch-size` controls GPU batching, progress refresh, and stop-check granularity (default `4096`). The spawn pipeline caches noise states for outer candidates, so very large batches substantially increase VRAM usage without guaranteeing higher throughput; benchmark short fixed-seed runs at `10000`, `20000`, `40000`, etc. On a 10 GB RX 6750 GRE, heavy spawn-aware combinations peaked around `40000`, while `120000` was slightly slower with higher stop latency.
+- `--batch-size` controls GPU batching, progress refresh, and stop-check granularity (default `4096`). Larger batches can increase memory use and stop latency. Compare batch sizes with a fixed `--random-seed` and `--max-attempts`, or use `--auto-tune`.
 - `--accelerator auto|cpu|cuda|rocm` selects the search backend. `auto` is the default; explicitly selecting `cuda` or `rocm` fails loudly if the backend was not compiled, no device is available, or no predicates can be safely offloaded.
 - `--gpu-device INDEX` selects the GPU device (default `0`); it cannot be combined with `--accelerator cpu`. The active version declares GPU spawn capability via `native/version.c`, so unsupported future profiles safely fall back to CPU without hardcoding version strings in Rust.
 - `--format jsonl` produces newline-delimited JSON for downstream tools. `check` on mismatch and `find` with zero matches exit with code `1`; argument or runtime errors exit with code `2`.
@@ -238,10 +254,20 @@ mcseed-finder find --config examples/village_blacksmith.json
 mcseed-finder find --config examples/stronghold_eyes.json
 ```
 
-Pass a linked path to `find --config`. Each preset searches a reproducible random order for five matches in up to one million attempts. All conditions in a row must hold. Radii are in blocks from spawn, its Nether projection, or the first End gateway's outer-island exit.
+Pass a linked path to `find --config` from the repository root. The three camp presets request three matches in up to 10,000 attempts. The other presets in this table request five in up to one million. Each uses a fixed random key. All conditions in a row must hold. Radii are in blocks from spawn, its Nether projection, or the first End gateway's outer-island exit. A camp and a biome can lie in different directions from spawn.
+
+```bash
+mcseed-finder find --config examples/cross_dim_26_4_1_speedrun.json
+mcseed-finder check 6862136637629353575 --config examples/cross_dim_26_4_1_speedrun.json --format jsonl
+mcseed-finder find --config examples/ice_caves_camp_26_4_1.json --max-attempts 64
+```
 
 | Release and preset | Overworld | Nether | End |
 | --- | --- | --- | --- |
+| [26.4.1 speedrun](examples/cross_dim_26_4_1_speedrun.json) | Village blacksmith 384 | Bastion 160, fortress 192 | End city with ship 512 |
+| [26.4.1 ice cave expedition](examples/ice_caves_camp_26_4_1.json) | Abandoned camp 256, ice caves 512 (Y=−32…0) | — | — |
+| [26.4 ice cave survey](examples/ice_caves_camp_26_4.json) | Abandoned camp 384, ice caves 512 (Y=−16) | — | — |
+| [26.3 forest camp](examples/dappled_forest_camp_26_3.json) | Abandoned camp 384, dappled forest 512 (Y=64) | — | — |
 | [26.2 speedrun](examples/cross_dim_26_2_speedrun.json) | Village blacksmith 384 | Bastion 160, fortress 192 | End city with ship 512 |
 | [26.2 nearest stronghold](examples/spawn_blacksmith_stronghold_26_2.json) | Village blacksmith 512, ruined portal 256, at least 3 eyes in the nearest stronghold | — | — |
 | [1.21.1 trials](examples/cross_dim_1_21_1_all_in_one.json) | Village and trial chambers within 384 each | Bastion 160 | End city 512 |
@@ -254,7 +280,7 @@ Basic format:
 
 ```json
 {
-  "version": "26.2",
+  "version": "26.4.1",
   "search": {
     "start": 0,
     "end": 1000000,
@@ -331,7 +357,7 @@ Supported conditions:
 
 ## Scope & Accuracy
 
-`list structures` lists all 22 built-in structure families of 26.2: `village`, `desert_pyramid`, `igloo`, `jungle_pyramid`, `swamp_hut`, `outpost`, `ancient_city`, `monument`, `mansion`, `buried_treasure`, `mineshaft`, `ruined_portal`, `ruined_portal_nether`, `shipwreck`, `ocean_ruin`, `fortress`, `bastion_remnant`, `nether_fossil`, `end_city`, `stronghold`, `trail_ruins`, and `trial_chambers` (with separate Overworld and Nether names for ruined portals).
+`list structures` lists 23 structure families in 26.4.1, including `abandoned_camp`, `village`, `desert_pyramid`, `igloo`, `jungle_pyramid`, `swamp_hut`, `pillager_outpost`, `ancient_city`, `monument`, `mansion`, `buried_treasure`, `mineshaft`, `ruined_portal`, `ruined_portal_nether`, `shipwreck`, `ocean_ruin`, `fortress`, `bastion_remnant`, `nether_fossil`, `end_city`, `stronghold`, `trail_ruins`, and `trial_chambers` (with separate Overworld and Nether names for ruined portals).
 
 - Biome scans iterate Minecraft's 4×4×4 noise biome cells; circular radii use horizontal block distance. Multi-Y ranges inspect every intersecting biome cell.
 - Spawn lookup uses climate fitness from 1.18 onward and a biome search with the original RNG state on earlier releases. After surface refinement, the spawn biome is sampled at block resolution at the computed approximate surface Y so underground cave biomes are not mistaken for surface spawn. Because full block chunks are not generated, rare seeds may differ slightly in final surface block position.
@@ -343,7 +369,7 @@ Supported conditions:
 
 ### Village pieces
 
-All nine Jigsaw releases use versioned template pools, dimensions and connectors for plains, desert, savanna, snowy and taiga villages. The generator follows the Java random sequence for rotation, placement, collisions and fallback pools. The table counts exact names separately from the 35 groups.
+All 12 Jigsaw releases use versioned template pools, dimensions and connectors for plains, desert, savanna, snowy and taiga villages. The generator follows the Java random sequence for rotation, placement, collisions and fallback pools. The table counts exact names separately from the 35 groups.
 
 | Release | Template and feature names | Layout rules |
 |---|---:|---|
@@ -352,8 +378,9 @@ All nine Jigsaw releases use versioned template pools, dimensions and connectors
 | 1.19.4, 1.20.1 | 491 | Adds `village/desert/camel_spawn`. Pool shuffle omits the final draw. Connectors use shuffled order and pieces use a FIFO queue. |
 | 1.20.6 | 491 | Uses updated camel connectors, selection priority and placement priority. Seed 53 places the camel at X=−392, compared with −391 in 1.20.1. |
 | 1.21.1, 1.21.4, 1.21.11, 26.2 | 491 | Retains priorities and clips placement space to the dimension's height limits. |
+| 26.3, 26.4, 26.4.1 | 491 | Keeps height clipping and priorities. The Jigsaw extractor reads palette fields `id` and `properties` alongside the older `Name` and `Properties` schema. |
 
-`WORLD_SURFACE_WG` is approximate in all nine releases. Surface height can affect Y and subsequent branches. For example, `village/plains/houses/plains_weaponsmith_1` selects one exact template. The following groups cover multiple templates or provide aliases.
+`WORLD_SURFACE_WG` is approximate in all 12 Jigsaw releases. Surface height can affect Y and subsequent branches. For example, `village/plains/houses/plains_weaponsmith_1` selects one exact template. The following groups cover multiple templates or provide aliases.
 
 | Jigsaw category | Groups |
 |---|---|
@@ -375,22 +402,26 @@ The 12 exact names below report the minimum corner of each bounding box. Types a
 
 ### Other structure pieces
 
-These examples use 26.2. Run `list pieces --structure STRUCTURE` for the selected release.
+These examples use 26.4.1. Run `list pieces --structure STRUCTURE` for the selected release.
 
 - Shipwrecks: `full`, `front`, `back`, `with_mast`, `intact`, `damaged` groups and all 20 template variants; buried treasure supports `buried_treasure/chest`.
 - Nether fortresses, strongholds, and End cities: all piece types provided natively, plus common groups such as `blaze_spawner`, `nether_wart_room`, `portal_room`, `library`, and `ship`.
 - Igloos, desert pyramids, jungle temples, swamp huts, and known Overworld/Nether ruined portal templates are queryable.
-- Pillager outposts currently expose only the watchtower, and bastion remnants expose the 4 natively implemented core pieces; both are marked `partial` in `list pieces`. Mineshafts, woodland mansions, ocean monuments, ocean ruins, ancient cities, trail ruins, trial chambers, and Nether fossils currently support parent-structure search only.
+- Pillager outposts currently expose only the watchtower, and bastion remnants expose the 4 natively implemented core pieces; both are marked `partial` in `list pieces`. Abandoned camps, mineshafts, woodland mansions, ocean monuments, ocean ruins, ancient cities, trail ruins, trial chambers, and Nether fossils currently support parent-structure search only.
 
 ### GPU prefiltering
 
-In 26.2, GPU prefiltering covers the 20 random-region placement structure families in the registry plus modern concentric-ring strongholds; mineshafts stay on the CPU. In this version, spawn-dependent queries use a staged pipeline with a strict origin-envelope prefilter, then a 64-thread outer spawn kernel eliminating seeds via the 649/84-block version bounds and same-anchor cross-dimension geometry, and finally full inner spawn estimation only for survivors—never unsafely assuming spawn is `(0, 0)`. The stronghold GPU stage evaluates only vanilla approximate rings expanded by the biome-locate margin and device math slack, leaving exact locating to Cubiomes on the CPU. `end_gateway` anchors reproduce the seed-selected first gateway direction on the GPU and expand the radius by the version profile's strict error envelope, while the CPU still computes the true outer-island terrain exit. The planner automatically extracts required positive `structure_near` predicates, required parent structures for positive `structure_piece_near`, and colocation pairs sharing a spawn anchor. `any`, `not`, and upper-bound-only exclusions are never unsafely offloaded; non-offloadable predicates always remain on the exact CPU path.
+The GPU can screen 20 random-region families in 26.2 and 21 from 26.3 onward, including `abandoned_camp`. It also checks approximate stronghold rings. Mineshafts stay on the CPU. The planner uses required positive structures, parent placements for piece searches, and compatible `spawn_biome` and `biome_near` climate bounds. It leaves `any`, `not` and upper-bound-only conditions to CPU validation.
+
+For spawn-dependent structures, the GPU starts with a bound around the origin, then narrows the search around the outer and inner estimates. It checks whether the same spawn can satisfy both Overworld and Nether radii. For End cities it screens possible gateway exits and the four foundation heights. The CPU verifies the terrain, actual gateway exit and pieces. See [GPU acceleration](docs/GPU.md) for the bounds and version rules.
 
 For long-term playthrough seeds, save witness coordinates with `check` and do one final confirmation in the selected vanilla release.
 
 ## Testing
 
-Run `python3 scripts/benchmark.py --backend cpu --tag local` to build in release mode and benchmark the seven presets plus a biome-only search. Use `rocm` or `cuda` for the corresponding GPU build. Each timed run warms up in the same process on one eighth of its window size, bounded to 1–64 seeds. Use `--warmup-seeds N` for a fixed count or `--no-warmup` to disable it. JSON records the switch, default cap or override and the actual `warmup_seeds` and `warmup_s` per run. Search timings exclude warmup and `wall_s` subtracts the warmup time.
+Run `python3 scripts/benchmark.py --suite latest --backend cpu --tag local` to build in release mode and test five 26.x cases. Use `rocm` or `cuda` for a GPU build. The default suite is `core` (8 cases). `--suite all` also runs `isolated` (10), `mixed` (6) and `latest` (5), for 29 distinct cases. Each command pins `--mc-version` to the case name, including all 26.2 cases. See the [benchmark table](docs/OPTIMIZATIONS.md#benchmarks) for fixed windows and outputs.
+
+Each timed run warms up in the same process on one eighth of its window size, bounded to 1–64 seeds. Use `--warmup-seeds N` for a fixed count or `--no-warmup` to disable it. JSON records the switch, default cap or override and the actual `warmup_seeds` and `warmup_s` per run. Search timings exclude warmup and `wall_s` subtracts the warmup time.
 
 ```bash
 cargo test --offline
@@ -403,7 +434,7 @@ cargo test --offline --features cuda
 cargo test --offline --features rocm
 ```
 
-`scripts/test-native-sanitizer.sh` requires Clang and checks both the C worldgen bridge and shared GPU placement reference under AddressSanitizer and UndefinedBehaviorSanitizer (with LeakSanitizer enabled by default; set `MCSEED_ASAN_DETECT_LEAKS=0` if running under `ptrace` where LSan cannot attach). Tests cover strict config validation, name registries, deterministic village blacksmith/house layouts, shipwreck and buried treasure pieces, first End gateway outer-island exits, nearest stronghold portal eye masks, stronghold pruning parity against full scans, 26.2 biome tree index bounds and new biomes, CPU/GPU staged spawn parity, conservative outer-anchor colocation filtering, pipeline mask ordering, gap-free/duplicate-free dynamic sharding, all structure families, pair colocation prefiltering, negative-coordinate Nether projection, parallel search ordering, full-space random permutation, cross-thread/cross-batch consistency, GPU conservativeness and device kernel parity, CLI JSON output, and known seed regression values.
+`scripts/test-native-sanitizer.sh` requires Clang and checks both the C worldgen bridge and shared GPU placement reference under AddressSanitizer and UndefinedBehaviorSanitizer (with LeakSanitizer enabled by default; set `MCSEED_ASAN_DETECT_LEAKS=0` if running under `ptrace` where LSan cannot attach). Tests cover strict config validation, name registries, deterministic village blacksmith/house layouts, shipwreck and buried treasure pieces, first End gateway outer-island exits, nearest stronghold portal eye masks, stronghold pruning parity against full scans, 26.x biome boundaries, new biomes and distant End terrain, CPU/GPU staged spawn parity, conservative outer-anchor colocation filtering, pipeline mask ordering, gap-free/duplicate-free dynamic sharding, all structure families, pair colocation prefiltering, negative-coordinate Nether projection, parallel search ordering, full-space random permutation, cross-thread/cross-batch consistency, GPU conservativeness and device kernel parity, CLI JSON output, and known seed regression values.
 
 ## Extending Minecraft Versions
 
@@ -411,12 +442,12 @@ Register a release in `VERSIONS` in `native/version.c`. The first entry supplies
 
 For modern villages, add the generated include and register its `McJigsawData` in `mcjigsaw_village_data` in `native/jigsaw.c`. The lookup uses the exact dataset name. For villages up to 1.13, register separate selectors and a generator in `village_provider` in `native/bridge.c`. The generator fills `village_buffer` and returns a piece count. The bridge handles parent scans, matching and reporting.
 
-Regenerate all nine tables together with JDK 17 or newer. Place trusted official client JARs in `VERSION/.artifacts/client.jar` under the source root. For 1.16.5 and 1.18.2 the extractor also runs `server.jar` from the same directory. For 1.16.5 it also reads `server_mappings.txt`.
+Regenerate all 12 village datasets together with JDK 17 or newer. Place trusted official client JARs in `VERSION/.artifacts/client.jar` under the source root. For 1.16.5 and 1.18.2 the extractor also runs `server.jar` from the same directory. For 1.16.5 it also reads `server_mappings.txt`.
 
 ```bash
 python3 tools/extract_jigsaw.py \
   --sources /path/to/sources \
-  --version 26.2 1.21.11 1.21.4 1.21.1 1.20.6 1.20.1 1.19.4 1.18.2 1.16.5 \
+  --version 26.4.1 26.4 26.3 26.2 1.21.11 1.21.4 1.21.1 1.20.6 1.20.1 1.19.4 1.18.2 1.16.5 \
   --output native/generated
 ```
 
