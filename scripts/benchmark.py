@@ -53,6 +53,20 @@ ISOLATED = {
     "1.7.10_biome_near_mushroom": (24, ("--biome-near", "overworld:mushroom_fields:128:64")),
 }
 
+LATEST: dict[str, tuple[int, tuple[str, str]]] = {
+    "26.4.1_cross_dim_spawn_nether_end": (
+        32768,
+        ("--config", "examples/cross_dim_26_4_1_speedrun.json"),
+    ),
+    "26.4.1_ice_caves": (512, ("--biome-near", "overworld:ice_caves:512:-16")),
+    "26.4_ice_caves_abandoned_camp": (1024, ("--config", "examples/ice_caves_camp_26_4.json")),
+    "26.3_dappled_forest_abandoned_camp": (
+        1024,
+        ("--config", "examples/dappled_forest_camp_26_3.json"),
+    ),
+    "26.2_sulfur_caves": (512, ("--biome-near", "overworld:sulfur_caves:512:-16")),
+}
+
 
 def structure(name: str, anchor: str, radius: int) -> dict[str, Any]:
     return {"type": "structure_near", "any_of": [name], "anchor": anchor, "radius": radius}
@@ -101,7 +115,8 @@ SUITES = {
     "core": tuple(SCENARIOS),
     "isolated": tuple(ISOLATED),
     "mixed": tuple(MIXED),
-    "all": (*SCENARIOS, *ISOLATED, *MIXED),
+    "latest": tuple(LATEST),
+    "all": (*SCENARIOS, *ISOLATED, *MIXED, *LATEST),
 }
 STAGES = {
     "candidate prep": "候选准备",
@@ -250,24 +265,25 @@ def parse_stats(stderr: str) -> dict[str, Any]:
 
 def case_options(name: str, args: argparse.Namespace) -> tuple[int, list[str], bool]:
     """返回窗口、筛选参数和是否有可下推的结构放置条件。"""
+    version = name.split("_", 1)[0]
+    options = ["--mc-version", version]
     if name in MIXED:
         config = args.out_dir / "configs" / f"{name}.json"
         config.parent.mkdir(parents=True, exist_ok=True)
-        data = {"version": "26.2", "conditions": MIXED[name]}
+        data = {"version": version, "conditions": MIXED[name]}
         config.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        return MIXED_WINDOW, ["--config", str(config.resolve())], True
-    if name in ISOLATED:
-        attempts, flags = ISOLATED[name]
-        offload = "--structure-near" in flags or "--piece-near" in flags
-        return attempts, ["--mc-version", name.split("_", 1)[0], *flags], offload
+        return MIXED_WINDOW, [*options, "--config", str(config.resolve())], True
+    if case := ISOLATED.get(name) or LATEST.get(name):
+        attempts, flags = case
+        offload = any(flag in flags for flag in ("--structure-near", "--piece-near", "--config"))
+        return attempts, [*options, *flags], offload
     attempts, preset = SCENARIOS[name]
     if preset:
-        return attempts, ["--config", f"examples/{preset}.json"], True
+        return attempts, [*options, "--config", f"examples/{preset}.json"], True
     return (
         attempts,
         [
-            "--mc-version",
-            "26.2",
+            *options,
             "--spawn-biome",
             "plains,forest",
             "--biome-near",
@@ -524,7 +540,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--suite",
         choices=SUITES,
         default="core",
-        help="core 原有基线，isolated 模块微基准，mixed 重排与梯度压测，all 依次运行三组",
+        help="core 原有基线，isolated 模块微基准，mixed 重排与梯度压测，latest 26.x 专项，all 依次运行四组",
     )
     parser.add_argument("--binary", type=Path, help="使用已有二进制，跳过 release 构建")
     parser.add_argument("--offline", action="store_true", help="离线构建")
