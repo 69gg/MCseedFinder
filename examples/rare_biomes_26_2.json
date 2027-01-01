@@ -1,0 +1,36 @@
+{
+  "version": "26.2",
+  "search": {
+    "random": true,
+    "random_seed": 20270101,
+    "max_attempts": 10000,
+    "results": 1,
+    "batch_size": 64
+  },
+  "conditions": [
+    {
+      "type": "biome_near",
+      "dimension": "overworld",
+      "any_of": ["cherry_grove"],
+      "anchor": "spawn",
+      "radius": 1024,
+      "y": 64
+    },
+    {
+      "type": "biome_near",
+      "dimension": "overworld",
+      "any_of": ["pale_garden"],
+      "anchor": "spawn",
+      "radius": 1024,
+      "y": 64
+    },
+    {
+      "type": "biome_near",
+      "dimension": "overworld",
+      "any_of": ["mushroom_fields"],
+      "anchor": "spawn",
+      "radius": 1536,
+      "y": 64
+    }
+  ]
+}
