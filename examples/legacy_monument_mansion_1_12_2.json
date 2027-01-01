@@ -1,0 +1,35 @@
+{
+  "version": "1.12.2",
+  "search": {
+    "random": true,
+    "random_seed": 20270101,
+    "max_attempts": 1000000,
+    "results": 5
+  },
+  "conditions": [
+    {
+      "type": "structure_near",
+      "any_of": ["monument"],
+      "anchor": "spawn",
+      "radius": 1024
+    },
+    {
+      "type": "any",
+      "conditions": [
+        {
+          "type": "structure_near",
+          "any_of": ["mansion"],
+          "anchor": "spawn",
+          "radius": 1536
+        },
+        {
+          "type": "structure_piece_near",
+          "structure": "village",
+          "any_of": ["village/blacksmith"],
+          "anchor": "spawn",
+          "radius": 512
+        }
+      ]
+    }
+  ]
+}

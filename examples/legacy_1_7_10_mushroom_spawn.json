@@ -1,0 +1,26 @@
+{
+  "version": "1.7.10",
+  "search": {
+    "random": true,
+    "random_seed": 20270101,
+    "max_attempts": 10000,
+    "results": 1,
+    "batch_size": 16
+  },
+  "conditions": [
+    {
+      "type": "biome_near",
+      "dimension": "overworld",
+      "any_of": ["mushroom_fields"],
+      "anchor": "spawn",
+      "radius": 512,
+      "y": 64
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["village"],
+      "anchor": "spawn",
+      "radius": 512
+    }
+  ]
+}

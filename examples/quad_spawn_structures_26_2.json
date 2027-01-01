@@ -1,0 +1,36 @@
+{
+  "version": "26.2",
+  "search": {
+    "random": true,
+    "random_seed": 20270101,
+    "max_attempts": 1000000,
+    "results": 5
+  },
+  "conditions": [
+    {
+      "type": "structure_piece_near",
+      "structure": "village",
+      "any_of": ["blacksmith"],
+      "anchor": "spawn",
+      "radius": 512
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["ruined_portal"],
+      "anchor": "spawn",
+      "radius": 256
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["desert_pyramid", "jungle_pyramid"],
+      "anchor": "spawn",
+      "radius": 640
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["pillager_outpost"],
+      "anchor": "spawn",
+      "radius": 640
+    }
+  ]
+}

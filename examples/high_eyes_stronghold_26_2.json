@@ -1,0 +1,18 @@
+{
+  "version": "26.2",
+  "search": {
+    "random": true,
+    "random_seed": 20270101,
+    "max_attempts": 1000000,
+    "results": 1,
+    "batch_size": 256
+  },
+  "conditions": [
+    {
+      "type": "stronghold_eyes",
+      "anchor": "spawn",
+      "min_eyes": 6,
+      "max_eyes": 12
+    }
+  ]
+}

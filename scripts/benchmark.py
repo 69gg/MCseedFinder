@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在相同的随机种子窗口上运行 MCSeed Finder 跨版本基准。"""
+"""在固定随机窗口上串行评测 MCSeed Finder，留存 JSON 和 Markdown 卡点分析。"""
 
 from __future__ import annotations
 
@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BATCH = 4096
 SEED = 20270101
 COUNT = 100_000
+ORDER_TIME_LIMIT = 1.25
+ORDER_ROUNDS = 3
 # 窗口按场景固定，不能根据后端、批大小或实测速度调整。
 SCENARIOS = {
     "26.2_cross_dim_spawn_nether_end": (32768, "cross_dim_26_2_speedrun"),
@@ -31,6 +33,74 @@ SCENARIOS = {
     "1.16.5_speedrun_cross_dim": (32768, "speedrun_1_16_5_fsg"),
     "1.12.2_legacy_blacksmith_fortress_end": (32768, "legacy_1_12_2_blacksmith_end"),
     "1.7.10_legacy_blacksmith_temple_fortress": (98304, "legacy_1_7_10_classic"),
+}
+
+# 直接使用 CLI 的单条件语法。下界双结构需要分别满足两个放置条件。
+ISOLATED = {
+    "26.2_spawn_biome": (4096, ("--spawn-biome", "plains,forest")),
+    "26.2_biome_near_mushroom": (24, ("--biome-near", "overworld:mushroom_fields:1536:64")),
+    "26.2_village": (4096, ("--structure-near", "village:384")),
+    "26.2_village_blacksmith": (512, ("--piece-near", "village:blacksmith:384")),
+    "26.2_stronghold_eyes": (256, ("--stronghold-eyes", "3..12")),
+    "26.2_end_city_gateway": (1024, ("--structure-near", "end_city:512")),
+    "1.16.5_bastion_fortress": (
+        32768,
+        ("--structure-near", "bastion_remnant:128", "--structure-near", "fortress:128"),
+    ),
+    "1.16.5_village_blacksmith": (1024, ("--piece-near", "village:blacksmith:384")),
+    "1.12.2_village_blacksmith": (8192, ("--piece-near", "village:blacksmith:384")),
+    "1.7.10_biome_near_mushroom": (24, ("--biome-near", "overworld:mushroom_fields:128:64")),
+}
+
+
+def structure(name: str, anchor: str, radius: int) -> dict[str, Any]:
+    return {"type": "structure_near", "any_of": [name], "anchor": anchor, "radius": radius}
+
+
+FORTRESS = structure("fortress", "nether_spawn", 192)
+END_CITY = structure("end_city", "end_gateway", 512)
+BLACKSMITH = {
+    "type": "structure_piece_near",
+    "structure": "village",
+    "any_of": ["blacksmith"],
+    "anchor": "spawn",
+    "radius": 384,
+}
+# 与 SearchCosts 的顺序一致。宽半径的折跃门查询需要实算外岛地形。
+ORDER_CONDITIONS = [
+    FORTRESS,
+    structure("trial_chambers", "spawn", 384),
+    END_CITY,
+    BLACKSMITH,
+    {
+        "type": "biome_near",
+        "dimension": "overworld",
+        "any_of": ["plains", "forest"],
+        "anchor": "spawn",
+        "radius": 256,
+        "y": 64,
+    },
+]
+CHEAP_FIRST = "26.2_mixed_cheap_first"
+EXPENSIVE_FIRST = "26.2_mixed_expensive_first"
+MIXED_WINDOW = 4096
+GRADIENT = [
+    structure("bastion_remnant", "nether_spawn", 160),
+    structure("village", "spawn", 384),
+    END_CITY,
+    FORTRESS,
+    BLACKSMITH,
+]
+MIXED = {
+    CHEAP_FIRST: ORDER_CONDITIONS,
+    EXPENSIVE_FIRST: ORDER_CONDITIONS[::-1],
+    **{f"26.2_cross_dim_{n}_conditions": GRADIENT[:n] for n in range(2, len(GRADIENT) + 1)},
+}
+SUITES = {
+    "core": tuple(SCENARIOS),
+    "isolated": tuple(ISOLATED),
+    "mixed": tuple(MIXED),
+    "all": (*SCENARIOS, *ISOLATED, *MIXED),
 }
 STAGES = {
     "candidate prep": "候选准备",
@@ -170,10 +240,38 @@ def parse_stats(stderr: str) -> dict[str, Any]:
     }
 
 
-def run_case(binary: str, args: argparse.Namespace, name: str) -> dict[str, Any]:
+def case_options(name: str, args: argparse.Namespace) -> tuple[int, list[str], bool]:
+    """返回窗口、筛选参数和是否有可下推的结构放置条件。"""
+    if name in MIXED:
+        config = args.out_dir / "configs" / f"{name}.json"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        data = {"version": "26.2", "conditions": MIXED[name]}
+        config.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        return MIXED_WINDOW, ["--config", str(config.resolve())], True
+    if name in ISOLATED:
+        attempts, flags = ISOLATED[name]
+        offload = "--structure-near" in flags or "--piece-near" in flags
+        return attempts, ["--mc-version", name.split("_", 1)[0], *flags], offload
     attempts, preset = SCENARIOS[name]
-    # 纯生物群系没有可下推的结构谓词，显式指定 GPU 会被 CLI 拒绝。
-    accelerator = "auto" if preset is None and args.backend != "cpu" else args.backend
+    if preset:
+        return attempts, ["--config", f"examples/{preset}.json"], True
+    return (
+        attempts,
+        [
+            "--mc-version",
+            "26.2",
+            "--spawn-biome",
+            "plains,forest",
+            "--biome-near",
+            "overworld:mushroom_fields:1536:64",
+        ],
+        False,
+    )
+
+
+def run_case(binary: str, args: argparse.Namespace, name: str) -> dict[str, Any]:
+    attempts, filters, offload = case_options(name, args)
+    accelerator = "auto" if not offload and args.backend != "cpu" else args.backend
     command = [
         binary,
         "--lang",
@@ -197,19 +295,7 @@ def run_case(binary: str, args: argparse.Namespace, name: str) -> dict[str, Any]
     ]
     if args.backend != "cpu":
         command.extend(["--gpu-device", str(args.gpu_device)])
-    if preset:
-        command.extend(["--config", f"examples/{preset}.json"])
-    else:
-        command.extend(
-            [
-                "--mc-version",
-                "26.2",
-                "--spawn-biome",
-                "plains,forest",
-                "--biome-near",
-                "overworld:mushroom_fields:1536:64",
-            ]
-        )
+    command.extend(filters)
     start = time.monotonic()
     proc = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     wall = round(time.monotonic() - start, 3)
@@ -244,7 +330,94 @@ def run_case(binary: str, args: argparse.Namespace, name: str) -> dict[str, Any]
         "exit_code": proc.returncode,
         "stderr": proc.stderr,
         "ordered_seeds_sha256": hashlib.sha256(json.dumps(seeds).encode()).hexdigest(),
+        **({"conditions": MIXED[name]} if name in MIXED else {}),
     }
+
+
+def run_suite(binary: str, args: argparse.Namespace) -> list[dict[str, Any]]:
+    samples: dict[str, list[dict[str, Any]]] = {name: [] for name in SUITES[args.suite]}
+    for name, runs in samples.items():
+        runs.append(run_case(binary, args, name))
+        if name == EXPENSIVE_FIRST:
+            # 首轮已按正、逆序执行。随后交替起跑顺序，减少预热和后台负载的影响。
+            pair = (CHEAP_FIRST, EXPENSIVE_FIRST)
+            for index in range(1, ORDER_ROUNDS):
+                for case in pair[::-1] if index % 2 else pair:
+                    samples[case].append(run_case(binary, args, case))
+
+    results = []
+    for runs in samples.values():
+        if len(runs) == 1:
+            results.append(runs[0])
+        else:
+            # 保留中位耗时对应的整条实测记录，阶段计时、吞吐和 stderr 来自同一次运行。
+            median = sorted(runs, key=lambda row: row["elapsed_s"])[len(runs) // 2]
+            results.append({**median, "trials": runs})
+    return results
+
+
+def baseline_rates(directory: Path) -> dict[tuple[Any, ...], int]:
+    """优先使用输出目录中的基线，缺失时查找仓库归档。"""
+    rates = {}
+    for folder in dict.fromkeys([ROOT / "docs/benchmarks", directory.resolve()]):
+        # 同时存在 all 和单独套件的基线时，单独套件优先，保留原 core 的比较口径。
+        for file in sorted(
+            folder.glob("baseline_*.json"), key=lambda p: not p.stem.endswith("_all")
+        ):
+            report = json.loads(file.read_text(encoding="utf-8"))
+            if not isinstance(report, dict) or report.get("suite") != "mcseed-finder":
+                continue
+            if report["tag"] == "baseline":
+                for row in report["results"]:
+                    rates[comparison_key(report, row)] = row["seeds_per_second"]
+    return rates
+
+
+def comparison_key(report: dict[str, Any], row: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        report["backend"],
+        report["threads"],
+        report["batch_size"],
+        report["random_seed"],
+        report["count"],
+        row["name"],
+        row["actual_backend"],
+        row["checked"],
+    )
+
+
+def analyze(report: dict[str, Any], rates: dict[tuple[Any, ...], int]) -> dict[str, Any]:
+    rows = {row["name"]: row for row in report["results"]}
+    bottlenecks = {}
+    for name, row in rows.items():
+        timings = sorted(row["timings_s"].items(), key=lambda item: -item[1])
+        rate = rates.get(comparison_key(report, row))
+        bottlenecks[name] = {
+            "top_stages": [
+                {"stage": stage, "seconds": seconds} for stage, seconds in timings[:2] if seconds
+            ],
+            "retention_percent": row["gpu_retention"].get("prefilter", {}).get("percent"),
+            "speedup": row["seeds_per_second"] / rate if rate else None,
+        }
+
+    comparison = None
+    if CHEAP_FIRST in rows and EXPENSIVE_FIRST in rows:
+        cheap, expensive = rows[CHEAP_FIRST], rows[EXPENSIVE_FIRST]
+        forward, reverse = cheap["elapsed_s"], expensive["elapsed_s"]
+        faster, slower = sorted((forward, reverse))
+        comparison = {
+            "seeds_match": all(
+                cheap[key] == trial[key]
+                for row in (cheap, expensive)
+                for trial in row.get("trials", [row])
+                for key in ("checked", "found", "ordered_seeds_sha256")
+            ),
+            "rounds": len(cheap.get("trials", [cheap])),
+            "cheap_over_expensive": forward / reverse if faster else None,
+            "time_limit": ORDER_TIME_LIMIT,
+            "times_close": slower <= ORDER_TIME_LIMIT * faster if faster else None,
+        }
+    return {"bottlenecks": bottlenecks, "order_comparison": comparison}
 
 
 def write_summary(directory: Path) -> None:
@@ -258,48 +431,86 @@ def write_summary(directory: Path) -> None:
         "",
         marker,
         "",
-        "## 各轮实测",
+        "## 各轮实测与卡点归因",
         "",
         "吞吐与耗时取自程序的搜索摘要。保留率为最终预筛保留数占总检查数的比例。"
-        "最后一列列出累计耗时最长的两项，单位为秒。",
+        "列出耗时最长的两个非零阶段，CPU 后端仅报告总耗时。",
+        "加速比按当前吞吐除以相同后端、线程数、批大小和种子窗口的 baseline 吞吐计算。"
+        "缺少可比数据时显示 —。",
         "",
     ]
+    rates = baseline_rates(directory)
     for file in sorted(directory.glob("*.json")):
         report = json.loads(file.read_text(encoding="utf-8"))
         if not isinstance(report, dict) or report.get("suite") != "mcseed-finder":
             continue
+        analysis = report.get("analysis") or analyze(report, rates)
         lines.extend(
             [
                 f"### [{file.stem}]({file.name})",
                 "",
                 f"{report['threads']} 线程，批大小 {report['batch_size']}，随机种子 {report['random_seed']}。",
                 "",
-                "| 场景 | 实际后端 | 检查 | 命中 | 秒 | seeds/s | 保留率 | 主要耗时（秒） |",
-                "| --- | --- | ---: | ---: | ---: | ---: | ---: | --- |",
+                "| 场景 | 实际后端 | 检查 | 命中 | 秒 | seeds/s | 保留率 | 基线加速比 | 主要耗时（秒） |",
+                "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |",
             ]
         )
         for row in report["results"]:
-            top = sorted(row["timings_s"].items(), key=lambda item: -item[1])[:2]
-            stages = "、".join(f"{STAGES.get(k, k)} {v:.3f}" for k, v in top if v) or "—"
-            final = row["gpu_retention"].get("prefilter")
-            rate = f"{final['percent']:.3f}%" if final else "—"
+            info = analysis["bottlenecks"][row["name"]]
+            stages = (
+                "、".join(
+                    f"{STAGES.get(item['stage'], item['stage'])} {item['seconds']:.3f}"
+                    for item in info["top_stages"]
+                )
+                or "—"
+            )
+            percent = info["retention_percent"]
+            rate = f"{percent:.3f}%" if percent is not None else "—"
+            speedup = f"{info['speedup']:.2f}×" if info["speedup"] is not None else "—"
             backend = row["actual_backend"]
             if backend != report["backend"]:
                 backend += "（回退）"
             lines.append(
                 f"| {row['name']} | {backend} | {row['checked']} | {row['found']} | "
-                f"{row['elapsed_s']:.3f} | {row['seeds_per_second']} | {rate} | {stages} |"
+                f"{row['elapsed_s']:.3f} | {row['seeds_per_second']} | {rate} | {speedup} | {stages} |"
             )
         lines.append("")
+        if order := analysis["order_comparison"]:
+            ratio = order["cheap_over_expensive"]
+            ratio_text = f"{ratio:.3f}×" if ratio is not None else "—"
+            timing = {True: "接近", False: "超出范围", None: "计时精度不足"}[order["times_close"]]
+            parity = "一致" if order["seeds_match"] else "不一致"
+            lines.extend(
+                [
+                    f"| 混合条件重排（{order.get('rounds', 1)} 轮中位数） | 正序 / 逆序耗时 | 有序种子摘要 | 耗时判定 |",
+                    "| --- | ---: | --- | --- |",
+                    f"| 低成本优先 / 高成本优先 | {ratio_text} | {parity} | {timing}"
+                    f"（较慢一组耗时上限为较快一组的 {order['time_limit']:.2f} 倍） |",
+                    "",
+                ]
+            )
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
-def main() -> None:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter
+        description=__doc__,
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+        epilog=(
+            "使用 --out-dir 指定新目录并配合 --tag baseline 建立基线。优先读取输出目录，再查找仓库基线。"
+            "混合场景的 JSON 配置保存在输出目录的 configs/ 下。"
+            f"正反序交替运行 {ORDER_ROUNDS} 轮，比较中位耗时。任一轮种子摘要不一致时，"
+            f"程序保存报告后返回失败。耗时相差超过 {ORDER_TIME_LIMIT - 1:.0%} 时提示复测。"
+        ),
     )
     parser.add_argument(
         "--backend", choices=("cpu", "rocm", "cuda"), default="cpu", help="目标后端"
+    )
+    parser.add_argument(
+        "--suite",
+        choices=SUITES,
+        default="core",
+        help="core 原有基线，isolated 模块微基准，mixed 重排与梯度压测，all 依次运行三组",
     )
     parser.add_argument("--binary", type=Path, help="使用已有二进制，跳过 release 构建")
     parser.add_argument("--offline", action="store_true", help="离线构建")
@@ -310,17 +521,25 @@ def main() -> None:
     )
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH, help="每批种子数")
     parser.add_argument("--gpu-device", type=int, default=0, help="GPU 设备索引，CPU 忽略")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.threads <= 0 or args.batch_size <= 0 or args.gpu_device < 0:
         parser.error("线程数、批大小须为正，设备索引须非负")
     if not re.fullmatch(r"[\w.-]+", args.tag):
         parser.error("标签只能包含字母、数字、下划线、点和短横线")
+    return args
+
+
+def main() -> None:
+    args = parse_args()
     suffix = "" if args.batch_size == DEFAULT_BATCH else f"_{args.batch_size}"
+    if args.suite != "core":
+        suffix += f"_{args.suite}"
     out = args.out_dir / f"{args.tag}_{args.backend}{suffix}.json"
     args.out_dir.mkdir(parents=True, exist_ok=True)
     binary, build_info = build(args)
     report = {
         "suite": "mcseed-finder",
+        "scenario_suite": args.suite,
         "tag": args.tag,
         "backend": args.backend,
         "threads": args.threads,
@@ -333,11 +552,17 @@ def main() -> None:
         "build": build_info,
         "hardware": hardware(),
         "started_utc": datetime.now(timezone.utc).isoformat(),
-        "results": [run_case(binary, args, name) for name in SCENARIOS],
+        "results": run_suite(binary, args),
     }
+    report["analysis"] = analyze(report, baseline_rates(args.out_dir))
     out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     write_summary(args.out_dir)
     print(out)
+    if order := report["analysis"]["order_comparison"]:
+        if not order["seeds_match"]:
+            sys.exit("混合条件正反序命中种子不一致，详情见报告")
+        if order["times_close"] is False:
+            print("混合条件正反序耗时差异超过阈值，建议复测", file=sys.stderr)
 
 
 if __name__ == "__main__":

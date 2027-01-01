@@ -1,0 +1,30 @@
+{
+  "version": "26.2",
+  "search": {
+    "random": true,
+    "random_seed": 20270101,
+    "max_attempts": 1000000,
+    "results": 5
+  },
+  "conditions": [
+    {
+      "type": "structure_piece_near",
+      "structure": "shipwreck",
+      "any_of": ["full"],
+      "anchor": "spawn",
+      "radius": 384
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["buried_treasure"],
+      "anchor": "spawn",
+      "radius": 384
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["ocean_ruin"],
+      "anchor": "spawn",
+      "radius": 384
+    }
+  ]
+}

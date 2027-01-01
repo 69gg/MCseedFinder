@@ -1,0 +1,19 @@
+{
+  "version": "26.2",
+  "search": {
+    "random": true,
+    "random_seed": 20270101,
+    "max_attempts": 1000000,
+    "results": 5
+  },
+  "conditions": [
+    {
+      "type": "structure_piece_near",
+      "structure": "end_city",
+      "any_of": ["ship"],
+      "anchor": "end_gateway",
+      "radius": 768,
+      "min_count": 2
+    }
+  ]
+}
