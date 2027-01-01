@@ -43,9 +43,7 @@ typedef struct McJigsawPieceState {
     uint16_t piece;
     uint16_t space;
     uint8_t depth;
-    uint8_t active;
     int32_t priority;
-    uint32_t sequence;
 } McJigsawPieceState;
 
 typedef struct McJigsawConnector {
@@ -62,6 +60,8 @@ typedef struct McJigsawConnector {
 
 struct McJigsawWorkspace {
     const McJigsawData *data;
+    int fastutil_pool_shuffle;
+    int use_priorities;
     uint64_t random;
     McJigsawHeightFunction height_function;
     void *height_context;
@@ -73,12 +73,21 @@ struct McJigsawWorkspace {
     size_t occupation_count;
     McJigsawPieceState states[MCJIGSAW_PIECE_CAPACITY];
     size_t state_count;
-    uint32_t next_sequence;
+    size_t next_state;
 };
 
 typedef struct McJigsawWorkspace McJigsawEnvironment;
 
+/* The extractor emits shared arrays once, in descending release order. */
 #include "generated/village_26_2.inc"
+#include "generated/village_1_21_11.inc"
+#include "generated/village_1_21_4.inc"
+#include "generated/village_1_21_1.inc"
+#include "generated/village_1_20_6.inc"
+#include "generated/village_1_20_1.inc"
+#include "generated/village_1_19_4.inc"
+#include "generated/village_1_18_2.inc"
+#include "generated/village_1_16_5.inc"
 
 static int32_t add_i32(int32_t left, int32_t right, int *ok)
 {
@@ -286,6 +295,8 @@ static int shuffled_connectors(
     for (index = 0; index < *count; index++)
         indices[index] = (uint16_t)index;
     shuffle_u16(indices, *count, &environment->random);
+    if (!environment->use_priorities)
+        return 1;
 
     /* Java performs a stable, descending sort after the random shuffle. */
     for (index = 1; index < *count; index++) {
@@ -325,7 +336,9 @@ static int transformed_connector(
     local = rotate_vector((McJigsawVector){source->x, source->y, source->z}, rotation);
     result->position = vector_add(base, local, &ok);
     result->front = rotate_direction(source->front, rotation);
-    result->top = rotate_direction(source->top, rotation);
+    /* FeaturePoolElement creates a fixed DOWN_SOUTH connector. */
+    result->top = element->kind == MCJIGSAW_ELEMENT_FEATURE
+        ? source->top : rotate_direction(source->top, rotation);
     result->joint = source->joint;
     result->pool = source->pool;
     result->placement_priority = source->placement_priority;
@@ -362,6 +375,10 @@ static int append_pool_templates(
             templates[(*count)++] = entry->element;
     }
     shuffle_u16(templates + start, *count - start, &environment->random);
+    /* Fastutil ObjectArrays.shuffle also swaps the final item with itself.
+     * Only pool arrays used it, never the connector or rotation lists. */
+    if (environment->fastutil_pool_shuffle && *count > start)
+        nextInt(&environment->random, 1);
     return 1;
 }
 
@@ -453,37 +470,17 @@ static int enqueue_state(
     int32_t priority
 )
 {
-    McJigsawPieceState *state;
+    size_t index;
     if (environment->state_count >= MCJIGSAW_PIECE_CAPACITY)
         return 0;
-    state = &environment->states[environment->state_count++];
-    state->piece = piece;
-    state->space = space;
-    state->depth = depth;
-    state->active = 1;
-    state->priority = priority;
-    state->sequence = environment->next_sequence++;
-    return 1;
-}
-
-static int pop_state(McJigsawEnvironment *environment, McJigsawPieceState *result)
-{
-    size_t index;
-    size_t best = SIZE_MAX;
-    for (index = 0; index < environment->state_count; index++) {
-        const McJigsawPieceState *candidate = &environment->states[index];
-        if (!candidate->active)
-            continue;
-        if (best == SIZE_MAX ||
-            candidate->priority > environment->states[best].priority ||
-            (candidate->priority == environment->states[best].priority &&
-             candidate->sequence < environment->states[best].sequence))
-            best = index;
+    /* ArrayDeque is FIFO. SequencedPriorityIterator preserves FIFO for ties. */
+    index = environment->state_count++;
+    while (environment->use_priorities && index > environment->next_state &&
+           environment->states[index - 1].priority < priority) {
+        environment->states[index] = environment->states[index - 1];
+        index--;
     }
-    if (best == SIZE_MAX)
-        return 0;
-    *result = environment->states[best];
-    environment->states[best].active = 0;
+    environment->states[index] = (McJigsawPieceState){piece, space, depth, priority};
     return 1;
 }
 
@@ -759,6 +756,14 @@ const McJigsawData *mcjigsaw_village_data(const char *version)
 {
     static const McJigsawData *const datasets[] = {
         &MCJIGSAW_VILLAGE_DATA_26_2,
+        &MCJIGSAW_VILLAGE_DATA_1_21_11,
+        &MCJIGSAW_VILLAGE_DATA_1_21_4,
+        &MCJIGSAW_VILLAGE_DATA_1_21_1,
+        &MCJIGSAW_VILLAGE_DATA_1_20_6,
+        &MCJIGSAW_VILLAGE_DATA_1_20_1,
+        &MCJIGSAW_VILLAGE_DATA_1_19_4,
+        &MCJIGSAW_VILLAGE_DATA_1_18_2,
+        &MCJIGSAW_VILLAGE_DATA_1_16_5,
     };
     if (!version)
         return NULL;
@@ -805,7 +810,6 @@ int32_t mcjigsaw_generate(
     int32_t bottom_y;
     int32_t move_y;
     int ok = 1;
-    McJigsawPieceState state;
     size_t index;
 
     if (!environment || !data || !height_function || !pieces || capacity == 0 ||
@@ -818,8 +822,13 @@ int32_t mcjigsaw_generate(
         capacity = MCJIGSAW_PIECE_CAPACITY;
     memset(environment, 0, sizeof(*environment));
     environment->data = data;
+    environment->fastutil_pool_shuffle = version->mc <= MC_1_18_2;
+    /* 1.20.1 and 1.20.6 share a Cubiomes ID. Only the latter has priorities. */
+    environment->use_priorities = version->mc >= MC_1_20_6 && strcmp(version->name, "1.20.1") != 0;
     environment->height_function = height_function;
     environment->height_context = height_context;
+    /* WorldgenRandom extends java.util.Random in 1.16.5. Later releases wrap
+     * LegacyRandomSource. Both use the same 48-bit LCG and setLargeFeatureSeed. */
     environment->random = chunkGenerateRnd(world_seed, start_x >> 4, start_z >> 4);
 
     center_rotation = (uint8_t)nextInt(&environment->random, 4);
@@ -834,6 +843,8 @@ int32_t mcjigsaw_generate(
     if (center_element->kind == MCJIGSAW_ELEMENT_EMPTY) {
         return 0;
     }
+    /* VillageFeature and the data-driven villages all project absolute Y=0
+     * onto WORLD_SURFACE_WG with the center's ground level delta of one. */
     center_position = (McJigsawVector){start_x, 0, start_z};
     center_box = element_box(center_element, center_position, center_rotation, &ok);
     center_x = (center_box.max_x + center_box.min_x) / 2;
@@ -862,17 +873,21 @@ int32_t mcjigsaw_generate(
     global_region.min_z = center_z - MCJIGSAW_MAX_HORIZONTAL_DISTANCE;
     global_region.max_z = center_z + MCJIGSAW_MAX_HORIZONTAL_DISTANCE;
     global_region.min_y = bottom_y - MCJIGSAW_MAX_VERTICAL_DISTANCE;
-    if (global_region.min_y < version->y_min)
-        global_region.min_y = version->y_min;
     global_region.max_y = bottom_y + MCJIGSAW_MAX_VERTICAL_DISTANCE;
-    if (global_region.max_y > version->y_max)
-        global_region.max_y = version->y_max;
+    /* DimensionPadding limits the free space even with zero village padding. */
+    if (version->mc >= MC_1_21_1) {
+        if (global_region.min_y < version->y_min)
+            global_region.min_y = version->y_min;
+        if (global_region.max_y > version->y_max)
+            global_region.max_y = version->y_max;
+    }
     if (!new_space(environment, global_region, &global_space) ||
         !occupy_space(environment, global_space, center_box) ||
         !try_placing_children(environment, 0, global_space, 0)) {
         return -4;
     }
-    while (pop_state(environment, &state)) {
+    while (environment->next_state < environment->state_count) {
+        McJigsawPieceState state = environment->states[environment->next_state++];
         if (!try_placing_children(
                 environment,
                 state.piece,

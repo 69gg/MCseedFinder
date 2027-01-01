@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
-"""Extract compact, build-time-independent village Jigsaw metadata from a client JAR.
+r"""Extract village Jigsaw metadata offline. Only run this on trusted official JARs.
 
-The generated C include contains only pool weights, template dimensions and Jigsaw
-connectors. It intentionally does not contain Minecraft blocks, entities or templates.
-The application builds from the checked-in generated include and never invokes this
-tool automatically.
+To regenerate the checked-in tables with a JDK (17 or newer):
+  python3 tools/extract_jigsaw.py --sources /path/to/sources --output native/generated \
+      --version 26.2 1.21.11 1.21.4 1.21.1 1.20.6 1.20.1 1.19.4 1.18.2 1.16.5
+
+Each VERSION/.artifacts directory supplies client.jar. For 1.18.2 and 1.16.5
+the extractor also executes server.jar in a temporary directory. The latter
+needs server_mappings.txt. Only metadata is emitted. Builds never run this tool.
+Include the generated files in descending version order. Older releases can
+reference arrays defined by newer ones. Use --jar for a standalone include.
 """
 
 from __future__ import annotations
@@ -15,6 +20,8 @@ import hashlib
 import json
 import re
 import struct
+import subprocess
+import tempfile
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -231,11 +238,15 @@ def orientation_parts(value: str, context: str) -> tuple[str, str]:
 
 
 def read_template(archive: zipfile.ZipFile, location: str, projection: str) -> Element:
-    path = f"data/minecraft/structure/{location}.nbt"
-    try:
-        compressed = archive.read(path)
-    except KeyError as error:
-        raise ExtractionError(f"missing structure template {path}") from error
+    for directory in ("structure", "structures"):
+        path = f"data/minecraft/{directory}/{location}.nbt"
+        try:
+            compressed = archive.read(path)
+            break
+        except KeyError:
+            continue
+    else:
+        raise ExtractionError(f"missing structure template {location}")
     try:
         raw = gzip.decompress(compressed)
     except gzip.BadGzipFile as error:
@@ -304,6 +315,8 @@ def read_template(archive: zipfile.ZipFile, location: str, projection: str) -> E
                 selection_priority=require_int(nbt.get("selection_priority", 0), f"{path}.selection_priority"),
             )
         )
+    # StructureTemplate.buildInfoList orders block entities before the RNG shuffle.
+    connectors.sort(key=lambda c: (c.y, c.x, c.z))
     return Element(location, size_x, size_y, size_z, projection, "template", tuple(connectors))
 
 
@@ -325,11 +338,26 @@ def feature_element(feature: str, projection: str) -> Element:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--jar", required=True, type=Path, help="Minecraft client JAR")
-    parser.add_argument("--version", required=True, help="Minecraft version label, for example 26.2")
-    parser.add_argument("--output", required=True, type=Path, help="generated C include path")
-    return parser.parse_args()
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--jar", type=Path, help="extract one standalone include from this client JAR")
+    source.add_argument("--sources", type=Path, help="root containing VERSION/.artifacts directories")
+    parser.add_argument("--server-jar", type=Path, help="trusted server JAR for --jar on pre-JSON releases")
+    parser.add_argument("--server-mappings", type=Path, help="official 1.16.5 server mappings for --jar")
+    parser.add_argument("--version", required=True, nargs="+", help="release names")
+    parser.add_argument("--output", required=True, type=Path, help="include path for --jar, directory for --sources")
+    args = parser.parse_args()
+    if args.jar and len(args.version) != 1:
+        parser.error("--jar accepts exactly one version")
+    if args.sources and (args.server_jar or args.server_mappings):
+        parser.error("--sources already selects the matching server artifacts")
+    if args.sources:
+        if len(set(args.version)) != len(args.version) or any(
+            not re.fullmatch(r"\d+(?:\.\d+)+", v) for v in args.version
+        ):
+            parser.error("expected distinct numeric release names")
+        args.version.sort(key=lambda v: tuple(map(int, v.split("."))), reverse=True)
+    return args
 
 
 def c_string(value: str) -> str:
@@ -343,12 +371,85 @@ def symbol_suffix(version: str) -> str:
     return result.upper()
 
 
-def load_data(jar: Path) -> tuple[list[Element], list[Pool]]:
+def check_version(archive: zipfile.ZipFile, version: str) -> None:
+    actual = json.loads(archive.read("version.json"))["id"]
+    if actual != version:
+        raise ExtractionError(f"{archive.filename}: expected {version}, found {actual}")
+
+
+def registry_dumper(mappings: Path) -> str:
+    """1.16.5's --reports omits pools. Use the game's own registry-aware JSON codec."""
+    text = mappings.read_text(encoding="utf-8")
+
+    def mapped(owner: str, member: str) -> str:
+        cls = re.search(rf"^net\.minecraft\.[\w.]+\.{owner} -> (\w+):\n((?:    .+\n)*)", text, re.M)
+        if cls:
+            match = re.search(rf" {member}(?:\([^)]*\))? -> (\w+)$", cls[2], re.M)
+            if match:
+                return f"{cls[1]}.{match[1]}"
+        raise ExtractionError(f"missing mapping for {owner}.{member}")
+
+    lookup = mapped("RegistryAccess", "registryOrThrow").split(".")[1]
+    return f"""
+import com.mojang.serialization.JsonOps;
+import java.io.PrintWriter;
+
+class DumpPools {{
+    public static void main(String[] args) throws Exception {{
+        {mapped("Bootstrap", "bootStrap")}();
+        var registries = {mapped("RegistryAccess", "builtin")}();
+        var ops = {mapped("RegistryWriteOps", "create")}(JsonOps.INSTANCE, registries);
+        var pools = registries.{lookup}({mapped("Registry", "TEMPLATE_POOL_REGISTRY")});
+        try (var out = new PrintWriter("pools.jsonl")) {{
+            for (var pool : pools) {{
+                var result = {mapped("StructureTemplatePool", "DIRECT_CODEC")}.encodeStart(ops, pool);
+                out.println(result.result().orElseThrow());
+            }}
+        }}
+    }}
+}}
+"""
+
+
+def server_pools(version: str, server: Path, mappings: Path | None) -> list[tuple[str, dict[str, Any]]]:
+    with zipfile.ZipFile(server) as archive:
+        check_version(archive, version)
+    with tempfile.TemporaryDirectory() as directory:
+        work = Path(directory)
+        if version == "1.16.5" and mappings:
+            source = work / "DumpPools.java"
+            source.write_text(registry_dumper(mappings), encoding="utf-8")
+            command = ["java", "-cp", str(server.resolve()), source.name]
+        elif version == "1.18.2":
+            command = ["java", "-DbundlerMainClass=net.minecraft.data.Main", "-jar", str(server.resolve()), "--reports"]
+        else:
+            raise ExtractionError(f"cannot extract {version} registry (1.16.5 requires server mappings)")
+        result = subprocess.run(command, cwd=work, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if result.returncode:
+            raise ExtractionError(f"{version} registry dump failed:\n{result.stdout[-2000:]}")
+        if version == "1.16.5":
+            documents = (work / "pools.jsonl").read_text(encoding="utf-8").splitlines()
+        else:
+            root = work / "generated/reports/worldgen/minecraft/worldgen/template_pool/village"
+            documents = [file.read_text(encoding="utf-8") for file in root.rglob("*.json")]
+        pools: list[tuple[str, dict[str, Any]]] = []
+        for document in documents:
+            pool = require_dict(json.loads(document), "template pool")
+            name = normalize_resource(require_str(pool.get("name"), "pool name"))
+            if name.startswith("village/"):
+                pools.append((name, pool))
+        return sorted(pools, key=lambda item: item[0])
+
+
+def load_data(
+    jar: Path, version: str, server: Path | None = None, mappings: Path | None = None
+) -> tuple[list[Element], list[Pool]]:
     elements: list[Element] = [Element("empty", 0, 0, 0, "rigid", "empty", ())]
     element_ids: dict[tuple[str, str, str], int] = {("empty", "empty", "rigid"): 0}
     raw_pools: list[tuple[str, dict[str, Any]]] = []
 
     with zipfile.ZipFile(jar) as archive:
+        check_version(archive, version)
         prefix = "data/minecraft/worldgen/template_pool/village/"
         for member in sorted(archive.namelist()):
             if not member.startswith(prefix) or not member.endswith(".json"):
@@ -359,6 +460,11 @@ def load_data(jar: Path) -> tuple[list[Element], list[Pool]]:
             except (UnicodeDecodeError, json.JSONDecodeError) as error:
                 raise ExtractionError(f"invalid template pool JSON {member}: {error}") from error
             raw_pools.append((pool_name, require_dict(document, member)))
+
+        if not raw_pools:
+            if not server:
+                raise ExtractionError(f"{version} needs --server-jar to export its template pools")
+            raw_pools = server_pools(version, server, mappings)
 
         pools: list[Pool] = []
         for pool_name, document in raw_pools:
@@ -462,8 +568,7 @@ def validate_generated_ranges(elements: list[Element], pools: list[Pool]) -> Non
         entry_offset += len(pool.entries)
 
 
-def render(version: str, jar: Path, elements: list[Element], pools: list[Pool]) -> str:
-    suffix = symbol_suffix(version)
+def table_rows(elements: list[Element], pools: list[Pool]) -> tuple[dict[str, list[str]], str]:
     pool_ids = {pool.name: index for index, pool in enumerate(pools)}
     connector_rows: list[str] = []
     element_rows: list[str] = []
@@ -507,63 +612,91 @@ def render(version: str, jar: Path, elements: list[Element], pools: list[Pool]) 
         )
         entry_offset += len(pool.entries)
 
-    digest = hashlib.sha256(jar.read_bytes()).hexdigest()
+    tables = {
+        "CONNECTORS": connector_rows,
+        "ELEMENTS": element_rows,
+        "POOL_ENTRIES": entry_rows,
+        "POOLS": pool_rows,
+    }
     start_pool_ids = ", ".join(str(pool_ids[name]) for _, name in START_POOLS)
+    return tables, start_pool_ids
+
+
+TABLE_TYPES: Final[dict[str, str]] = {
+    "CONNECTORS": "McJigsawConnectorData",
+    "ELEMENTS": "McJigsawElementData",
+    "POOL_ENTRIES": "McJigsawPoolEntryData",
+    "POOLS": "McJigsawPoolData",
+}
+
+
+def render(
+    version: str, inputs: dict[str, Path], elements: list[Element], pools: list[Pool],
+    shared: dict[tuple[str, tuple[str, ...]], str],
+) -> str:
+    """Share identical arrays, keeping each release's own name and start pool IDs."""
+    suffix = symbol_suffix(version)
     lines = [
         "/* Generated by tools/extract_jigsaw.py; do not edit manually.",
         f" * Minecraft version: {version}",
-        f" * Source JAR SHA-256: {digest}",
+    ]
+    for source, path in inputs.items():
+        lines.append(f" * {source} SHA-256: {hashlib.sha256(path.read_bytes()).hexdigest()}")
+    lines.extend([
         " * Contains only pool weights, dimensions and Jigsaw connector metadata.",
         " */",
         "",
-        f"static const McJigsawConnectorData MCJIGSAW_CONNECTORS_{suffix}[] = {{",
-        *connector_rows,
-        "};",
-        "",
-        f"static const McJigsawElementData MCJIGSAW_ELEMENTS_{suffix}[] = {{",
-        *element_rows,
-        "};",
-        "",
-        f"static const McJigsawPoolEntryData MCJIGSAW_POOL_ENTRIES_{suffix}[] = {{",
-        *entry_rows,
-        "};",
-        "",
-        f"static const McJigsawPoolData MCJIGSAW_POOLS_{suffix}[] = {{",
-        *pool_rows,
-        "};",
-        "",
+    ])
+    tables, start_pool_ids = table_rows(elements, pools)
+    fields = [f"    {c_string(version)},"]
+    for kind, rows in tables.items():
+        key = (kind, tuple(rows))
+        if key not in shared:
+            shared[key] = f"MCJIGSAW_{kind}_{suffix}"
+            lines.extend([f"static const {TABLE_TYPES[kind]} {shared[key]}[] = {{", *rows, "};", ""])
+        symbol = shared[key]
+        fields.extend([f"    {symbol},", f"    sizeof({symbol}) / sizeof({symbol}[0]),"])
+    lines.extend([
         f"const McJigsawData MCJIGSAW_VILLAGE_DATA_{suffix} = {{",
-        f"    {c_string(version)},",
-        f"    MCJIGSAW_CONNECTORS_{suffix},",
-        f"    sizeof(MCJIGSAW_CONNECTORS_{suffix}) / sizeof(MCJIGSAW_CONNECTORS_{suffix}[0]),",
-        f"    MCJIGSAW_ELEMENTS_{suffix},",
-        f"    sizeof(MCJIGSAW_ELEMENTS_{suffix}) / sizeof(MCJIGSAW_ELEMENTS_{suffix}[0]),",
-        f"    MCJIGSAW_POOL_ENTRIES_{suffix},",
-        f"    sizeof(MCJIGSAW_POOL_ENTRIES_{suffix}) / sizeof(MCJIGSAW_POOL_ENTRIES_{suffix}[0]),",
-        f"    MCJIGSAW_POOLS_{suffix},",
-        f"    sizeof(MCJIGSAW_POOLS_{suffix}) / sizeof(MCJIGSAW_POOLS_{suffix}[0]),",
+        *fields,
         f"    {{{start_pool_ids}}},",
         "};",
         "",
-    ]
+    ])
     return "\n".join(lines)
 
 
 def main() -> int:
-    arguments = parse_args()
-    jar: Path = arguments.jar
-    output: Path = arguments.output
-    version: str = arguments.version
-    if not jar.is_file():
-        raise ExtractionError(f"client JAR does not exist: {jar}")
-    elements, pools = load_data(jar)
-    generated = render(version, jar, elements, pools)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(generated, encoding="utf-8")
-    print(
-        f"wrote {output}: {len(elements)} elements, "
-        f"{sum(len(element.connectors) for element in elements)} connectors, {len(pools)} pools"
-    )
+    args = parse_args()
+    shared: dict[tuple[str, tuple[str, ...]], str] = {}
+    outputs: dict[Path, str] = {}
+    for version in args.version:
+        jar: Path = args.jar if args.jar else args.sources / version / ".artifacts/client.jar"
+        server: Path | None = args.server_jar
+        mappings: Path | None = args.server_mappings
+        inputs = {"Source JAR": jar}
+        if version in {"1.16.5", "1.18.2"}:
+            if args.sources:
+                server = jar.with_name("server.jar")
+                if version == "1.16.5":
+                    mappings = jar.with_name("server_mappings.txt")
+            if server:
+                inputs["Server JAR"] = server
+            if mappings:
+                inputs["Server mappings"] = mappings
+        elements, pools = load_data(jar, version, server, mappings)
+        output: Path = args.output
+        if args.sources:
+            output /= f"village_{symbol_suffix(version)}.inc"
+        outputs[output] = render(version, inputs, elements, pools, shared)
+        print(
+            f"{version}: {len(elements)} elements, "
+            f"{sum(len(e.connectors) for e in elements)} connectors, "
+            f"{len(pools)} pools, {sum(len(p.entries) for p in pools)} entries"
+        )
+    for output, generated in outputs.items():
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(generated, encoding="utf-8")
     return 0
 
 

@@ -121,7 +121,9 @@ typedef struct McJigsawPiece {
 typedef int32_t (*McJigsawHeightFunction)(void *context, int32_t x, int32_t z);
 typedef struct McJigsawWorkspace McJigsawWorkspace;
 
-/** Look up an exact public release name. Missing datasets never fall back. */
+/** Look up an exact public release name. Equal tables share immutable storage,
+ * but the release name is retained even when two releases share a Cubiomes ID.
+ * Missing datasets never fall back. */
 const McJigsawData *mcjigsaw_village_data(const char *version);
 
 /** Allocate reusable, thread-confined scratch storage for Jigsaw generation. */
@@ -129,9 +131,11 @@ McJigsawWorkspace *mcjigsaw_workspace_create(void);
 void mcjigsaw_workspace_destroy(McJigsawWorkspace *workspace);
 
 /**
- * The dataset version selects the registered Overworld Y bounds.
- * Generate a village's Jigsaw pieces using the same legacy RNG and queue order
- * as Java Edition. The callback must return WORLD_SURFACE_WG's first free Y.
+ * Generate a village at the start chunk's minimum X/Z. All registered villages
+ * use depth 6, expansion, absolute start Y=0 and an 80-block placement radius.
+ * The release selects pool shuffling, priority handling and (from 1.21) clipping
+ * to the registered Overworld Y bounds. The callback supplies WORLD_SURFACE_WG's
+ * first free Y. Its accuracy affects both elevations and collision decisions.
  *
  * Returns a piece count, or a negative error code. A return value equal to
  * capacity is valid; internal overflow is reported as -4 instead of truncating.
