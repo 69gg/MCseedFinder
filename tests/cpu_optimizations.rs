@@ -50,6 +50,13 @@ unsafe extern "C" {
     fn mcseed_context_destroy(ctx: Raw);
     fn mcseed_context_set_seed(ctx: Raw, seed: u64);
     fn mcseed_spawn(ctx: Raw, hit: *mut Hit, biome: *mut i32) -> i32;
+    fn mcseed_spawn_reference(ctx: Raw, hit: *mut Hit, biome: *mut i32) -> i32;
+    fn mcseed_estimated_spawn(ctx: Raw, hit: *mut Hit) -> i32;
+    fn mcseed_estimated_spawn_reference(ctx: Raw, hit: *mut Hit) -> i32;
+    fn mcseed_first_end_gateway_exit(ctx: Raw, hit: *mut Hit) -> i32;
+    fn mcseed_gateway_reference(ctx: Raw, hit: *mut Hit) -> i32;
+    fn mcseed_end_city_reference(ctx: Raw, rx: i32, rz: i32, hit: *mut Hit) -> i32;
+    fn mcseed_stronghold_locates(ctx: Raw) -> i32;
     fn mcseed_structure_id_from_name(version: i32, name: *const c_char) -> i32;
     fn mcseed_biome_id_from_name(version: i32, name: *const c_char) -> i32;
     fn mcseed_find_biomes(
@@ -527,4 +534,217 @@ fn surface_planes_cover_every_horizontal_interval() {
             assert!(cells.iter().all(|v| *v), "btree{table} depth={plane}");
         }
     }
+}
+
+fn version_cases(versions: &[&CStr], test: impl Fn(Raw, i32, usize) + Sync) {
+    std::thread::scope(|scope| {
+        for (index, &name) in versions.iter().enumerate() {
+            let test = &test;
+            scope.spawn(move || {
+                let version = unsafe { mcseed_version_id_from_name(name.as_ptr()) };
+                let ctx = Context(
+                    NonNull::new(unsafe { mcseed_context_create_for_version(version) }).unwrap(),
+                );
+                test(ctx.0.as_ptr(), version, index);
+            });
+        }
+    });
+}
+
+fn sample_seed(index: usize) -> u64 {
+    (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+const MODERN: &[&CStr] = &[
+    c"26.2", c"1.21.11", c"1.21.4", c"1.21.1", c"1.20.6", c"1.20.1", c"1.19.4", c"1.18.2",
+];
+
+fn check_spawn(ctx: Raw, version: i32, seed: u64) {
+    let (mut expected, mut got) = (Hit::default(), Hit::default());
+    let (mut expected_id, mut id) = (-1, -1);
+    unsafe {
+        mcseed_context_set_seed(ctx, seed);
+        assert_eq!(mcseed_estimated_spawn_reference(ctx, &mut expected), 0);
+        assert_eq!(mcseed_estimated_spawn(ctx, &mut got), 0);
+        assert_eq!(got, expected, "estimate version={version} seed={seed}");
+        assert_eq!(
+            mcseed_spawn_reference(ctx, &mut expected, &mut expected_id),
+            0
+        );
+        assert_eq!(mcseed_spawn(ctx, &mut got, std::ptr::null_mut()), 0);
+        assert_eq!(
+            (got.x, got.z),
+            (expected.x, expected.z),
+            "version={version} seed={seed}"
+        );
+        assert_eq!(mcseed_spawn(ctx, &mut got, &mut id), 0);
+    }
+    assert_eq!(
+        (got, id),
+        (expected, expected_id),
+        "version={version} seed={seed}"
+    );
+}
+
+#[test]
+fn ten_thousand_legacy_spawns_match_cubiomes() {
+    let versions = [c"1.16.5", c"1.12.2", c"1.8.9", c"1.7.10"];
+    version_cases(&versions, |ctx, version, index| {
+        for i in (index..10_000).step_by(versions.len()) {
+            check_spawn(ctx, version, sample_seed(i));
+        }
+    });
+}
+
+#[test]
+fn modern_spawns_match_cubiomes() {
+    version_cases(MODERN, |ctx, version, index| {
+        for i in 0..32 {
+            check_spawn(ctx, version, sample_seed(i * MODERN.len() + index));
+        }
+    });
+}
+
+#[test]
+fn gateway_exits_match_linked_gateway_pos() {
+    let mut versions = MODERN.to_vec();
+    versions.extend([c"1.16.5", c"1.12.2"]);
+    version_cases(&versions, |ctx, version, index| {
+        for i in 0..64 {
+            let seed = sample_seed(i * versions.len() + index);
+            let (mut expected, mut got) = (Hit::default(), Hit::default());
+            unsafe {
+                mcseed_context_set_seed(ctx, seed);
+                assert_eq!(mcseed_gateway_reference(ctx, &mut expected), 0);
+                assert_eq!(mcseed_first_end_gateway_exit(ctx, &mut got), 0);
+            }
+            assert_eq!(got, expected, "version={version} seed={seed}");
+        }
+    });
+}
+
+#[test]
+fn city_foundations_match_all_four_cubiomes_corners() {
+    let mut versions = MODERN.to_vec();
+    versions.extend([c"1.16.5", c"1.12.2"]);
+    version_cases(&versions, |ctx, version, index| {
+        let mut viable = 0;
+        for i in 0..256 {
+            let seed = sample_seed(i * versions.len() + index);
+            let rx = if i & 1 == 0 { 8 } else { -8 };
+            let rz = if i & 2 == 0 { 11 } else { -11 };
+            let mut city = Hit::default();
+            let mut got = Hit::default();
+            let mut count = 0;
+            let mut stopped = 0;
+            unsafe {
+                mcseed_context_set_seed(ctx, seed);
+                let expected = mcseed_end_city_reference(ctx, rx, rz, &mut city);
+                assert!(matches!(expected, 0 | 1));
+                assert_eq!(
+                    mcseed_find_structure(
+                        ctx,
+                        city.id,
+                        city.x,
+                        city.z,
+                        0,
+                        1,
+                        &mut got,
+                        1,
+                        &mut count,
+                        &mut stopped
+                    ),
+                    0
+                );
+                assert_eq!(count, expected as u64, "version={version} seed={seed}");
+                assert_eq!(stopped, expected);
+                if count != 0 {
+                    assert_eq!(city, got);
+                    viable += 1;
+                }
+            }
+        }
+        assert!(viable > 0 && viable < 256);
+    });
+}
+
+#[test]
+fn octave_bounds_keep_all_witnesses_across_ten_thousand_seeds() {
+    version_cases(MODERN, |ctx, version, index| {
+        let mushroom = unsafe { mcseed_biome_id_from_name(version, c"mushroom_fields".as_ptr()) };
+        let cherry = unsafe { mcseed_biome_id_from_name(version, c"cherry_grove".as_ptr()) };
+        for i in (index..10_000).step_by(MODERN.len()) {
+            let seed = sample_seed(i);
+            unsafe { mcseed_context_set_seed(ctx, seed) };
+            let y = (seed % 384) as i32 - 64;
+            let area = Area {
+                dim: 0,
+                x: (seed as i32) % 30_000_000,
+                z: ((seed >> 32) as i32) % 30_000_000,
+                radius: if i % 31 == 0 { 33 } else { 5 },
+                low: y,
+                high: y,
+            };
+            let points = reference(ctx, area);
+            // 每颗种子都加入一个确定命中的群系，防止只验证空集。
+            for id in [mushroom, cherry, points[points.len() / 2].id] {
+                if id < 0 {
+                    continue;
+                }
+                let expected: Vec<_> = points.iter().copied().filter(|p| p.id == id).collect();
+                let mut got = vec![Hit::default(); points.len()];
+                let n = scan(ctx, area, &[id], u64::MAX, &mut got);
+                assert_eq!(
+                    &got[..n as usize],
+                    expected.as_slice(),
+                    "version={version} seed={seed} id={id}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn sorted_candidates_match_all_128_strongholds_including_ties() {
+    // 1.18.2 和更早的版本共享环 RNG，由原来的逐版本测试覆盖。
+    version_cases(&MODERN[..MODERN.len() - 1], |ctx, version, index| {
+        for i in 0..2 {
+            let seed = sample_seed(1 + index + i * MODERN.len());
+            unsafe { mcseed_context_set_seed(ctx, seed) };
+            let all = strongholds(ctx, version, (0, 0), 30_000);
+            assert_eq!(all.len(), 128);
+            let mid = ((all[0].x + all[1].x) / 2 + 4, (all[0].z + all[1].z) / 2 + 4);
+            for (x, z) in [
+                (0, 0),
+                (521, -377),
+                mid,
+                (-15_233, 9321),
+                (21345, 3031),
+                (i32::MIN, i32::MAX),
+            ] {
+                let nearest = all
+                    .iter()
+                    .min_by_key(|p| {
+                        (i128::from(p.x) + 4 - i128::from(x)).pow(2)
+                            + (i128::from(p.z) + 4 - i128::from(z)).pow(2)
+                    })
+                    .unwrap();
+                let mut got = Piece::default();
+                assert_eq!(
+                    unsafe { mcseed_nearest_stronghold_portal(ctx, x, z, &mut got) },
+                    0
+                );
+                assert_eq!(
+                    (got.parent_x, got.parent_z),
+                    (nearest.x, nearest.z),
+                    "version={version} seed={seed} anchor=({x},{z})"
+                );
+                let calls = unsafe { mcseed_stronghold_locates(ctx) };
+                assert!((1..=128).contains(&calls));
+                if (x, z) == (0, 0) {
+                    assert!(calls <= 3);
+                }
+            }
+        }
+    });
 }
