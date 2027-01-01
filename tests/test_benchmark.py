@@ -1,14 +1,235 @@
 import argparse
 import json
 import subprocess
+import tempfile
 import unittest
 from itertools import product
+from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from scripts import benchmark
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_suite_selection(self) -> None:
+        self.assertEqual(benchmark.parse_args([]).suite, "core")
+        combined: list[str] = []
+        for suite, size in (("core", 8), ("isolated", 10), ("mixed", 6)):
+            args = benchmark.parse_args(["--suite", suite])
+            names = benchmark.SUITES[args.suite]
+            self.assertEqual(len(names), size)
+            combined.extend(names)
+        self.assertEqual(tuple(combined), benchmark.SUITES["all"])
+        self.assertEqual(len(set(combined)), len(combined))
+        with patch("sys.stderr"), self.assertRaises(SystemExit) as invalid:
+            benchmark.parse_args(["--suite", "unknown"])
+        self.assertEqual(invalid.exception.code, 2)
+
+    def test_isolated_filters_and_gpu_fallback(self) -> None:
+        args = benchmark.parse_args(["--suite", "isolated", "--backend", "rocm"])
+        cpu_only = {
+            "26.2_spawn_biome",
+            "26.2_biome_near_mushroom",
+            "26.2_stronghold_eyes",
+            "1.7.10_biome_near_mushroom",
+        }
+        for name in benchmark.SUITES[args.suite]:
+            with self.subTest(name=name):
+                attempts, flags, offload = benchmark.case_options(name, args)
+                self.assertTrue(0 < attempts < benchmark.COUNT)
+                self.assertEqual(flags[:2], ["--mc-version", name.split("_")[0]])
+                self.assertEqual(offload, name not in cpu_only)
+                if name == "1.16.5_bastion_fortress":
+                    self.assertEqual(
+                        flags[2:],
+                        [
+                            "--structure-near",
+                            "bastion_remnant:128",
+                            "--structure-near",
+                            "fortress:128",
+                        ],
+                    )
+                else:
+                    self.assertEqual(len(flags[2:]), 2)
+
+    def test_mixed_configs_reverse_and_extend_the_same_window(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            args = benchmark.parse_args(["--suite", "mixed", "--out-dir", directory])
+            configs: list[list[dict[str, Any]]] = []
+            for name in benchmark.SUITES[args.suite]:
+                attempts, flags, offload = benchmark.case_options(name, args)
+                self.assertEqual(attempts, benchmark.MIXED_WINDOW)
+                self.assertTrue(offload)
+                self.assertEqual(flags[0], "--config")
+                data = json.loads(Path(flags[1]).read_text(encoding="utf-8"))
+                self.assertEqual(data["version"], "26.2")
+                configs.append(data["conditions"])
+            cheap, expensive, *gradient = configs
+            self.assertEqual(cheap, expensive[::-1])
+            self.assertEqual(expensive[0]["type"], "biome_near")
+            self.assertEqual(expensive[1]["any_of"], ["blacksmith"])
+            self.assertEqual({c["anchor"] for c in cheap}, {"spawn", "nether_spawn", "end_gateway"})
+            for n, conditions in enumerate(gradient, 2):
+                self.assertEqual(conditions, gradient[-1][:n])
+                self.assertEqual(len(conditions), n)
+                self.assertGreaterEqual(len({c["anchor"] for c in conditions}), 2)
+
+    def test_bottlenecks_and_matched_baseline(self) -> None:
+        directory = benchmark.ROOT / "docs/benchmarks"
+        rates = benchmark.baseline_rates(directory)
+        report = json.loads((directory / "opt1_crossdim_rocm.json").read_text(encoding="utf-8"))
+        analysis = benchmark.analyze(report, rates)
+        self.assertIsNone(analysis["order_comparison"])
+        row = report["results"][0]
+        info = analysis["bottlenecks"][row["name"]]
+        self.assertAlmostEqual(info["speedup"], 9115 / 5089)
+        self.assertEqual(info["retention_percent"], row["gpu_retention"]["prefilter"]["percent"])
+        self.assertEqual(info["top_stages"][0]["stage"], "CPU exact validation")
+        self.assertEqual(
+            [entry["seconds"] for entry in info["top_stages"]],
+            sorted(row["timings_s"].values(), reverse=True)[:2],
+        )
+        fallback = analysis["bottlenecks"]["26.2_biome_near_heavy"]
+        self.assertEqual(fallback["top_stages"], [])
+        self.assertIsNone(fallback["retention_percent"])
+        for field in ("threads", "batch_size", "random_seed", "count"):
+            other = benchmark.analyze({**report, field: report[field] + 1}, rates)
+            self.assertIsNone(other["bottlenecks"][row["name"]]["speedup"])
+        row["actual_backend"] = "cpu"
+        self.assertIsNone(benchmark.analyze(report, rates)["bottlenecks"][row["name"]]["speedup"])
+
+    def test_local_baseline_priorities_and_fixed_window(self) -> None:
+        source = benchmark.ROOT / "docs/benchmarks/baseline_cpu.json"
+        report = json.loads(source.read_text(encoding="utf-8"))
+        row = report["results"][0]
+        key = benchmark.comparison_key(report, row)
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            row["seeds_per_second"] = 100
+            (output / "baseline_cpu_all.json").write_text(json.dumps(report), encoding="utf-8")
+            self.assertEqual(benchmark.baseline_rates(output)[key], 100)
+            row["seeds_per_second"] = 200
+            (output / source.name).write_text(json.dumps(report), encoding="utf-8")
+            rates = benchmark.baseline_rates(output)
+            self.assertEqual(rates[key], 200)
+            row["checked"] -= 1
+            self.assertIsNone(
+                benchmark.analyze(report, rates)["bottlenecks"][row["name"]]["speedup"]
+            )
+
+    def test_legacy_summary_preserves_intro_and_archives(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            path = output / "opt1_crossdim_rocm.json"
+            original = (benchmark.ROOT / "docs/benchmarks" / path.name).read_bytes()
+            path.write_bytes(original)
+            readme = output / "README.md"
+            readme.write_text("# 保留说明\n<!-- benchmark.py -->\n旧表", encoding="utf-8")
+            benchmark.write_summary(output)
+            markdown = readme.read_text(encoding="utf-8")
+            self.assertTrue(markdown.startswith("# 保留说明"))
+            self.assertNotIn("旧表", markdown)
+            self.assertIn("CPU 精确验证", markdown)
+            self.assertIn("cpu（回退）", markdown)
+            self.assertIn("1.79×", markdown)
+            self.assertEqual(original, path.read_bytes())
+
+    def test_all_alternates_order_and_checks_every_trial(self) -> None:
+        args = benchmark.parse_args(["--suite", "all"])
+        cheap, expensive = benchmark.CHEAP_FIRST, benchmark.EXPENSIVE_FIRST
+        times = {cheap: iter([9.0, 1.0, 2.0]), expensive: iter([1.8, 2.1, 2.0])}
+
+        def run(binary: str, options: argparse.Namespace, name: str) -> dict[str, Any]:
+            seconds = next(times[name]) if name in times else 1.0
+            return {
+                "name": name,
+                "elapsed_s": seconds,
+                "seeds_per_second": 100 / seconds,
+                "ordered_seeds_sha256": "different" if seconds == 9.0 else "same",
+                "checked": 100,
+                "found": 2,
+                "actual_backend": "cpu",
+                "timings_s": {},
+                "gpu_retention": {},
+            }
+
+        with patch.object(benchmark, "run_case", side_effect=run) as mocked:
+            results = benchmark.run_suite("finder", args)
+        calls = [call.args[2] for call in mocked.call_args_list]
+        self.assertEqual(
+            [name for name in calls if name in times],
+            [cheap, expensive, expensive, cheap, cheap, expensive],
+        )
+        self.assertEqual(tuple(row["name"] for row in results), benchmark.SUITES["all"])
+        self.assertEqual(len(calls), len(results) + 4)
+        median = next(row for row in results if row["name"] == cheap)
+        self.assertEqual((median["elapsed_s"], median["seeds_per_second"]), (2.0, 50))
+        self.assertEqual([r["elapsed_s"] for r in median["trials"]], [9, 1, 2])
+        report = {
+            **vars(args),
+            "random_seed": benchmark.SEED,
+            "count": benchmark.COUNT,
+            "results": results,
+        }
+        order = benchmark.analyze(report, {})["order_comparison"]
+        self.assertFalse(order["seeds_match"])
+        self.assertTrue(order["times_close"])
+        self.assertEqual(order["rounds"], 3)
+
+    def test_mixed_parity_failure_keeps_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory)
+            args = benchmark.parse_args(["--suite", "mixed", "--out-dir", directory])
+            rows = [
+                {
+                    "name": name,
+                    "actual_backend": "cpu",
+                    "checked": 4096,
+                    "found": 2,
+                    "elapsed_s": 1.0,
+                    "seeds_per_second": 4096,
+                    "timings_s": {},
+                    "gpu_retention": {},
+                    "ordered_seeds_sha256": "abc",
+                }
+                for name in benchmark.SUITES["mixed"]
+            ]
+            rows[1].update(ordered_seeds_sha256="def", elapsed_s=2.0)
+            with (
+                patch.object(benchmark, "parse_args", return_value=args),
+                patch.object(benchmark, "build", return_value=("finder", {})),
+                patch.object(benchmark, "hardware", return_value={}),
+                patch.object(benchmark, "probe", return_value=""),
+                patch.object(benchmark, "run_suite", return_value=rows),
+                self.assertRaisesRegex(SystemExit, "种子不一致"),
+            ):
+                benchmark.main()
+            report = json.loads((output / "run_cpu_mixed.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["suite"], "mcseed-finder")
+            self.assertEqual(report["scenario_suite"], "mixed")
+            order = report["analysis"]["order_comparison"]
+            self.assertFalse(order["seeds_match"])
+            self.assertFalse(order["times_close"])
+            self.assertEqual(order["cheap_over_expensive"], 0.5)
+            markdown = (output / "README.md").read_text(encoding="utf-8")
+            self.assertIn("0.500× | 不一致 | 超出范围", markdown)
+            del order["rounds"]
+            (output / "single_run.json").write_text(json.dumps(report), encoding="utf-8")
+            benchmark.write_summary(output)
+            self.assertEqual(
+                (output / "README.md").read_text(encoding="utf-8").count("1 轮中位数"), 2
+            )
+            rows[1].update(ordered_seeds_sha256="abc", elapsed_s=1.1)
+            report["results"] = rows
+            order = benchmark.analyze(report, {})["order_comparison"]
+            self.assertTrue(order["seeds_match"])
+            self.assertTrue(order["times_close"])
+            rows[1]["elapsed_s"] = 0.0
+            order = benchmark.analyze(report, {})["order_comparison"]
+            self.assertIsNone(order["cheap_over_expensive"])
+            self.assertIsNone(order["times_close"])
+
     def test_archived_windows_match_phase_one(self) -> None:
         directory = benchmark.ROOT / "docs/benchmarks"
         windows: dict[str, tuple[int, int, str]] = {}
@@ -43,7 +264,9 @@ class BenchmarkTests(unittest.TestCase):
         self.assertEqual([row["name"] for row in current["results"]], list(benchmark.SCENARIOS))
         for replay in reference:
             for old, new in zip(replay["results"], current["results"], strict=True):
-                with self.subTest(backend=replay["backend"], batch=replay["batch_size"], name=new["name"]):
+                with self.subTest(
+                    backend=replay["backend"], batch=replay["batch_size"], name=new["name"]
+                ):
                     self.assertEqual(old["name"], new["name"])
                     self.assertEqual(old["jsonl_sha256"], new["jsonl_sha256"])
 
