@@ -1,4 +1,5 @@
 import argparse
+import json
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -7,6 +8,30 @@ from scripts import benchmark
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_phase_one_archives(self) -> None:
+        directory = benchmark.ROOT / "docs/benchmarks"
+        windows: dict[str, tuple[int, int, str]] = {}
+        for backend, batch, suffix in (
+            ("cpu", 4096, ""),
+            ("rocm", 4096, ""),
+            ("rocm", 32768, "_32768"),
+        ):
+            path = directory / f"baseline_{backend}{suffix}.json"
+            report = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual((report["backend"], report["batch_size"]), (backend, batch))
+            self.assertEqual((report["random_seed"], report["count"]), (20270101, 100000))
+            self.assertEqual([r["name"] for r in report["results"]], list(benchmark.SCENARIOS))
+            for row in report["results"]:
+                name = row["name"]
+                with self.subTest(archive=path.name, scenario=name):
+                    attempts, preset = benchmark.SCENARIOS[name]
+                    self.assertEqual(row["actual_backend"], backend if preset else "cpu")
+                    self.assertEqual(row["checked"], attempts)
+                    for key, value in benchmark.parse_stats(row["stderr"]).items():
+                        self.assertEqual(row[key], value)
+                    hits = (row["checked"], row["found"], row["ordered_seeds_sha256"])
+                    self.assertEqual(hits, windows.setdefault(name, hits))
+
     def test_gpu_stages(self) -> None:
         stderr = """Search backend: cuda:1 (GPU), 3 conservative prefilter predicates
 Done: checked 100 seeds, found 1 matches in 2.500s (40 seeds/s)
