@@ -2,7 +2,7 @@
 
 English | [简体中文](OPTIMIZATIONS.zh-CN.md) | [Back to README](../README.md)
 
-MCSeed Finder checks inexpensive necessary conditions first. A filter rejects a candidate only when it cannot match even after allowing for uncertainty. The CPU verifies survivors with the selected generator. Parallel workers merge results in traversal order, and reports use a separate display order based on condition type.
+MCSeed Finder checks inexpensive necessary conditions first. A filter rejects a candidate only when it cannot match even after allowing for uncertainty. The CPU verifies survivors with the selected generator. Parallel workers merge results in traversal order, and reports preserve the declared condition groups and field order.
 
 ## Versions and world generation
 
@@ -19,9 +19,17 @@ From 26.3 onward, biome lookup uses `sampleNoiseStack` to accumulate octave pair
 
 Overworld Y ranges from −64 to 319 from 1.18.2 onward and from 0 to 255 in earlier releases. Both 1.7.10 and 1.8.9 have three strongholds and use the origin as the default End anchor. Other registered releases have 128 strongholds and use the first gateway's outer-island exit. GPU spawn scoring uses a quartic distance penalty from 1.18.2 through 1.21.1 and a quadratic penalty from 1.21.4 onward.
 
+## Planning and online feedback
+
+`find` keeps the original condition tree for reports and builds a separate validation plan. It collects necessary checks from `all`, combines alternatives in `any` only when a check covers every branch, and pushes `not` inward using De Morgan’s laws. For example, negating a count range of 0 to 2 requires at least 3 matches. A requirement for three village pieces implies only one village start because all three may belong to the same village. Where no safe bound exists, the CPU evaluates the full condition without that prefilter.
+
+Each worker counts evaluations and rejections locally and times one evaluation in 128 per eligible condition. The CPU merges observations after each batch. Once there are enough observations, it applies Smith’s rule within reorderable groups of `all`, trying the lowest **mean sampled time / smoothed rejection rate** first. Fixed-anchor and parent checks retain their required precedence. The first failure ends the conjunction.
+
+The GPU ranks independent stages by measured time per rejection and periodically retests low-yield stages. Skipping a redundant filter can send more candidates to the CPU. Exact validation still determines the same matches. `--progress` shows order changes and pauses without requiring warmup or tuning.
+
 ## Cross-dimension filters and legacy spawn
 
-- **Evaluation order.** `src/config.rs` and `src/engine.rs` order checks inside `all` by anchor dependencies, dimension, structure cost and scan area. Required placements around the origin, fixed coordinates and the gateway exit envelope can run before spawn. Workers initialize each dimension on demand.
+- **Evaluation order.** `src/config.rs` and `src/engine.rs` set the initial order of checks inside `all` by anchor dependencies, dimension, structure cost and scan area. Required placements around the origin, fixed coordinates and the gateway exit envelope can run before spawn. Workers initialize each dimension on demand.
 - **Cross-dimension pairs.** One Overworld and one Nether structure can trigger a shared-spawn check. The planner uses scan area and placement density to choose pairs. It projects coordinates with floor division by eight and rejects seeds where no possible spawn satisfies both radii.
 - **Exclusive Nether starts.** The three oldest releases use classic fortress placement. In 1.16.5 the same region RNG selects a fortress with probability 2/5 and a bastion with probability 3/5. On modern shared grids the two structures cannot use the same start. For example, a required bastion within 160 blocks and fortress within 192 blocks of the same projection require at least two distinct starts in the larger disk. The planner combines required counts only on matching grids with nested radii. Alternatives in one `any_of` remain alternatives.
 - **Deferred legacy refinement.** In 1.16.5 the final spawn lies within 742 blocks of the origin and 380 blocks of the estimate. The corresponding Nether bounds are 95 and 50 blocks. Short-range Nether checks can rule out starts before generating the Overworld biome map. The CPU checks the estimate envelope before the spiral search, reusing the map and estimate in one context. In 1.12.2, 1.8.9 and 1.7.10 the random walk continues from the RNG state left by `locateBiome`.
@@ -31,6 +39,10 @@ Overworld Y ranges from −64 to 319 from 1.18.2 onward and from 0 to 255 in ear
 `native/bridge.c` extracts temperature, humidity, continentalness, erosion, weirdness and depth ranges from the selected biome tree. The scan checks selective axes first. After each Perlin octave it bounds the remaining contribution using a noise amplitude bound of 1.225. Sampling can stop when the remaining octaves cannot bring the partial sum into range.
 
 Adjacent cells reuse low-frequency samples. The bounds include bilinear interpolation error, omitted octaves and rounding. For ordinary biomes, four corners beyond the same side of an interval even with these margins can exclude a cell. For underground targets such as sulfur and ice caves, the CPU bounds depth using terrain splines and the requested Y range. It checks the endpoints and the point where the nearest surface plane changes. A cell can be skipped only if the target cannot beat or tie a surface biome at any possible height. Each column reuses horizontal noise across Y. The legacy Overworld, Nether and End use tiled `genBiomes` calls with reusable caches.
+
+Each worker’s `McSeedContext` caches exact climate columns, cave grid vertices, structure start checks and modern stronghold locations. Every `set_seed` advances a 64-bit epoch, invalidating seed-specific entries even if the seed value repeats. The context also reuses `ClimateFilter` plans by target set and grid mode. A cached first hit additionally requires the same epoch, anchor, radius and height interval.
+
+For cave-only queries the GPU bounds each target leaf’s depth advantage over surface biomes across `[y_min, y_max]` using terrain offset splines. A matching single-target scan can pass a coarse mask and an excluded prefix to the CPU. The [GPU guide](GPU.md#cave-grids-and-sample-reuse) explains the fallback and how the fused kernel shares Perlin tables, coordinate shifts and vertices.
 
 ## Villages, strongholds and gateways
 
@@ -43,7 +55,7 @@ Adjacent cells reuse low-frequency samples. The bounds include bilinear interpol
 
 The [GPU guide](GPU.md) details the version rules and bounds. Both backends share the following optimizations.
 
-- **Biome filters.** From 1.18.2 onward, the GPU can filter selective Overworld `biome_near` conditions. The spawn kernel also reuses Perlin tables in shared memory to test one required `spawn_biome` over a grid covering possible surface positions. The CPU verifies the biome after refinement. With multiple placement predicates, the CPU handles the wider area scan.
+- **Biome filters.** From 1.18.2 onward, the GPU can filter selective Overworld `biome_near` conditions. The spawn kernel also reuses Perlin tables in shared memory to test one required `spawn_biome` over a grid covering possible surface positions. The CPU verifies the biome after refinement. Area scans can run alongside multiple placement predicates.
 - **End city foundation bounds.** The GPU uses rotation and version-specific offsets to bound all four foundation heights from a shared 3×3 grid of density columns. It rejects a start if any corner cannot reach height 60. The CPU verifies terrain, structures and End ships for survivors.
 - **Noise and scheduling.** Kernels specialize Perlin sampling at Y=0 and use `warpSize` for reductions. CUDA uses `--fmad=false` and HIP uses `-ffp-contract=off`. Dual streams, double buffering and reusable pinned memory overlap GPU work on the next batch with CPU refinement and validation of the previous one. Workers claim shards dynamically and results retain traversal order. Use `CUDAARCHS` or `AMDGPU_TARGETS` for multi-architecture builds.
 
