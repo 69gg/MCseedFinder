@@ -1155,6 +1155,13 @@ mod tests {
             include_str!("../examples/random_search.json"),
             include_str!("../examples/village_blacksmith.json"),
             include_str!("../examples/stronghold_eyes.json"),
+            include_str!("../examples/cross_dim_26_2_speedrun.json"),
+            include_str!("../examples/cross_dim_1_21_1_all_in_one.json"),
+            include_str!("../examples/cross_dim_1_20_1_survival.json"),
+            include_str!("../examples/speedrun_1_16_5_fsg.json"),
+            include_str!("../examples/legacy_1_12_2_blacksmith_end.json"),
+            include_str!("../examples/legacy_1_7_10_classic.json"),
+            include_str!("../examples/spawn_blacksmith_stronghold_26_2.json"),
         ];
         for json in examples {
             let file: FileConfig = serde_json::from_str(json).expect("示例 JSON 应有效");

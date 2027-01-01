@@ -1,0 +1,35 @@
+{
+  "version": "1.21.1",
+  "search": {
+    "random": true,
+    "random_seed": 20270101,
+    "max_attempts": 1000000,
+    "results": 5
+  },
+  "conditions": [
+    {
+      "type": "structure_near",
+      "any_of": ["village"],
+      "anchor": "spawn",
+      "radius": 384
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["trial_chambers"],
+      "anchor": "spawn",
+      "radius": 384
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["bastion_remnant"],
+      "anchor": "nether_spawn",
+      "radius": 160
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["end_city"],
+      "anchor": "end_gateway",
+      "radius": 512
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "version": "1.20.1",
+  "search": {
+    "random": true,
+    "random_seed": 20270101,
+    "max_attempts": 1000000,
+    "results": 5
+  },
+  "conditions": [
+    {
+      "type": "structure_piece_near",
+      "structure": "village",
+      "any_of": ["blacksmith"],
+      "anchor": "spawn",
+      "radius": 512
+    },
+    {
+      "type": "biome_near",
+      "dimension": "overworld",
+      "any_of": ["cherry_grove"],
+      "anchor": "spawn",
+      "radius": 1024,
+      "y": 64
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["bastion_remnant"],
+      "anchor": "nether_spawn",
+      "radius": 192
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["end_city"],
+      "anchor": "end_gateway",
+      "radius": 512
+    }
+  ]
+}

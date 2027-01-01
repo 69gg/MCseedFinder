@@ -204,6 +204,18 @@ mcseed-finder find --config examples/village_blacksmith.json
 mcseed-finder find --config examples/stronghold_eyes.json
 ```
 
+下表中的模板都按固定随机顺序查找 5 个结果，最多检查 100 万个种子。把链接路径传给 `find --config` 即可运行。距离单位为格。主世界以出生点为中心，下界以出生点的下界投影为中心，末地以首座折跃门的外岛出口为中心。同一行的条件必须同时满足。
+
+| 版本和模板 | 主世界 | 下界 | 末地 |
+| --- | --- | --- | --- |
+| [26.2 跨维度速通](examples/cross_dim_26_2_speedrun.json) | 村庄铁匠铺 384 | 堡垒遗迹 160、下界要塞 192 | 带船末地城 512 |
+| [26.2 最近要塞](examples/spawn_blacksmith_stronghold_26_2.json) | 村庄铁匠铺 512、废弃传送门 256、最近要塞至少 3 眼 | — | — |
+| [1.21.1 试炼](examples/cross_dim_1_21_1_all_in_one.json) | 村庄和试炼密室各 384 | 堡垒遗迹 160 | 末地城 512 |
+| [1.20.1 生存](examples/cross_dim_1_20_1_survival.json) | 村庄铁匠铺 512、樱花树林 1024（Y=64） | 堡垒遗迹 192 | 末地城 512 |
+| [1.16.5 FSG](examples/speedrun_1_16_5_fsg.json) | 村庄和废弃传送门各 256 | 堡垒遗迹 128、下界要塞 160 | 末地城 512 |
+| [1.12.2 经典跨维度](examples/legacy_1_12_2_blacksmith_end.json) | 老版村庄铁匠铺 384 | 下界要塞 256 | 末地城 512 |
+| [1.7.10 经典开局](examples/legacy_1_7_10_classic.json) | 老版村庄铁匠铺和沙漠神殿各 512 | 下界要塞 256 | — |
+
 基本格式：
 
 ```json

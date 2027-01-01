@@ -204,6 +204,18 @@ mcseed-finder find --config examples/village_blacksmith.json
 mcseed-finder find --config examples/stronghold_eyes.json
 ```
 
+Pass a linked path to `find --config`. Each preset searches a reproducible random order for five matches in up to one million attempts. All conditions in a row must hold. Radii are in blocks from spawn, its Nether projection, or the first End gateway's outer-island exit.
+
+| Release and preset | Overworld | Nether | End |
+| --- | --- | --- | --- |
+| [26.2 speedrun](examples/cross_dim_26_2_speedrun.json) | Village blacksmith 384 | Bastion 160, fortress 192 | End city with ship 512 |
+| [26.2 nearest stronghold](examples/spawn_blacksmith_stronghold_26_2.json) | Village blacksmith 512, ruined portal 256, at least 3 eyes in the nearest stronghold | — | — |
+| [1.21.1 trials](examples/cross_dim_1_21_1_all_in_one.json) | Village and trial chambers within 384 each | Bastion 160 | End city 512 |
+| [1.20.1 survival](examples/cross_dim_1_20_1_survival.json) | Village blacksmith 512, cherry grove 1024 (Y=64) | Bastion 192 | End city 512 |
+| [1.16.5 FSG](examples/speedrun_1_16_5_fsg.json) | Village and ruined portal within 256 each | Bastion 128, fortress 160 | End city 512 |
+| [1.12.2 classic cross-dimension](examples/legacy_1_12_2_blacksmith_end.json) | Legacy village blacksmith 384 | Fortress 256 | End city 512 |
+| [1.7.10 classic start](examples/legacy_1_7_10_classic.json) | Legacy village blacksmith and desert pyramid within 512 each | Fortress 256 | — |
+
 Basic format:
 
 ```json

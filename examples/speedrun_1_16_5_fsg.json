@@ -1,0 +1,41 @@
+{
+  "version": "1.16.5",
+  "search": {
+    "random": true,
+    "random_seed": 20270101,
+    "max_attempts": 1000000,
+    "results": 5
+  },
+  "conditions": [
+    {
+      "type": "structure_near",
+      "any_of": ["village"],
+      "anchor": "spawn",
+      "radius": 256
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["ruined_portal"],
+      "anchor": "spawn",
+      "radius": 256
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["bastion_remnant"],
+      "anchor": "nether_spawn",
+      "radius": 128
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["fortress"],
+      "anchor": "nether_spawn",
+      "radius": 160
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["end_city"],
+      "anchor": "end_gateway",
+      "radius": 512
+    }
+  ]
+}
