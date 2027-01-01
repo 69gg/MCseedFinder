@@ -52,7 +52,7 @@ class BenchmarkTests(unittest.TestCase):
     def test_suite_selection(self) -> None:
         self.assertEqual(benchmark.parse_args([]).suite, "core")
         combined: list[str] = []
-        for suite, size in (("core", 8), ("isolated", 10), ("mixed", 6)):
+        for suite, size in (("core", 8), ("isolated", 10), ("mixed", 6), ("latest", 5)):
             args = benchmark.parse_args(["--suite", suite])
             names = benchmark.SUITES[args.suite]
             self.assertEqual(len(names), size)
@@ -62,6 +62,52 @@ class BenchmarkTests(unittest.TestCase):
         with patch("sys.stderr"), self.assertRaises(SystemExit) as invalid:
             benchmark.parse_args(["--suite", "unknown"])
         self.assertEqual(invalid.exception.code, 2)
+
+    def test_all_cases_pin_the_named_release(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            args = benchmark.parse_args(["--suite", "all", "--out-dir", directory])
+            for name in benchmark.SUITES[args.suite]:
+                with self.subTest(name=name):
+                    version = name.split("_", 1)[0]
+                    _, flags, _ = benchmark.case_options(name, args)
+                    self.assertEqual(flags.count("--mc-version"), 1)
+                    self.assertEqual(flags[flags.index("--mc-version") + 1], version)
+                    if "--config" in flags:
+                        path = benchmark.ROOT / flags[flags.index("--config") + 1]
+                        self.assertEqual(
+                            json.loads(path.read_text(encoding="utf-8"))["version"], version
+                        )
+
+    def test_latest_biomes_and_structures(self) -> None:
+        args = benchmark.parse_args(["--suite", "latest"])
+        expected: dict[str, set[str]] = {
+            "26.4.1_cross_dim_spawn_nether_end": {
+                "blacksmith",
+                "bastion_remnant",
+                "fortress",
+                "ship",
+            },
+            "26.4.1_ice_caves": {"ice_caves"},
+            "26.4_ice_caves_abandoned_camp": {"ice_caves", "abandoned_camp"},
+            "26.3_dappled_forest_abandoned_camp": {"dappled_forest", "abandoned_camp"},
+            "26.2_sulfur_caves": {"sulfur_caves"},
+        }
+        self.assertEqual(benchmark.SUITES[args.suite], tuple(expected))
+        for name, targets in expected.items():
+            with self.subTest(name=name):
+                attempts, flags, offload = benchmark.case_options(name, args)
+                self.assertTrue(0 < attempts < benchmark.COUNT)
+                if len(targets) == 1:
+                    biome = next(iter(targets))
+                    self.assertEqual(flags[2:], ["--biome-near", f"overworld:{biome}:512:-16"])
+                    self.assertFalse(offload)
+                else:
+                    self.assertTrue(offload)
+                    self.assertEqual(flags[2], "--config")
+                    config = json.loads((benchmark.ROOT / flags[3]).read_text(encoding="utf-8"))
+                    self.assertEqual(
+                        {t for c in config["conditions"] for t in c["any_of"]}, targets
+                    )
 
     def test_isolated_filters_and_gpu_fallback(self) -> None:
         args = benchmark.parse_args(["--suite", "isolated", "--backend", "rocm"])
@@ -98,8 +144,8 @@ class BenchmarkTests(unittest.TestCase):
                 attempts, flags, offload = benchmark.case_options(name, args)
                 self.assertEqual(attempts, benchmark.MIXED_WINDOW)
                 self.assertTrue(offload)
-                self.assertEqual(flags[0], "--config")
-                data = json.loads(Path(flags[1]).read_text(encoding="utf-8"))
+                self.assertEqual(flags[:3], ["--mc-version", "26.2", "--config"])
+                data = json.loads(Path(flags[3]).read_text(encoding="utf-8"))
                 self.assertEqual(data["version"], "26.2")
                 configs.append(data["conditions"])
             cheap, expensive, *gradient = configs

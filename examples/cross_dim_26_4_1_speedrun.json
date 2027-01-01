@@ -1,0 +1,37 @@
+{
+  "version": "26.4.1",
+  "search": {
+    "random": true,
+    "random_seed": 20270101,
+    "max_attempts": 1000000,
+    "results": 5
+  },
+  "conditions": [
+    {
+      "type": "structure_piece_near",
+      "structure": "village",
+      "any_of": ["blacksmith"],
+      "anchor": "spawn",
+      "radius": 384
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["bastion_remnant"],
+      "anchor": "nether_spawn",
+      "radius": 160
+    },
+    {
+      "type": "structure_near",
+      "any_of": ["fortress"],
+      "anchor": "nether_spawn",
+      "radius": 192
+    },
+    {
+      "type": "structure_piece_near",
+      "structure": "end_city",
+      "any_of": ["ship"],
+      "anchor": "end_gateway",
+      "radius": 512
+    }
+  ]
+}

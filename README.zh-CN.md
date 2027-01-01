@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-MCSeed Finder 在同一个命令行程序中支持 12 个 Minecraft Java 版本，默认使用 **26.2**。它可以按出生生物群系、周边生物群系、三维度结构，以及结构内部的具体部件组合筛选种子；例如村庄铁匠铺和各类房屋、沉船变体、埋藏宝藏箱、最近要塞传送门的已有末影之眼或末地船。搜索默认使用多核 CPU。CUDA 支持 Linux x86_64 和 Windows x86_64（MSVC），ROCm/HIP 支持 Linux x86_64。
+MCSeed Finder 在同一个命令行程序中支持 15 个 Minecraft Java 版本，默认使用 **26.4.1**。它可以按出生生物群系、周边生物群系、三维度结构，以及结构内部的具体部件组合筛选种子，例如村庄铁匠铺和各类房屋、沉船变体、埋藏宝藏箱、最近要塞传送门的已有末影之眼或末地船。搜索默认使用多核 CPU。CUDA 支持 Linux x86_64 和 Windows x86_64（MSVC），ROCm/HIP 支持 Linux x86_64。
 
 世界生成核心随项目一起放在 `vendor/cubiomes/`，构建时编译为本地静态代码。程序的构建、运行和测试都不会读取 `sources/`、Minecraft JAR、游戏安装目录或其他被 Git 忽略的输入。
 
@@ -54,7 +54,7 @@ MCSEED_LANG=zh mcseed-finder find --random --count 5 --structure-near village:51
 
 ## 选择 Minecraft 版本
 
-程序支持 `26.2`、`1.21.11`、`1.21.4`、`1.21.1`、`1.20.6`、`1.20.1`、`1.19.4`、`1.18.2`、`1.16.5`、`1.12.2`、`1.8.9`、`1.7.10`。
+程序支持 `26.4.1`（默认）、`26.4`、`26.3`、`26.2`、`1.21.11`、`1.21.4`、`1.21.1`、`1.20.6`、`1.20.1`、`1.19.4`、`1.18.2`、`1.16.5`、`1.12.2`、`1.8.9`、`1.7.10`。
 
 ```bash
 mcseed-finder list versions --json
@@ -63,19 +63,28 @@ mcseed-finder check 0 --mc-version 1.12.2 --stronghold-eyes 0..12 --format jsonl
 mcseed-finder find --mc-version 1.20.1 --structure-near village:512 --count 3
 ```
 
-`--mc-version` 可以写在 `find`、`check` 或 `list` 前后。它优先于 JSON 顶层的 `"version": "1.20.1"`。两处都省略时使用 `26.2`。`--version` 和 `-V` 仍显示程序版本。`1.20.1` 与 `1.20.6` 共用 Cubiomes 的 `MC_1_20_6` 生成器，JSONL 报告和村庄数据查找都保留所选版本名。
+`--mc-version` 可以写在 `find`、`check` 或 `list` 前后。它优先于 JSON 顶层的 `"version": "1.20.1"`。两处都省略时使用 `26.4.1`。`--version` 和 `-V` 仍显示程序版本。`1.20.1` 与 `1.20.6` 共用 Cubiomes 的 `MC_1_20_6` 生成器，JSONL 报告和村庄数据查找都保留所选版本名。
 
 `list versions --json` 为每个版本返回名称 `name`、默认标记 `default`、主世界上下界 `y_min` 和 `y_max`、要塞数量与环参数、末地折跃门标记 `end_gateway` 以及 `gpu_spawn`、`gpu_stronghold`、`gpu_end_gateway`。GPU 标记表示算法支持情况。实际启用还需要相应的构建选项和可用设备。
 
 | 已注册版本 | 主世界 Y 范围（含端点） | 要塞数 | 末地默认锚点 |
 |---|---|---:|---|
-| 1.18.2 至 26.2 | -64 至 319 | 128 | `end_gateway` |
+| 1.18.2 至 26.4.1 | -64 至 319 | 128 | `end_gateway` |
 | 1.12.2、1.16.5 | 0 至 255 | 128 | `end_gateway` |
 | 1.7.10、1.8.9 | 0 至 255 | 3 | `origin` |
 
 `biome_near` 在三个维度都默认使用 Y=64。下界允许 0 至 127，末地允许 0 至 255。没有折跃门的版本会拒绝显式指定的 `end_gateway` 和别名 `end_gateway_exit`。
 
-`list biomes`、`list structures` 和 `list pieces` 只列出所选版本可用的名称。全部 12 个版本都支持搜索村庄起点和部件。运行 `mcseed-finder --mc-version 1.8.9 list pieces --structure village --json` 可查看该版本的分组和精确名称。搜索前，程序会拒绝不存在或当前版本不支持的名称。
+`list biomes`、`list structures` 和 `list pieces` 只列出所选版本可用的名称。全部 15 个版本都支持搜索村庄起点和部件。运行 `mcseed-finder --mc-version 1.8.9 list pieces --structure village --json` 可查看该版本的分组和精确名称。搜索前，程序会拒绝不存在或当前版本不支持的名称。
+
+### 26.x 版本差异
+
+| 起始版本 | 主世界新增内容 | 生成规则 |
+|---|---|---|
+| 26.2 | 硫磺洞穴 `sulfur_caves` | 使用 26.2 的气候树。 |
+| 26.3 | 斑驳森林 `dappled_forest`、废弃营地 `abandoned_camp` | 群系气候采样以单精度累加噪声，出生点估算仍用双精度。末地远处因整数溢出形成的虚空环消失。 |
+| 26.4 | 冰洞 `ice_caves` | 气候参数区间不再包含上界。查询中的 Y 范围仍包含两端。 |
+| 26.4.1 | 与 26.4 相同 | 与 26.4 共用 `MC_26_4` 生成器，报告和村庄元数据保留所选版本名。 |
 
 ## 常用命令
 
@@ -164,7 +173,7 @@ mcseed-finder find \
   --progress
 ```
 
-12 个版本都支持 GPU 下界要塞放置预筛，支持堡垒遗迹的版本也能预筛其放置。程序先检查原点、固定坐标和末地折跃门的必要放置条件。1.16.5 使用 742 格原点包络和 380 格估计点包络，CPU 负责估算与细化。更早版本保留原有随机游走。从 1.18.2 起，GPU 可以分两轮估算出生点。程序先按结构与出生点的最大可能距离排除不满足条件的种子，再逐步缩小半径。1.19.4 及之后的已注册版本还支持要塞同心环预筛。CPU 负责核对地表落脚位置、生物群系、结构位置和部件。
+15 个版本都支持 GPU 下界要塞放置预筛，支持堡垒遗迹的版本也能预筛其放置。程序先检查原点、固定坐标和末地折跃门的必要放置条件。1.16.5 使用 742 格原点包络和 380 格估计点包络，CPU 负责估算与细化。更早版本保留原有随机游走。从 1.18.2 起，GPU 可以分两轮估算出生点，也可以预筛必须满足的主世界群系条件。程序先按结构与出生点的最大可能距离排除不满足条件的种子，再逐步缩小半径。1.19.4 及之后的已注册版本还支持要塞同心环预筛。CPU 负责核对地表落脚位置、生物群系、结构位置和部件。
 
 搜索周边生物群系：
 
@@ -176,7 +185,14 @@ mcseed-finder find --biome-near overworld:mushroom_fields:2000:64
 mcseed-finder find --biome-near nether:warped_forest,crimson_forest:512:32..96
 
 # 26.2 新增硫磺洞穴
-mcseed-finder check 0 --biome-near overworld:sulfur_caves:1024:-64..64
+mcseed-finder check 0 --mc-version 26.2 --biome-near overworld:sulfur_caves:1024:-64..64
+
+# 在 26.3 中分别从出生点查找废弃营地和斑驳森林
+mcseed-finder find --mc-version 26.3 --structure-near abandoned_camp:384 \
+  --biome-near overworld:dappled_forest:512:64 --count 3
+
+# 在默认版本的 Y=-16 处查找冰洞
+mcseed-finder find --biome-near overworld:ice_caves:512:-16 --count 3
 
 # 首次击杀末影龙后，穿过第一座折跃门到达的外岛出口 500 格内有末地城
 mcseed-finder find --structure-near end_city:500
@@ -195,7 +211,7 @@ mcseed-finder find --structure-near end_city:500
 - 命令行显式传入 `--random` 时会覆盖配置文件中的 `start`/`end`，便于复用只为顺序搜索编写的条件文件；JSON 自身若设置 `"random": true`，则不能再包含 `start`/`end`。
 - `--count N` 指定目标结果数。随机模式省略 `--max-attempts` 时会持续搜索到找满，或在理论上遍历完全部 2^64 个种子；可以随时按 Ctrl+C 停止。
 - `--threads N` 控制并行度，默认使用 `available_parallelism` 返回的可用逻辑 CPU 数。工作线程和各自的世界生成上下文会在整次搜索中复用；GPU 模式下它主要影响粗筛幸存者的出生点细化和最终复核，动态分片会让空闲核心继续领取长尾任务。
-- `--batch-size` 控制 GPU 批处理、进度刷新和停止检查粒度，默认 4096。出生点管线会缓存外层候选的噪声状态，因此超大批次会明显增加显存占用且不保证更快；建议用固定种子短测 10000、20000、40000 等档位。10 GB RX 6750 GRE 上，本项目的重出生点组合实测约 40000 最快，`120000` 略慢且停止延迟更大。
+- `--batch-size` 控制 GPU 批处理、进度刷新和停止检查粒度，默认 4096。大批次会增加显存占用和停止延迟。可以固定 `--random-seed` 和 `--max-attempts` 比较不同批大小，也可以用 `--auto-tune` 自动调参。
 - `--accelerator auto|cpu|cuda|rocm` 控制搜索后端。`auto` 是默认值；显式选择 CUDA/ROCm 时，后端未编译、设备不可用或条件无法安全下推都会直接报错。
 - `--gpu-device INDEX` 选择 GPU，默认是 0；它不能和 `--accelerator cpu` 一起使用。`native/version.c` 声明各版本的 GPU 出生点能力。不支持的版本由 CPU 计算出生点。
 - `--format jsonl` 适合交给其他程序继续处理。匹配失败时 `check` 和没有结果的 `find` 返回退出码 1，参数或运行错误返回 2。
@@ -236,10 +252,20 @@ mcseed-finder find --config examples/village_blacksmith.json
 mcseed-finder find --config examples/stronghold_eyes.json
 ```
 
-下表中的模板都按固定随机顺序查找 5 个结果，最多检查 100 万个种子。把链接路径传给 `find --config` 即可运行。距离单位为格。主世界以出生点为中心，下界以出生点的下界投影为中心，末地以首座折跃门的外岛出口为中心。同一行的条件必须同时满足。
+在仓库根目录把链接路径传给 `find --config` 即可运行。下表的三份营地模板最多检查 1 万个种子，目标为 3 个结果。表内其余模板最多检查 100 万个种子，目标为 5 个结果。各模板都固定了随机遍历顺序。距离单位为格。主世界以出生点为中心，下界以出生点的下界投影为中心，末地以首座折跃门的外岛出口为中心。同一行的条件必须同时满足。营地和目标群系可以位于出生点的不同方向。
+
+```bash
+mcseed-finder find --config examples/cross_dim_26_4_1_speedrun.json
+mcseed-finder check 6862136637629353575 --config examples/cross_dim_26_4_1_speedrun.json --format jsonl
+mcseed-finder find --config examples/ice_caves_camp_26_4_1.json --max-attempts 64
+```
 
 | 版本和模板 | 主世界 | 下界 | 末地 |
 | --- | --- | --- | --- |
+| [26.4.1 跨维度速通](examples/cross_dim_26_4_1_speedrun.json) | 村庄铁匠铺 384 | 堡垒遗迹 160、下界要塞 192 | 带船末地城 512 |
+| [26.4.1 冰洞探险](examples/ice_caves_camp_26_4_1.json) | 废弃营地 256、冰洞 512（Y=−32 至 0） | — | — |
+| [26.4 冰洞定高搜索](examples/ice_caves_camp_26_4.json) | 废弃营地 384、冰洞 512（Y=−16） | — | — |
+| [26.3 森林营地](examples/dappled_forest_camp_26_3.json) | 废弃营地 384、斑驳森林 512（Y=64） | — | — |
 | [26.2 跨维度速通](examples/cross_dim_26_2_speedrun.json) | 村庄铁匠铺 384 | 堡垒遗迹 160、下界要塞 192 | 带船末地城 512 |
 | [26.2 最近要塞](examples/spawn_blacksmith_stronghold_26_2.json) | 村庄铁匠铺 512、废弃传送门 256、最近要塞至少 3 眼 | — | — |
 | [1.21.1 试炼](examples/cross_dim_1_21_1_all_in_one.json) | 村庄和试炼密室各 384 | 堡垒遗迹 160 | 末地城 512 |
@@ -252,7 +278,7 @@ mcseed-finder find --config examples/stronghold_eyes.json
 
 ```json
 {
-  "version": "26.2",
+  "version": "26.4.1",
   "search": {
     "start": 0,
     "end": 1000000,
@@ -329,7 +355,7 @@ JSON 中也可以启用随机模式。随机模式不能同时设置 `start`/`en
 
 ## 支持范围和精度
 
-`list structures` 列出 26.2 的全部内置结构族：村庄、沙漠神殿、雪屋、丛林神庙、沼泽小屋、掠夺者前哨站、远古城市、海底神殿、林地府邸、埋藏的宝藏、废弃矿井、废弃传送门、沉船、海底废墟、下界要塞、堡垒遗迹、下界化石、末地城、要塞、古迹废墟和试炼密室；废弃传送门按主世界和下界分别提供名称。
+`list structures` 列出 26.4.1 的 23 个结构族，包括废弃营地、村庄、沙漠神殿、雪屋、丛林神庙、沼泽小屋、掠夺者前哨站、远古城市、海底神殿、林地府邸、埋藏的宝藏、废弃矿井、废弃传送门、沉船、海底废墟、下界要塞、堡垒遗迹、下界化石、末地城、要塞、古迹废墟和试炼密室。废弃传送门按主世界和下界分别提供名称。
 
 - 生物群系范围按 Minecraft 的 4×4×4 噪声生物群系单元扫描；圆形半径按水平方块距离判断。跨 Y 范围会检查所有相交的生物群系单元。
 - 从 1.18 起，程序按气候适应度搜索出生点。更早的版本先定位生物群系，再沿用定位时的随机数状态查找落脚点。程序在近似地表 Y 上按方块读取出生生物群系。由于不生成完整方块区块，极少数种子的最终落脚方块仍可能与游戏有少量偏差。
@@ -341,7 +367,7 @@ JSON 中也可以启用随机模式。随机模式不能同时设置 `start`/`en
 
 ### 村庄部件
 
-9 个现代版本都按各自的模板池、尺寸和连接点生成平原、沙漠、热带草原、雪地和针叶林村庄。Jigsaw 生成器按原版随机序列处理旋转、放置、碰撞和回退池。下表中的名称数不含 35 个分组。
+12 个现代版本都按各自的模板池、尺寸和连接点生成平原、沙漠、热带草原、雪地和针叶林村庄。Jigsaw 生成器按原版随机序列处理旋转、放置、碰撞和回退池。下表中的名称数不含 35 个分组。
 
 | 版本 | 模板和特征名称数 | 布局规则 |
 |---|---:|---|
@@ -350,8 +376,9 @@ JSON 中也可以启用随机模式。随机模式不能同时设置 `start`/`en
 | 1.19.4、1.20.1 | 491 | 增加 `village/desert/camel_spawn`。模板池洗牌省去最后一次抽取。连接点按洗牌顺序处理，部件按先进先出顺序扩展。 |
 | 1.20.6 | 491 | 更新骆驼连接点，启用连接点选择优先级和部件放置优先级。种子 53 的骆驼生成点从 1.20.1 的 X=−391 移到 X=−392。 |
 | 1.21.1、1.21.4、1.21.11、26.2 | 491 | 沿用优先级规则，并按维度高度上下限裁剪可放置空间。 |
+| 26.3、26.4、26.4.1 | 491 | 保留高度裁剪和优先级规则。Jigsaw 提取器支持方块状态表中的新字段 `id`、`properties`，也兼容旧字段 `Name`、`Properties`。 |
 
-这 9 个版本都近似计算 `WORLD_SURFACE_WG`。地表高度会影响 Y 坐标和后续分支。可用 `village/plains/houses/plains_weaponsmith_1` 等精确名称指定单个模板，也可以使用以下分组。
+这 12 个版本都近似计算 `WORLD_SURFACE_WG`。地表高度会影响 Y 坐标和后续分支。可用 `village/plains/houses/plains_weaponsmith_1` 等精确名称指定单个模板，也可以使用以下分组。
 
 | Jigsaw 类别 | 分组 |
 |---|---|
@@ -373,22 +400,26 @@ JSON 中也可以启用随机模式。随机模式不能同时设置 `start`/`en
 
 ### 其他结构部件
 
-以下示例适用于 26.2。可用 `list pieces --structure STRUCTURE` 查看所选版本的部件。
+以下示例适用于 26.4.1。可用 `list pieces --structure STRUCTURE` 查看所选版本的部件。
 
 - 沉船：完整、前半、后半、桅杆、完好、破损分组及全部 20 个模板变体；埋藏宝藏可查 `buried_treasure/chest`。
 - 下界要塞、要塞和末地城：底层提供的全部部件类型，并提供 `blaze_spawner`、`nether_wart_room`、`portal_room`、`library`、`ship` 等常用分组。
 - 雪屋、沙漠神殿、丛林神庙、沼泽小屋，以及主世界/下界废弃传送门的已知模板均可查询。
-- 掠夺者前哨站目前只提供瞭望塔；堡垒遗迹目前只提供底层稳定实现的四个必有部件，二者在列表中标为 `partial`。矿井、林地府邸、海底神殿、海底废墟、远古城市、古迹废墟、试炼密室和下界化石目前仅支持父结构搜索。
+- 掠夺者前哨站目前只提供瞭望塔；堡垒遗迹目前只提供底层稳定实现的四个必有部件，二者在列表中标为 `partial`。废弃营地、矿井、林地府邸、海底神殿、海底废墟、远古城市、古迹废墟、试炼密室和下界化石目前仅支持父结构搜索。
 
 ### GPU 预筛选
 
-26.2 的 GPU 预筛选覆盖注册表中采用随机分区放置的 20 个结构族，并额外覆盖现代版本的同心环要塞；废弃矿井继续由 CPU 处理。26.2 需要出生点的查询采用分级管线，先用严格原点包络筛结构，再以 64 线程核求外层出生点候选，以 649/84 格版本上界和同锚跨维几何关系淘汰种子，最后只为幸存者执行完整内层估算。它不会把出生点不安全地假定为 `(0, 0)`。要塞 GPU 阶段只计算原版近似环，并以生物群系搜索半径和设备数学舍入余量扩张包络，幸存者仍由 Cubiomes 精确定位。末地折跃门锚点会在 GPU 上复现种子决定的第一座门方向，并以版本配置给出的严格误差包络扩大结构半径；CPU 最终仍使用真实外岛地形出口。程序会自动提取必须成立的正向 `structure_near` 条件、正向 `structure_piece_near` 所必需的父结构候选，以及共享同一出生点锚点的随机分区结构对所必须满足的共址关系。`any`、`not`、纯上限/排除条件不会被不安全地下推；不能加速的条件始终留在 CPU 精确路径中。
+GPU 在 26.2 支持 20 个随机分区结构族。26.3 加入废弃营地后，支持的结构族增至 21 个。GPU 还预筛同心环要塞。CPU 负责废弃矿井。程序会提取必须满足的正向结构条件、部件对应的父结构放置条件，以及能缩小气候范围的 `spawn_biome` 和 `biome_near` 条件。CPU 负责验证 `any`、`not` 和只有数量上限的条件。
+
+对依赖出生点的结构，GPU 先按原点周围的最大可能范围预筛，再围绕外层和内层估计点逐步缩小范围，并检查同一个出生点能否同时满足主世界和下界半径要求。搜索末地城时，GPU 还会检查可能的折跃门出口范围和地基四角的高度上界。CPU 复核地形、真实出口和部件。各版本的计算规则见 [GPU 加速说明](docs/GPU.zh-CN.md)。
 
 如果要在游戏中长期使用找到的种子，建议先用 `check` 保存见证坐标，再在相应的原版游戏中确认。
 
 ## 测试
 
-运行 `python3 scripts/benchmark.py --backend cpu --tag local` 可自动构建 release 并测试上述七份模板和纯生物群系场景。将后端换成 `rocm` 或 `cuda` 即可使用对应的 GPU 构建。每个计时场景都先在同一进程预热，默认检查场景窗口的八分之一，至少 1 个、最多 64 个。用 `--warmup-seeds N` 固定数量，或用 `--no-warmup` 关闭。JSON 记录预热开关、默认上限或指定数量，以及各轮实际的 `warmup_seeds` 和 `warmup_s`。搜索摘要排除预热，`wall_s` 也扣除预热耗时。
+运行 `python3 scripts/benchmark.py --suite latest --backend cpu --tag local` 可自动构建 release 并测试 5 个 26.x 场景。将后端换成 `rocm` 或 `cuda` 即可使用对应的 GPU 构建。默认套件 `core` 包含 8 个场景。`--suite all` 还会运行 `isolated`（10 个）、`mixed`（6 个）和 `latest`（5 个），共 29 个不同场景。脚本按场景名显式传入 `--mc-version`，所有 26.2 场景都固定使用 26.2。各场景的窗口和输出见[基准测试表](docs/OPTIMIZATIONS.zh-CN.md#基准测试)。
+
+每个计时场景都先在同一进程预热，默认检查场景窗口的八分之一，至少 1 个、最多 64 个。用 `--warmup-seeds N` 固定数量，或用 `--no-warmup` 关闭。JSON 记录预热开关、默认上限或指定数量，以及各轮实际的 `warmup_seeds` 和 `warmup_s`。搜索摘要排除预热，`wall_s` 也扣除预热耗时。
 
 ```bash
 cargo test --offline
@@ -401,7 +432,7 @@ cargo test --offline --features cuda
 cargo test --offline --features rocm
 ```
 
-`scripts/test-native-sanitizer.sh` 需要 Clang，并用 AddressSanitizer 与 UndefinedBehaviorSanitizer 独立检查 C 世界生成桥接和共享的 GPU 放置参考实现；默认同时启用 LeakSanitizer。若运行环境处于 ptrace 下而无法启动 LSan，可设置 `MCSEED_ASAN_DETECT_LEAKS=0`，地址与未定义行为检查仍会执行。测试覆盖配置严格校验、名称注册表、村庄铁匠铺/房屋的确定性布局、沉船与宝藏部件、首个末地折跃门外岛出口、最近要塞的眼框掩码、强要塞剪枝与全量参考逐坐标一致性、26.2 生物群系树索引边界与新增生物群系、CPU/GPU 分级出生点逐种子一致性、外层锚点共址筛选保守性、流水线掩码顺序、动态分片无遗漏/无重复、全部结构族、结构对共址预筛选、负坐标下界投影、并行搜索顺序、随机全排列、跨线程和批大小结果一致性、GPU 保守性与设备内核一致性、CLI JSON 输出和已知种子回归值。
+`scripts/test-native-sanitizer.sh` 需要 Clang，并用 AddressSanitizer 与 UndefinedBehaviorSanitizer 独立检查 C 世界生成桥接和共享的 GPU 放置参考实现；默认同时启用 LeakSanitizer。若运行环境处于 ptrace 下而无法启动 LSan，可设置 `MCSEED_ASAN_DETECT_LEAKS=0`，地址与未定义行为检查仍会执行。测试覆盖配置严格校验、名称注册表、村庄铁匠铺/房屋的确定性布局、沉船与宝藏部件、首个末地折跃门外岛出口、最近要塞的眼框掩码、要塞剪枝与全量参考逐坐标一致性、26.x 气候树边界、新增生物群系与远处末地地形、CPU/GPU 分级出生点逐种子一致性、外层锚点共址筛选保守性、流水线掩码顺序、动态分片无遗漏/无重复、全部结构族、结构对共址预筛选、负坐标下界投影、并行搜索顺序、随机全排列、跨线程和批大小结果一致性、GPU 保守性与设备内核一致性、CLI JSON 输出和已知种子回归值。
 
 ## 扩展 Minecraft 版本
 
@@ -409,12 +440,12 @@ cargo test --offline --features rocm
 
 现代村庄在 `native/jigsaw.c` 中引入生成文件，并将 `McJigsawData` 加入 `mcjigsaw_village_data` 的数据表。程序按数据集中的完整版本名匹配。1.13 及之前的村庄在 `native/bridge.c` 的 `village_provider` 中单独注册选择器和生成函数。生成函数向 `village_buffer` 写入部件并返回数量，桥接层负责父结构扫描、筛选和结果输出。
 
-如需重新生成 9 个版本的村庄元数据，请使用 JDK 17 或更新版本，将可信的官方客户端 JAR 放在源目录下的 `版本号/.artifacts/client.jar`。提取器还会运行 1.16.5 和 1.18.2 同目录下的 `server.jar`，并读取 1.16.5 的 `server_mappings.txt`。
+如需重新生成 12 个版本的村庄元数据，请使用 JDK 17 或更新版本，将可信的官方客户端 JAR 放在源目录下的 `版本号/.artifacts/client.jar`。提取器还会运行 1.16.5 和 1.18.2 同目录下的 `server.jar`，并读取 1.16.5 的 `server_mappings.txt`。
 
 ```bash
 python3 tools/extract_jigsaw.py \
   --sources /path/to/sources \
-  --version 26.2 1.21.11 1.21.4 1.21.1 1.20.6 1.20.1 1.19.4 1.18.2 1.16.5 \
+  --version 26.4.1 26.4 26.3 26.2 1.21.11 1.21.4 1.21.1 1.20.6 1.20.1 1.19.4 1.18.2 1.16.5 \
   --output native/generated
 ```
 

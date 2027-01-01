@@ -15,7 +15,7 @@ fn check_every_json_preset() {
 
     for preset in presets {
         let output = Command::new(env!("CARGO_BIN_EXE_mcseed-finder"))
-            .args(["check", "0", "--config"])
+            .args(["check", "0", "--format", "jsonl", "--config"])
             .arg(&preset)
             .output()
             .expect("应能运行 mcseed-finder");
@@ -25,6 +25,17 @@ fn check_every_json_preset() {
             preset.display(),
             output.status,
             String::from_utf8_lossy(&output.stderr)
+        );
+        let config: serde_json::Value =
+            serde_json::from_slice(&fs::read(&preset).unwrap()).unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|err| panic!("{} 未输出合法 JSON：{err}", preset.display()));
+        assert_eq!(report["version"], config["version"], "{}", preset.display());
+        assert_eq!(
+            report["matched"],
+            output.status.success(),
+            "{}",
+            preset.display()
         );
     }
 }

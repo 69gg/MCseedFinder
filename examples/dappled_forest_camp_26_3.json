@@ -1,0 +1,26 @@
+{
+  "version": "26.3",
+  "search": {
+    "random": true,
+    "random_seed": 20270101,
+    "max_attempts": 10000,
+    "results": 3,
+    "batch_size": 64
+  },
+  "conditions": [
+    {
+      "type": "structure_near",
+      "any_of": ["abandoned_camp"],
+      "anchor": "spawn",
+      "radius": 384
+    },
+    {
+      "type": "biome_near",
+      "dimension": "overworld",
+      "any_of": ["dappled_forest"],
+      "anchor": "spawn",
+      "radius": 512,
+      "y": 64
+    }
+  ]
+}
